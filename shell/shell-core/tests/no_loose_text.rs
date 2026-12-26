@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// What draws text, under `shell/`. A folder stands for every non-test file in it.
-const SOURCES: [&str; 50] = [
+const SOURCES: [&str; 51] = [
     "calc-core/src",
     "desktop-ui/src/labels.rs",
     "desktop-ui/src/menu.rs",
@@ -21,6 +21,7 @@ const SOURCES: [&str; 50] = [
     "platform-windows/src/activity",
     "platform-windows/src/alerts/banner.rs",
     "platform-windows/src/calendar",
+    "platform-windows/src/calculator",
     "platform-windows/src/custom_icons.rs",
     "platform-windows/src/control_center/detail.rs",
     "platform-windows/src/control_center/draw.rs",
@@ -284,7 +285,7 @@ fn is_shortcut(text: &str) -> bool {
     ["Ctrl", "Shift", "Alt", "Win"]
         .iter()
         .any(|key| text.starts_with(key) && text.contains('+'))
-        || text == "Del"
+        || matches!(text, "Del" | "Esc" | "Shift")
 }
 
 /// Whether the text that starts after `before` goes to a log or to Windows: the call it is in
