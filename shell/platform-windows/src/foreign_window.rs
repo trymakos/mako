@@ -18,6 +18,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GW_OWNER, GetForegroundWindow, GetWindow,
+    HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     GetWindowThreadProcessId, IsIconic, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SC_CLOSE,
     SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE,
@@ -77,6 +78,9 @@ trait Window {
     fn post_command(&self, ask: Ask) -> Result<(), u32>;
     /// `SetForegroundWindow`.
     fn take_front(&self) -> bool;
+    /// Over every window that is not always on top, without moving or activating: for a window
+    /// that has the front already, `SetForegroundWindow` leaves it under whatever covers it.
+    fn lift(&self);
     /// The same right after an input of Mako's own, for which Windows grants it.
     fn take_front_after_input(&self) -> bool;
     /// The same while sharing the input of the app in front. Waits for as long as the window takes
@@ -193,6 +197,9 @@ fn bring_forward(window: &impl Window) -> Forward {
         accepted = window.take_front_attached();
     }
     let in_front = in_front || comes_to_front(window, FRONT_WAIT);
+    if in_front && !window.superseded() {
+        window.lift();
+    }
     Forward {
         restore,
         up: !window.minimized(),
@@ -357,6 +364,22 @@ impl Window for Real {
         unsafe { SetForegroundWindow(self.hwnd) }.as_bool()
     }
 
+    fn lift(&self) {
+        // SAFETY: Reorders without moving or activating; a stale HWND just fails. Posted to the
+        // window's thread, so an app that hangs does not hold this one.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        };
+    }
+
     /// From an overlay that never has the front (`Alt+Tab`'s), Windows may refuse a bare
     /// `SetForegroundWindow`: the last input was another app's.
     fn take_front_after_input(&self) -> bool {
@@ -478,6 +501,9 @@ pub(crate) fn bring_window_forward_now(id: WindowId) {
     LAST_ASKED.fetch_add(1, Ordering::AcqRel);
     let restore = window.minimized().then(|| ask_window(id, Ask::Restore));
     let accepted = window.take_front();
+    if accepted {
+        window.lift();
+    }
     // A window being restored takes the front itself, and is not asked twice (see `ask`).
     let switch = match restore {
         None => !accepted,
@@ -524,6 +550,8 @@ mod tests {
         minimized: Cell<bool>,
         restored_at: Cell<Option<Duration>>,
         front: Cell<bool>,
+        /// Under another window, whoever has the front.
+        buried: Cell<bool>,
         clock: Cell<Duration>,
         calls: RefCell<Vec<&'static str>>,
     }
@@ -600,6 +628,10 @@ mod tests {
         fn take_front(&self) -> bool {
             self.calls.borrow_mut().push("take");
             !self.locked && self.accept()
+        }
+
+        fn lift(&self) {
+            self.buried.set(false);
         }
 
         fn take_front_after_input(&self) -> bool {
@@ -688,6 +720,15 @@ mod tests {
     }
 
     /// `Alt+Tab` twice in a row: the first window, late, took the front from the second.
+    #[test]
+    fn a_window_with_the_front_under_another_is_lifted_over_it() {
+        let window = Fake::default();
+        window.front.set(true);
+        window.buried.set(true);
+        assert!(bring_forward(&window).in_front);
+        assert!(!window.buried.get(), "still under the other window");
+    }
+
     #[test]
     fn a_window_gives_up_once_another_is_asked_for() {
         let late = Fake {
