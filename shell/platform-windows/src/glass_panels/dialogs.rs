@@ -989,7 +989,7 @@ impl GlassPanelController for ConfirmPanel {
     }
 
     fn size_dip(&self) -> (f32, f32) {
-        (if self.other_label.is_empty() { 360.0 } else { 412.0 }, 168.0)
+        (if self.other_label.is_empty() { 360.0 } else { 412.0 }, 168.0 + Self::extra_dip(&self.body))
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
@@ -1007,7 +1007,8 @@ impl GlassPanelController for ConfirmPanel {
         );
         let lines = Self::body_lines(c, &self.body, inner_w);
         let line_h = 18.0 * s;
-        let mut line_y = pad + 53.0 * s - line_h * lines.len() as f32 / 2.0;
+        let extra = Self::extra_dip(&self.body);
+        let mut line_y = pad + (53.0 + extra / 2.0) * s - line_h * lines.len() as f32 / 2.0;
         for line in &lines {
             c.draw_text(
                 line,
@@ -1020,7 +1021,7 @@ impl GlassPanelController for ConfirmPanel {
             line_y += line_h;
         }
 
-        let btn_y = 168.0 * s - 50.0 * s;
+        let btn_y = (168.0 + extra - 50.0) * s;
         self.ok_btn = UiRect::new(pad + inner_w - 116.0 * s, btn_y, 116.0 * s, 32.0 * s);
         let has_cancel = !self.cancel_label.is_empty();
         if !has_cancel {
@@ -1254,7 +1255,17 @@ impl ConfirmPanel {
     /// The body in as many lines as there is room for between the title and the buttons.
     pub(super) fn body_lines(c: &PanelCanvas<'_>, body: &str, width: f32) -> Vec<String> {
         let mut measure = |text: &str| c.measure_text_w(text, FontRole::Small);
-        wrap(body, width, 2, &mut measure)
+        wrap(body, width, Self::most_lines(body), &mut measure)
+    }
+
+    /// Two lines for each paragraph.
+    fn most_lines(body: &str) -> usize {
+        body.lines().count().max(1) * 2
+    }
+
+    /// How much taller than for one paragraph it is, for the lines of the others.
+    fn extra_dip(body: &str) -> f32 {
+        (Self::most_lines(body) - 2) as f32 * 18.0
     }
 
     fn new(title: &str, body: &str, confirm: &str, cancel: &str, destructive: bool) -> Self {
@@ -1274,6 +1285,14 @@ impl ConfirmPanel {
             cancel_btn: zero,
             other_btn: zero,
         }
+    }
+
+    /// What is asked before every app gets Google's emojis.
+    #[cfg(test)]
+    pub(super) fn emojis_everywhere(lang: Language) -> Self {
+        let t = shell_core::i18n::settings_strings(lang);
+        let (title, body) = (t.defaults_emoji_everywhere_question, t.defaults_emoji_everywhere_body);
+        Self::new(title, body, t.defaults_emoji_everywhere_yes, ui_strings(lang).cancel_btn, false)
     }
 
     pub(super) fn allow_tools(lang: Language) -> Self {

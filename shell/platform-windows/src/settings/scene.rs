@@ -27,6 +27,7 @@ use shell_ports::SystemFonts;
 
 use mako_ui::widgets::popup::{self, PopupButtonLook, PopupList};
 
+use super::defaults_page::DefaultsControl;
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
     ActionRow, ColorKind, ColorRow, Control, DynamicSubtitle, GeneralState, Layout, LinkRow, Page, Popup,
@@ -1402,10 +1403,16 @@ impl Scene {
         };
         let hovered = row.enabled && view.hovered == Some(row.control);
         let focused = row.enabled && view.focused && view.keyboard_focus == Some(row.control);
+        let subtitle = match row.control {
+            Control::Defaults(DefaultsControl::EmojiEverywhere) => {
+                view.general.emoji_everywhere.says(view.general.emoji_pack, self.strings)
+            }
+            _ => row.subtitle,
+        };
 
         let track = layout.switch_rect(row.rect);
         let text_w = (track.x - row.rect.x - 12.0 * s).max(1.0);
-        let title_rect = if row.subtitle.is_empty() {
+        let title_rect = if subtitle.is_empty() {
             RectF::new(row.rect.x, row.rect.y, text_w, row.rect.height)
         } else {
             RectF::new(row.rect.x, row.rect.y + 8.0 * s, text_w, 18.0 * s)
@@ -1443,10 +1450,10 @@ impl Scene {
                 s,
             );
         }
-        if !row.subtitle.is_empty() {
+        if !subtitle.is_empty() {
             self.text.draw_text_in_rect(
                 canvas,
-                row.subtitle,
+                subtitle,
                 sub_rect,
                 FontFace::Regular,
                 (11.0 * s).round(),

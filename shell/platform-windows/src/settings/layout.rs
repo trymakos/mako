@@ -11,7 +11,7 @@ use mako_ui::widgets::toolbar::ToolbarMetrics;
 use shell_ui::RectF;
 
 use super::clips_card::ClipsControl;
-use super::defaults_page::{self, DefaultsControl, EmojiPack};
+use super::defaults_page::{self, DefaultsControl, EmojiEverywhere, EmojiPack};
 use super::desktop_page::{self, DesktopControl, DesktopPopup, DesktopSlider};
 use super::island_page::{self, IslandControl, IslandPopup, IslandSlider};
 use super::mission_control_page::{self, MissionControl, MissionPopup};
@@ -503,6 +503,8 @@ pub(super) struct GeneralState {
     pub media_available: bool,
     /// Google's emojis on this PC.
     pub emoji_pack: EmojiPack,
+    /// Whether every app shows them.
+    pub emoji_everywhere: EmojiEverywhere,
 }
 
 impl Control {

@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow}
 use crate::tracker::app_to_return_to;
 
 mod album;
+pub(crate) mod everywhere;
 mod habits;
 pub(crate) mod inline;
 mod marks;

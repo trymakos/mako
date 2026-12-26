@@ -56,6 +56,7 @@ shell-recovery.exe --watch-pid <PID> [--restore-workarea <left>,<top>,<right>,<b
 | Flag | Description |
 | --- | --- |
 | `--watch-pid <pid>` | Block in `WaitForSingleObject` until `<pid>` exits, then immediately restore all taskbars and work area. |
+| `--restore-emoji-font` | Has Windows take its emojis from its own font again. Needs an administrator, which the interactive mode asks for only when Mako's font is in use. |
 | `--restore-workarea <l,t,r,b>` | Explicit `RECT` (comma-separated screen coordinates) to pass to `SPI_SETWORKAREA` on restore. If omitted, derived automatically from `Shell_TrayWnd`. |
 | `--restore-desktop-icons` | Show Explorer's desktop icons again (hidden while `mako-desktop.exe` runs), unless the user hid them in Explorer itself. |
 
@@ -107,6 +108,8 @@ The `defaults` object:
 | `activity_ctrl_shift_esc` | `bool` | `false` | `Ctrl+Shift+Esc` opens Mako's Activity Monitor. |
 | `emoji_win_dot` | `bool` | `true` | `Win+.` opens Mako's emojis. Windows' own stay at `Win+;`. |
 | `emoji_noto` | `bool` | `true` | The emojis are Google's 3D ones, once they are downloaded. |
+
+*Use Google's emoji in every app* is not in this file, as it is Windows' own setting. See [Emojis in every app](#emojis-in-every-app).
 
 The `clipboard` object:
 
@@ -206,6 +209,29 @@ Persists Mako Finder preferences and window geometry (current schema version: `1
 Stores macOS-style color tags assigned to files and folders (current schema version: `1`). Supported tag colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`.
 
 ---
+
+### Emojis in every app
+
+*Settings → Default Apps → Emoji → Use Google's emoji in every app* is off until the user turns it on, reads what it changes and lets Windows start the administrator's half of it. Then:
+
+1. The administrator's half checks that the file downloaded is Google's, byte for byte, makes a font out of it on this PC (`crates/emoji-font`, some 62 MB) and writes it as `C:\Windows\Fonts\mako-emoji.ttf`, a new file.
+2. In `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`, the value `Segoe UI Emoji (TrueType)` goes from `seguiemj.ttf` to `mako-emoji.ttf`. What it was is kept in `HKLM\SOFTWARE\Mako\EmojiFont`.
+3. Apps show the new emojis once the PC restarts.
+
+Windows' own `seguiemj.ttf` is never written, moved or deleted, and nobody takes its ownership. An update of Windows may write that value again: Settings says so, and it is the user who turns it on again.
+
+To go back, any of these, and a restart:
+
+- The same switch, or *Restore Windows default apps*.
+- *Mako Emergency Recovery* in the Start menu (`shell-recovery.exe`), which also runs as Mako is uninstalled.
+- A double click on `%APPDATA%\MakoShell\windows-emojis.reg`, which is there while the switch is on and needs no Mako.
+- By hand, in a terminal opened as an administrator:
+
+```powershell
+reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts" /v "Segoe UI Emoji (TrueType)" /t REG_SZ /d seguiemj.ttf /f
+```
+
+Apps that come with pictures of their own (some messengers and sites) keep them.
 
 ### `%APPDATA%\MakoShell\emoji.json`
 

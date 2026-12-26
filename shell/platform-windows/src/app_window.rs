@@ -687,6 +687,11 @@ impl AppWakeHandle {
         HWND(self.0 as *mut c_void)
     }
 
+    /// The whole of the display its window is on.
+    pub(crate) fn monitor_rect(self) -> ScreenRect {
+        display_rect(self.hwnd()).unwrap_or_else(|| primary_monitor_metrics().screen_rect)
+    }
+
     pub fn wake(self) {
         if self.0 != 0 {
             let hwnd = self.hwnd();

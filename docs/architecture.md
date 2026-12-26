@@ -85,6 +85,7 @@ flowchart TB
 
 | Crate | Safety | Responsibility |
 | --- | --- | --- |
+| `crates/emoji-font` | `#![forbid(unsafe_code)]` | Makes, on the user's PC, the font that gives Google's emojis to every app: `sbix` for DirectWrite, `SVG ` for Firefox, one-colour shapes for GDI. |
 | `crates/mako-chrome` | `#![forbid(unsafe_code)]` | Canonical marble visual tokens, DPI-scaled geometry, 8-edge resize borders, press/release state machine, and zero-allocation SDF rasterizer. |
 | `crates/mako-ui` | `#![forbid(unsafe_code)]` | Single source of truth for the Golden Gate UI design system: Light/Dark `ThemeTokens`, `AccentColor`, unified widgets (`TextField`, `PopupList`, buttons, segmented controls, cards, vertical/horizontal overlay scrollbars), `DampedSpring` / `SmoothScroller` with `MotionPreference::Reduced`, bounded `SymbolAtlas` / `ToolbarIconAtlas`, and SDF helpers. |
 | `crates/tidal-glass` | `#![forbid(unsafe_code)]` | Zero-allocation-per-frame CPU optical glass engine (Snell meniscus refraction, Gaussian blur, superellipse SDF, polynomial smooth-min, 1D/2D spring physics) + optional standalone `demo-app`. |

@@ -15,6 +15,8 @@ If the Windows taskbar does not reappear or maximized windows leave an empty gap
    - End `mako-shell.exe` if running.
    - Click **Run new task** (or File → Run new task) and start `explorer.exe` (or restart **Windows Explorer** from the Processes tab).
 
+If the emojis of other apps are not the ones you want, see [Emojis in every app](configuration.md#emojis-in-every-app).
+
 > **Tip:** Always keep `mako-shell.exe`, `mako-finder.exe`, and `shell-recovery.exe` in the **same directory** so `mako-shell.exe` can spawn the crash-safe `--watch-pid` watchdog automatically.
 
 ---

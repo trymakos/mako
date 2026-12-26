@@ -5,9 +5,9 @@
 //! we know, byte for byte: Mako reads nothing else from there.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -161,6 +161,14 @@ impl Pack {
         kept
     }
 
+    /// All of `file`, when it is the one we know.
+    fn whole(&self, file: &Path) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(file).ok()?.take(self.size + 1).read_to_end(&mut bytes).ok()?;
+        let known = bytes.len() as u64 == self.size && Sha256::digest(&bytes)[..] == self.sha256;
+        known.then_some(bytes)
+    }
+
     fn remove(&self) -> bool {
         let _ = fs::remove_file(self.part());
         fs::remove_file(self.file()).is_ok() || !self.file().exists()
@@ -191,6 +199,11 @@ pub(crate) fn state() -> PackState {
 /// The font file, when it is here.
 pub(crate) fn font() -> Option<PathBuf> {
     Pack::noto().filter(Pack::is_ready).map(|pack| pack.file())
+}
+
+/// What is in `file`, only when that is the set, byte for byte.
+pub(super) fn whole(file: &Path) -> Option<Vec<u8>> {
+    Pack::noto()?.whole(file)
 }
 
 /// Starts fetching the set on a thread of its own, once.
@@ -283,6 +296,19 @@ mod tests {
             size: expected.len() as u64,
             sha256: Sha256::digest(expected).into(),
         }
+    }
+
+    #[test]
+    fn a_file_is_read_whole_only_when_it_is_the_set_to_the_byte() {
+        let pack = pack_of("whole", b"", b"the set");
+        fs::create_dir_all(&pack.folder).unwrap();
+        let file = pack.folder.join("given.ttf");
+        assert_eq!(pack.whole(&file), None);
+        for (given, read) in [("the set", true), ("the sea", false), ("the set and more", false), ("the", false)] {
+            fs::write(&file, given).unwrap();
+            assert_eq!(pack.whole(&file).is_some(), read, "{given}");
+        }
+        let _ = fs::remove_dir_all(&pack.folder);
     }
 
     fn fetched(pack: &Pack, wanted: bool) -> (bool, u64) {

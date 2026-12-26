@@ -1134,6 +1134,8 @@ use super::tray::*;
                     ),
                     ("allow-tools", Box::new(ConfirmPanel::allow_tools(Language::EnUs))),
                     ("allow-tools-pt", Box::new(ConfirmPanel::allow_tools(Language::PtBr))),
+                    ("emojis-everywhere", Box::new(ConfirmPanel::emojis_everywhere(Language::EnUs))),
+                    ("emojis-everywhere-pt", Box::new(ConfirmPanel::emojis_everywhere(Language::PtBr))),
                 ];
                 for (name, panel) in &mut panels {
                     let (w, h, rgb) = render(panel.as_mut(), dark, scale);
@@ -1954,15 +1956,17 @@ use super::tray::*;
                     clip: None,
                     hot: Vec::new(),
                 };
-                let panel = ConfirmPanel::allow_tools(lang);
-                let lines = ConfirmPanel::body_lines(&canvas, &panel.body, 320.0 * scale);
-                assert_eq!(lines.join(" "), panel.body, "{lang:?} at {scale}");
-                let fits = |text: &str, role, width: f32| {
-                    canvas.measure_text_w(text, role) <= width * scale
-                };
-                assert!(fits(&panel.title, FontRole::Title, 320.0), "{lang:?} at {scale}");
-                assert!(fits(&panel.confirm_label, FontRole::Semibold, 116.0));
-                assert!(fits(&panel.cancel_label, FontRole::Regular, 98.0));
+                for panel in [ConfirmPanel::allow_tools(lang), ConfirmPanel::emojis_everywhere(lang)] {
+                    let lines = ConfirmPanel::body_lines(&canvas, &panel.body, 320.0 * scale);
+                    let body = panel.body.replace('\n', " ");
+                    assert_eq!(lines.join(" "), body, "{lang:?} at {scale}");
+                    let fits = |text: &str, role, width: f32| {
+                        canvas.measure_text_w(text, role) <= width * scale
+                    };
+                    assert!(fits(&panel.title, FontRole::Title, 320.0), "{lang:?} at {scale}");
+                    assert!(fits(&panel.confirm_label, FontRole::Semibold, 116.0));
+                    assert!(fits(&panel.cancel_label, FontRole::Regular, 98.0));
+                }
             }
         }
     }

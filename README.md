@@ -34,6 +34,7 @@ The first version, `0.1.0`, is named **MakoOS Carina**. What is in it is in the 
 
 ```text
 crates/
+  emoji-font/         The font, made on the user's PC, that gives Google's emojis to every app
   mako-chrome/        The marbles (close, minimize, zoom), 8-edge resize chrome, press/release state machine
   mako-ui/            Unified Golden Gate UI tokens, widgets, spring motion, and SDF primitives
   tidal-glass/        CPU optical glass renderer (Snell meniscus refraction, Gaussian blur, springs, SDF AA)
@@ -147,4 +148,4 @@ The interface's icons are [Cupertino Icons](https://pub.dev/packages/cupertino_i
 
 Mako's typeface is Mako iPanema, made from [Inter](https://github.com/rsms/inter), © 2016 The Inter Project Authors, under the [SIL Open Font License 1.1](crates/mako-ui/assets/ipanema/OFL.txt).
 
-The emojis' list, names and search words are from the [Unicode CLDR](https://cldr.unicode.org), © Unicode, Inc., under the [Unicode License v3](shell/shell-core/src/i18n/emoji/LICENSE). The emojis themselves are the ones in Windows. The 3D ones offered in their place are Google's [Noto Emoji](https://github.com/googlefonts/noto-emoji), under the [SIL Open Font License 1.1](https://github.com/googlefonts/noto-emoji/blob/3f09871afd5de7289104b2feb6192f5c196af32a/3D/fonts/LICENSE): they are not part of Mako, which downloads them from Google's repository when asked to.
+The emojis' list, names and search words are from the [Unicode CLDR](https://cldr.unicode.org), © Unicode, Inc., under the [Unicode License v3](shell/shell-core/src/i18n/emoji/LICENSE). The emojis themselves are the ones in Windows. The 3D ones offered in their place are Google's [Noto Emoji](https://github.com/googlefonts/noto-emoji), under the [SIL Open Font License 1.1](https://github.com/googlefonts/noto-emoji/blob/3f09871afd5de7289104b2feb6192f5c196af32a/3D/fonts/LICENSE): they are not part of Mako, which downloads them from Google's repository when asked to. For every app to show them, Mako makes a font out of them and of Mako iPanema on the user's own PC, under the same licence; that font is not distributed.

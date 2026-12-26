@@ -82,6 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_CRATE_ROOTS=(
+            "crates/emoji-font/src/lib.rs"
             "crates/mako-chrome/src/lib.rs"
             "crates/mako-ui/src/lib.rs"
             "crates/tidal-glass/src/lib.rs"

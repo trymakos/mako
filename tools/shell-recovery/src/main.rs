@@ -7,6 +7,9 @@
 //! - Default-apps recovery mode (`--restore-default-apps`): restores only Windows File Explorer
 //!   (`HKCU\Software\Classes\Folder\shell\open\command`) and Task Manager (`IFEO\taskmgr.exe`)
 //!   entries owned by Mako, using `%APPDATA%\MakoShell\defaults-restore.txt` when present.
+//! - Emoji recovery mode (`--restore-emoji-font`): has Windows take its emojis from its own font
+//!   again, which Mako never changes. Interactive mode does it too, asking for an administrator
+//!   only when Mako's font is the one in use.
 //! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-taskbar] [--restore-taskbar-state N] [--restore-workarea l,t,r,b] [--restore-min-animate 0|1]`):
 //!   sleeps at 0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores
 //!   only the requested system state the moment `mako-shell.exe` exits — even on a forced crash or
@@ -39,18 +42,21 @@ fn main() {
         RRF_RT_REG_DWORD, RegCloseKey, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW,
     };
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::Shell::{
-        ABM_SETSTATE, APPBARDATA, SHAppBarMessage, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+        ABM_SETSTATE, APPBARDATA, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHAppBarMessage,
+        SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ANIMATIONINFO, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetPropW, GetWindowRect,
         LWA_ALPHA, PostMessageW, RemovePropW, SetLayeredWindowAttributes,
         SetWindowLongPtrW,
-        SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
+        SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOW, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{BOOL, PCWSTR, w};
@@ -264,6 +270,110 @@ fn main() {
         if !ifeo_still_active {
             let _ = std::fs::remove_file(backup_path);
         }
+    }
+
+    /// Points Windows' list of fonts at its own emojis again, when it names Mako's or nothing. What
+    /// that says is only an administrator's to write: `may_ask` starts this anew as one.
+    fn restore_emoji_font(may_ask: bool) {
+        const LIST: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts");
+        const LINE: PCWSTR = w!("Segoe UI Emoji (TrueType)");
+        const KEPT: PCWSTR = w!(r"SOFTWARE\Mako\EmojiFont");
+        const WINDOWS_OWN: &str = "seguiemj.ttf";
+
+        let mut folder = [0u16; 260];
+        // SAFETY: Fills the buffer it is given, and says how much of it.
+        let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut folder)) } as usize;
+        let folder = String::from_utf16_lossy(&folder[..length.min(folder.len())]);
+        let fonts = std::path::Path::new(&folder).join("Fonts");
+        let mut raw = HKEY::default();
+        // SAFETY: Read-only open of the list of fonts (allowed for standard users).
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, LIST, None, KEY_QUERY_VALUE, &raw mut raw) }.is_err() {
+            return;
+        }
+        let list = OwnedRegKey(raw);
+        let file = read_reg_sz(list.0, LINE);
+        drop(list);
+        // Another program's font is its own business, and so is a line that somebody else took away.
+        let is_makos = match file.as_deref() {
+            Some(file) => defaults_restore::is_mako_emoji_font(file),
+            None => {
+                let mut raw = HKEY::default();
+                // SAFETY: Read-only open of the key Mako keeps the previous font's name in.
+                let kept =
+                    unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, KEPT, None, KEY_QUERY_VALUE, &raw mut raw) };
+                let kept = kept.is_ok().then(|| OwnedRegKey(raw));
+                kept.is_some()
+            }
+        };
+        if !is_makos {
+            return;
+        }
+        if !fonts.join(WINDOWS_OWN).is_file() {
+            eprintln!("Mako recovery: {WINDOWS_OWN} is missing; the emoji font was left as it is.");
+            return;
+        }
+        let mut raw = HKEY::default();
+        let access = KEY_SET_VALUE | KEY_QUERY_VALUE;
+        // SAFETY: Attempts a writable open of the list of fonts (succeeds when elevated).
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, LIST, None, access, &raw mut raw) }.is_err() {
+            if !may_ask || !run_elevated(w!("--restore-emoji-font")) {
+                eprintln!(
+                    "Mako recovery: apps still show Mako's emojis; run `shell-recovery.exe --restore-emoji-font` as Administrator to go back to Windows' own."
+                );
+            }
+            return;
+        }
+        let list = OwnedRegKey(raw);
+        write_reg_sz(list.0, LINE, WINDOWS_OWN);
+        // The line never names a file that is gone.
+        if read_reg_sz(list.0, LINE).as_deref() != Some(WINDOWS_OWN) {
+            eprintln!("Mako recovery: the list of fonts was not written; the emoji font was left as it is.");
+            return;
+        }
+        drop(list);
+        // SAFETY: Deletes the key Mako keeps the previous font's name in.
+        let _ = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, KEPT) };
+        let files = std::fs::read_dir(&fonts).into_iter().flatten().flatten();
+        for file in files.filter(|file| {
+            file.file_name().to_str().is_some_and(defaults_restore::is_mako_emoji_font)
+        }) {
+            // In use, it is deleted as Windows starts again.
+            if std::fs::remove_file(file.path()).is_err() {
+                let name: Vec<u16> =
+                    file.path().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+                // SAFETY: `name` ends in NUL and outlives the call.
+                let _ = unsafe {
+                    MoveFileExW(PCWSTR(name.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT)
+                };
+            }
+        }
+        println!("Mako Shell recovery: Windows' own emojis are back once the PC restarts.");
+    }
+
+    /// Runs this program with `args` as an administrator, for which Windows asks the user, and waits
+    /// for it. `false` when they said no.
+    fn run_elevated(args: PCWSTR) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let exe: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe.as_ptr()),
+            lpParameters: args,
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        // SAFETY: The strings end in NUL and outlive the call.
+        if unsafe { ShellExecuteExW(&raw mut info) }.is_err() || info.hProcess.is_invalid() {
+            return false;
+        }
+        let process = OwnedHandle(info.hProcess);
+        // SAFETY: Bounded wait on a process handle owned here.
+        let _ = unsafe { WaitForSingleObject(process.0, 30_000) };
+        true
     }
 
     fn show_all_taskbars() {
@@ -518,6 +628,7 @@ fn main() {
     let mut restore_min_animate_val: Option<i32> = None;
     let mut taskbar_state: Option<u32> = None;
     let mut restore_defaults_only = false;
+    let mut restore_emojis_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -527,6 +638,7 @@ fn main() {
             "--restore-shadows" => restore_shadows = true,
             "--restore-desktop-icons" => restore_icons = true,
             "--restore-default-apps" => restore_defaults_only = true,
+            "--restore-emoji-font" => restore_emojis_only = true,
             "--restore-taskbar" => {
                 restore_taskbar_flag = true;
             }
@@ -590,6 +702,11 @@ fn main() {
     if restore_defaults_only {
         restore_default_apps();
         println!("Mako Shell recovery: Windows default-app overrides restored.");
+        return;
+    }
+
+    if restore_emojis_only {
+        restore_emoji_font(false);
         return;
     }
 
@@ -671,6 +788,9 @@ fn main() {
         println!("Mako Shell recovery: relaunched explorer.exe.");
     }
 
+    // 5. Last, as it may ask for an administrator: everything else is back by then.
+    restore_emoji_font(true);
+
     println!(
         "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar, work area, animations & default apps restored).",
         remaining.len()
@@ -724,9 +844,29 @@ mod defaults_restore {
             .is_some_and(|name| name.eq_ignore_ascii_case(expected_file_name))
     }
 
+    /// Whether a file of Windows' list of fonts is Mako's: `mako-emoji.ttf`, `mako-emoji-2.ttf`…
+    pub(super) fn is_mako_emoji_font(file: &str) -> bool {
+        let file = file.to_ascii_lowercase();
+        let number = file.strip_prefix("mako-emoji").and_then(|rest| rest.strip_suffix(".ttf"));
+        number.is_some_and(|number| {
+            number.is_empty()
+                || number.strip_prefix('-').is_some_and(|number| number.parse::<u8>().is_ok())
+        })
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn only_makos_emoji_font_is_taken_back() {
+            for ours in ["mako-emoji.ttf", "Mako-Emoji-2.TTF", "mako-emoji-99.ttf"] {
+                assert!(is_mako_emoji_font(ours), "{ours}");
+            }
+            for other in ["seguiemj.ttf", "mako-emoji-old.ttf", r"C:\x\mako-emoji.ttf", "mako-emoji", ""] {
+                assert!(!is_mako_emoji_font(other), "{other}");
+            }
+        }
 
         #[test]
         fn parses_defaults_restore_backup_and_matches_mako_executables() {

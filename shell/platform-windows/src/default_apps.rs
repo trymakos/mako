@@ -10,6 +10,8 @@
 //!   requires no admin privileges; toggling elevates a one-shot helper (`--apply-taskmgr-default`)
 //!   via UAC when the current process is not already elevated, and backs up any prior `Debugger`
 //!   into `defaults-restore.txt`.
+//! - **Google's emojis in every app** (`emoji::everywhere`): elevates the same one-shot helper
+//!   (`--apply-emoji-font`).
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
+use crate::emoji::everywhere;
 use crate::tracker::{ComStaGuard, shell_parameters, to_wide_null};
 
 const FOLDER_COMMAND_SUBKEY: PCWSTR = w!(r"Software\Classes\Folder\shell\open\command");
@@ -642,19 +645,40 @@ fn apply_taskmgr_default_direct(enabled: bool, backup_path: &Path) -> Result<(),
     Ok(())
 }
 
-/// Runs the current executable elevated (`runas`) with `--apply-taskmgr-default on|off` and waits
-/// for completion. Returns `Err` if the user cancels UAC or the helper exits non-zero.
-fn run_elevated_taskmgr_helper(enabled: bool, backup_path: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let args = vec![
+/// What the elevated helper is started with to change the `taskmgr.exe` override.
+fn taskmgr_helper_args(enabled: bool, backup_path: &Path) -> Vec<String> {
+    vec![
         APPLY_TASKMGR_FLAG.to_string(),
         if enabled { "on" } else { "off" }.to_string(),
         BACKUP_PATH_FLAG.to_string(),
         backup_path.to_string_lossy().into_owned(),
-    ];
+    ]
+}
+
+/// Why the elevated helper did not do it, and what Windows said.
+#[derive(Debug)]
+pub(crate) enum Helper {
+    /// The user, or a policy of theirs, did not let it start.
+    Declined(String),
+    Failed(String),
+}
+
+impl From<Helper> for String {
+    fn from(why: Helper) -> Self {
+        match why {
+            Helper::Declined(why) | Helper::Failed(why) => why,
+        }
+    }
+}
+
+/// Runs the current executable elevated (`runas`) with `args` and waits for completion. Returns
+/// `Err` if the user cancels UAC or the helper exits non-zero.
+pub(crate) fn run_elevated(args: &[String], timeout_ms: u32) -> Result<(), Helper> {
+    let failed = |why: &str| Helper::Failed(why.to_string());
+    let exe = std::env::current_exe().map_err(|e| Helper::Failed(format!("current_exe failed: {e}")))?;
     let _com = ComStaGuard::init();
     let exe_w = to_wide_null(&exe.to_string_lossy());
-    let params_w = to_wide_null(&shell_parameters("", &args));
+    let params_w = to_wide_null(&shell_parameters("", args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -665,21 +689,22 @@ fn run_elevated_taskmgr_helper(enabled: bool, backup_path: &Path) -> Result<(), 
         ..Default::default()
     };
     // SAFETY: `exe_w` and `params_w` outlive `ShellExecuteExW`.
-    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|e| format!("elevation declined: {e}"))?;
+    unsafe { ShellExecuteExW(&raw mut info) }
+        .map_err(|e| Helper::Declined(format!("elevation declined: {e}")))?;
     if info.hProcess.is_invalid() {
-        return Err("elevated helper returned no process handle".to_string());
+        return Err(failed("elevated helper returned no process handle"));
     }
     let proc_handle = OwnedHandle(info.hProcess);
     // SAFETY: Bounded wait on the helper process handle owned by `proc_handle`.
-    let waited = unsafe { WaitForSingleObject(proc_handle.0, ELEVATED_HELPER_TIMEOUT_MS) };
+    let waited = unsafe { WaitForSingleObject(proc_handle.0, timeout_ms) };
     if waited != WAIT_OBJECT_0 {
-        return Err("elevated helper timed out".to_string());
+        return Err(failed("elevated helper timed out"));
     }
     let mut exit_code = 1u32;
     // SAFETY: Queries exit status of the finished helper process.
     let _ = unsafe { GetExitCodeProcess(proc_handle.0, &raw mut exit_code) };
     if exit_code != 0 {
-        return Err(format!("elevated helper exited with code {exit_code}"));
+        return Err(Helper::Failed(format!("elevated helper exited with code {exit_code}")));
     }
     Ok(())
 }
@@ -697,7 +722,8 @@ pub fn set_activity_default_task_manager(enabled: bool) -> Result<(), String> {
     if crate::elevation::is_elevated() {
         apply_taskmgr_default_direct(enabled, &backup_path)
     } else {
-        run_elevated_taskmgr_helper(enabled, &backup_path)
+        run_elevated(&taskmgr_helper_args(enabled, &backup_path), ELEVATED_HELPER_TIMEOUT_MS)
+            .map_err(String::from)
     }
 }
 
@@ -882,8 +908,8 @@ pub fn set_media_registered_default_app(enabled: bool) -> Result<(), String> {
 }
 
 /// Restores all OS-level default-app overrides owned by Mako (per-user folder handler, Mako Media
-/// per-user registration, and `taskmgr.exe` IFEO only if it is currently active so standard users
-/// see no unnecessary UAC).
+/// per-user registration, and `taskmgr.exe` IFEO and the emojis' font only if they are currently
+/// active so standard users see no unnecessary UAC, and never more than one).
 pub fn restore_all_windows_default_apps() -> Result<(), String> {
     let mut first_err: Option<String> = None;
     if let Err(err) = set_finder_default_folder_handler(false) {
@@ -895,11 +921,25 @@ pub fn restore_all_windows_default_apps() -> Result<(), String> {
     {
         first_err = Some(err);
     }
-    if is_activity_default_task_manager()
-        && let Err(err) = set_activity_default_task_manager(false)
-        && first_err.is_none()
-    {
-        first_err = Some(err);
+    let mut args = Vec::new();
+    if is_activity_default_task_manager() {
+        args.extend(taskmgr_helper_args(false, &defaults_backup_path()));
+    }
+    if everywhere::is_wanted() {
+        args.extend(everywhere::helper_args(None));
+    }
+    if !args.is_empty() {
+        let done = if crate::elevation::is_elevated() {
+            handle_default_apps_cli(&args).unwrap_or(Ok(()))
+        } else {
+            run_elevated(&args, ELEVATED_HELPER_TIMEOUT_MS).map_err(String::from)
+        };
+        everywhere::tidy_way_back();
+        if let Err(err) = done
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
     }
     match first_err {
         Some(err) => Err(err),
@@ -945,15 +985,21 @@ fn parse_default_apps_cli(args: &[String]) -> Option<TaskmgrCliCommand> {
     })
 }
 
-/// Handles one-shot elevated helper CLI flags (`--apply-taskmgr-default on|off`) before an app
-/// acquires its single-instance mutex or creates any UI window.
+/// Handles one-shot elevated helper CLI flags (`--apply-taskmgr-default on|off`,
+/// `--apply-emoji-font on|off`, or both) before an app acquires its single-instance mutex or creates any UI window.
 ///
 /// Returns `None` for normal interactive launches, or `Some(Result)` when the helper ran and the
 /// process should exit immediately with the corresponding status.
 pub fn handle_default_apps_cli(args: &[String]) -> Option<Result<(), String>> {
-    let cmd = parse_default_apps_cli(args)?;
-    let backup_path = cmd.backup_path.unwrap_or_else(defaults_backup_path);
-    Some(apply_taskmgr_default_direct(cmd.enabled, &backup_path))
+    let taskmgr = parse_default_apps_cli(args).map(|cmd| {
+        let backup_path = cmd.backup_path.unwrap_or_else(defaults_backup_path);
+        apply_taskmgr_default_direct(cmd.enabled, &backup_path)
+    });
+    // Each is done, whatever came of the other.
+    match (taskmgr, everywhere::handle_cli(args)) {
+        (Some(taskmgr), Some(emojis)) => Some(taskmgr.and(emojis)),
+        (taskmgr, emojis) => taskmgr.or(emojis),
+    }
 }
 
 #[cfg(test)]

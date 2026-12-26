@@ -30,10 +30,10 @@ use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::app_menus::AppMenu;
-use shell_core::i18n::{SettingsStrings, settings_strings};
+use shell_core::i18n::{SettingsStrings, settings_strings, ui_strings};
 use shell_core::{
-    AppExe, Appearance, AppsLeftOut, DockConfig, DockEdge, GlassProfile,
-    LauncherPreferences, ScreenRect,
+    AppExe, Appearance, AppsLeftOut, DockConfig, DockEdge, DockTheme, GlassProfile,
+    Language, LauncherPreferences, ScreenRect,
 };
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
@@ -62,12 +62,16 @@ use crate::default_apps::{
 };
 use crate::taskbar::{is_autostart_enabled, is_recovery_watchdog_present, set_autostart_enabled};
 use crate::wallpaper::{apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info};
-use crate::dpi::pointer_monitor_metrics;
+use crate::dcomp::DCompContext;
+use crate::dpi::{pointer_monitor_metrics, primary_monitor_metrics};
 use crate::elevation::open_as_user;
+use crate::finder_window::{start_menu_capture, wait_for_menu_capture};
+use crate::glass_menu::GlassBackdropContext;
 use crate::system_ui_language;
+use crate::tracker::ComStaGuard;
 
 use self::clips_card::ClipsControl;
-use self::defaults_page::{DefaultsControl, EmojiPack};
+use self::defaults_page::{DefaultsControl, EmojiEverywhere, EmojiPack};
 use self::island_page::IslandControl;
 use self::layout::{
     Control, GeneralState, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton,
@@ -300,6 +304,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         activity_available: activity_exe_path().is_some(),
         media_available: media_exe_path().is_some(),
         emoji_pack: EmojiPack::now(),
+        emoji_everywhere: EmojiEverywhere::now(),
     };
     let monitor = pointer_monitor_metrics();
     let area = monitor.work_area;
@@ -374,11 +379,47 @@ enum WallpaperPickResult {
     Dark(PathBuf),
 }
 
+/// Tells what changes when every app shows Google's emojis, on the Dock's glass over the display the
+/// window is on. Whether to go on.
+fn ask_for_emojis_everywhere(
+    window: Option<AppWakeHandle>,
+    theme: &DockTheme,
+    scale: f32,
+    language: Language,
+) -> bool {
+    let t = settings_strings(language);
+    let _com = ComStaGuard::init();
+    let dcomp = DCompContext::new();
+    let capture = dcomp.as_ref().map(start_menu_capture);
+    let capture = capture.as_ref().and_then(wait_for_menu_capture);
+    crate::glass_panels::show_confirm_dialog(
+        window.map_or_else(|| primary_monitor_metrics().screen_rect, AppWakeHandle::monitor_rect),
+        theme,
+        scale,
+        t.defaults_emoji_everywhere_question,
+        t.defaults_emoji_everywhere_body,
+        t.defaults_emoji_everywhere_yes,
+        ui_strings(language).cancel_btn,
+        false,
+        GlassBackdropContext {
+            dcomp_ctx: dcomp.as_ref(),
+            capture_source: capture.as_ref(),
+            host_backdrop: None,
+            liquid_droplet: false,
+            dock_material: true,
+            hands_back_foreground: false,
+            instant_open: false,
+        },
+    )
+}
+
 /// Verified OS-level default-app states returned from background registry/UAC workers.
+#[derive(Default)]
 struct DefaultsSyncResult {
     finder_system_default: Option<bool>,
     activity_system_default: Option<bool>,
     media_system_default: Option<bool>,
+    emoji_everywhere: Option<EmojiEverywhere>,
 }
 
 fn wallpaper_display_name(path: Option<&Path>) -> String {
@@ -488,6 +529,7 @@ impl SettingsApp {
                     activity_available: true,
                     media_available: true,
                     emoji_pack: EmojiPack::Missing,
+                    emoji_everywhere: EmojiEverywhere::Off,
                 },
                 search: scene::SearchView {
                     field: TextField::new("", MAX_SEARCH_QUERY_CHARS),
@@ -984,6 +1026,9 @@ impl SettingsApp {
             if changed && self.page == Page::Defaults {
                 self.mark_pane();
             }
+            if let Some(everywhere) = sync.emoji_everywhere {
+                self.show_emoji_everywhere(everywhere);
+            }
         }
         self.follow_emoji_pack();
         while let Ok(message) = self.inbox.try_recv() {
@@ -1011,6 +1056,8 @@ impl SettingsApp {
         if self.page != Page::Defaults {
             return;
         }
+        // There may be something to give to every app now, or no more.
+        self.mark_switch_row(Control::Defaults(DefaultsControl::EmojiEverywhere));
         let shows = switch.toggle_state_with(&self.view.appearance, self.view.general);
         if was != shows {
             if let (Some((on, _)), Some((next, _))) = (was, shows)
@@ -1028,9 +1075,85 @@ impl SettingsApp {
         self.mark_control(Some(button));
     }
 
-    /// Google's emojis may have come or gone with the picker since they were last looked for.
+    fn mark_switch_row(&mut self, control: Control) {
+        let row = self.layout.toggles.iter().find(|row| row.control == control);
+        if let Some(rect) = row.map(|row| row.rect) {
+            self.mark_in_pane(rect);
+        }
+    }
+
+    /// Shows whether every app has Google's emojis, with the switch where that puts it.
+    fn show_emoji_everywhere(&mut self, now: EmojiEverywhere) {
+        let was = self.view.general.emoji_everywhere;
+        if was == now {
+            return;
+        }
+        self.view.general.emoji_everywhere = now;
+        if self.page != Page::Defaults {
+            return;
+        }
+        let switch = Control::Defaults(DefaultsControl::EmojiEverywhere);
+        if was.is_on() != now.is_on() {
+            self.switch.begin(switch, was.is_on());
+        }
+        self.mark_switch_row(switch);
+    }
+
+    /// Has every app show Google's emojis, once the user has read what that changes, or Windows' own
+    /// again. Windows asks for an administrator, and the window goes on meanwhile.
+    fn press_emoji_everywhere(&mut self) {
+        let now = self.view.general.emoji_everywhere;
+        let nothing_to_show = !now.is_on() && self.view.general.emoji_pack != EmojiPack::Ready;
+        if now.is_busy() || nothing_to_show {
+            self.switch.cancel();
+            return;
+        }
+        let on = !now.is_on();
+        if !self.os_side_effects {
+            self.show_emoji_everywhere(if on {
+                EmojiEverywhere::RestartToShow
+            } else {
+                EmojiEverywhere::RestartToHide
+            });
+            return;
+        }
+        let (tx, wake) = (self.defaults_tx.clone(), self.wake_handle);
+        let tell = move |everywhere| {
+            let told = DefaultsSyncResult { emoji_everywhere: Some(everywhere), ..Default::default() };
+            if tx.send(told).is_ok()
+                && let Some(wake) = wake
+            {
+                wake.wake();
+            }
+        };
+        let (appearance, scale) = (self.view.appearance, self.layout.scale);
+        let language = appearance.menu_bar.language.resolve(system_ui_language());
+        let theme = DockTheme::from_mode(appearance.glass_mode(self.view.os_dark))
+            .with_appearance(appearance, self.view.os_dark);
+        let started = thread::Builder::new().name("mako-settings-emoji-everywhere".into()).spawn(move || {
+            if on && !ask_for_emojis_everywhere(wake, &theme, scale, language) {
+                tell(EmojiEverywhere::now());
+                return;
+            }
+            tell(EmojiEverywhere::Working(on));
+            tell(EmojiEverywhere::set(on));
+        });
+        self.show_emoji_everywhere(match started {
+            Ok(_) if on => EmojiEverywhere::Asking,
+            Ok(_) => EmojiEverywhere::Working(false),
+            Err(_) => EmojiEverywhere::Failed,
+        });
+    }
+
+    /// Google's emojis may have come or gone with the picker since they were last looked for, and
+    /// Windows may have put its own back.
     fn refresh_emoji_pack(&mut self) {
-        if !self.os_side_effects || self.emoji_rx.is_some() {
+        if !self.os_side_effects {
+            return;
+        }
+        let everywhere = self.view.general.emoji_everywhere.followed_by(EmojiEverywhere::now());
+        self.show_emoji_everywhere(everywhere);
+        if self.emoji_rx.is_some() {
             return;
         }
         let now = EmojiPack::now();
@@ -1470,8 +1593,7 @@ impl SettingsApp {
                             if tx
                                 .send(DefaultsSyncResult {
                                     finder_system_default: Some(actual),
-                                    activity_system_default: None,
-                                    media_system_default: None,
+                                    ..Default::default()
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1502,9 +1624,8 @@ impl SettingsApp {
                             let actual = is_activity_default_task_manager();
                             if tx
                                 .send(DefaultsSyncResult {
-                                    finder_system_default: None,
                                     activity_system_default: Some(actual),
-                                    media_system_default: None,
+                                    ..Default::default()
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1533,9 +1654,8 @@ impl SettingsApp {
                             let actual = is_media_registered_default_app();
                             if tx
                                 .send(DefaultsSyncResult {
-                                    finder_system_default: None,
-                                    activity_system_default: None,
                                     media_system_default: Some(actual),
+                                    ..Default::default()
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1548,6 +1668,10 @@ impl SettingsApp {
             }
             Control::Defaults(DefaultsControl::EmojiPack) => {
                 self.press_emoji_pack();
+                return;
+            }
+            Control::Defaults(DefaultsControl::EmojiEverywhere) => {
+                self.press_emoji_everywhere();
                 return;
             }
             Control::Defaults(DefaultsControl::EmojiNoto) if self.view.general.emoji_pack != EmojiPack::Ready => {
@@ -1571,6 +1695,7 @@ impl SettingsApp {
                                     finder_system_default: Some(is_finder_default_folder_handler()),
                                     activity_system_default: Some(is_activity_default_task_manager()),
                                     media_system_default: Some(is_media_registered_default_app()),
+                                    emoji_everywhere: Some(EmojiEverywhere::now()),
                                 })
                                 .is_ok()
                                 && let Some(w) = wake
@@ -1582,6 +1707,7 @@ impl SettingsApp {
                     self.view.general.finder_system_default = false;
                     self.view.general.activity_system_default = false;
                     self.view.general.media_system_default = false;
+                    self.view.general.emoji_everywhere = EmojiEverywhere::Off;
                     self.mark_pane();
                 }
                 return;
@@ -3415,6 +3541,30 @@ mod tests {
                 Page::Defaults,
             ),
             (
+                "defaults-emoji-ready-everywhere-on-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-emoji-ready-everywhere-restart-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
+                "defaults-emoji-missing-everywhere-undone-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                9999.0,
+                false,
+                Page::Defaults,
+            ),
+            (
                 "window-buttons-apps-light",
                 shell_core::InterfaceTheme::Light,
                 1.0,
@@ -3526,6 +3676,12 @@ mod tests {
                     Some("failed") => EmojiPack::Failed,
                     Some("ready") => EmojiPack::Ready,
                     _ => EmojiPack::Missing,
+                },
+                emoji_everywhere: match name.split("everywhere-").nth(1).and_then(|state| state.split('-').next()) {
+                    Some("on") => EmojiEverywhere::On,
+                    Some("restart") => EmojiEverywhere::RestartToShow,
+                    Some("undone") => EmojiEverywhere::Undone,
+                    _ => EmojiEverywhere::Off,
                 },
             };
             scene.fit_popups(&mut layout, &appearance, general);
@@ -4751,6 +4907,7 @@ mod tests {
             Control::Defaults(DefaultsControl::EmojiKey),
             Control::Defaults(DefaultsControl::EmojiPack),
             Control::Defaults(DefaultsControl::EmojiNoto),
+            Control::Defaults(DefaultsControl::EmojiEverywhere),
             Control::Defaults(DefaultsControl::RestoreWindows),
         ] {
             assert!(
@@ -4831,9 +4988,31 @@ mod tests {
         app.activate(noto);
         assert_eq!(noto_shows(&app), Some((false, false)));
         run_and_check(&mut app, "back to Windows' emojis");
+        // In every app: on and off, and what an update of Windows undid is told.
+        let everywhere = Control::Defaults(DefaultsControl::EmojiEverywhere);
+        let shows = |app: &SettingsApp| everywhere.toggle_state_with(&app.view.appearance, app.view.general);
+        app.activate(everywhere);
+        assert_eq!(app.view.general.emoji_everywhere, EmojiEverywhere::RestartToShow);
+        assert_eq!(shows(&app), Some((true, false)));
+        let share = run_and_check(&mut app, "give them to every app");
+        assert!(share < 0.25, "one row changed and {share} of the window was drawn");
+        app.show_emoji_everywhere(EmojiEverywhere::Undone);
+        assert_eq!(shows(&app), Some((false, false)));
+        run_and_check(&mut app, "an update puts Windows' own back");
+        app.show_emoji_everywhere(EmojiEverywhere::Working(true));
+        app.activate(everywhere);
+        assert_eq!(app.view.general.emoji_everywhere, EmojiEverywhere::Working(true), "one at a time");
+        app.show_emoji_everywhere(EmojiEverywhere::On);
+        run_and_check(&mut app, "they are on");
         app.activate(pack);
         assert_eq!(app.view.general.emoji_pack, EmojiPack::Missing);
+        assert_eq!(shows(&app), Some((true, false)), "the apps have a font of their own");
         run_and_check(&mut app, "delete them");
+        app.activate(everywhere);
+        assert_eq!(shows(&app), Some((false, true)), "off, and nothing to turn on");
+        app.activate(everywhere);
+        assert_eq!(app.view.general.emoji_everywhere, EmojiEverywhere::RestartToHide);
+        run_and_check(&mut app, "take them back from every app");
         app.activate(Control::Defaults(DefaultsControl::EmojiKey));
         assert!(!app.view.appearance.defaults.emoji_win_dot);
         run_and_check(&mut app, "toggle Win+.");
@@ -4849,6 +5028,7 @@ mod tests {
         assert!(!app.view.general.finder_system_default);
         assert!(!app.view.general.activity_system_default);
         assert!(!app.view.general.media_system_default);
+        assert_eq!(app.view.general.emoji_everywhere, EmojiEverywhere::Off);
         run_and_check(&mut app, "restore Windows defaults");
         assert!(!app.needs_frame(false), "restore settled to 0% idle");
 

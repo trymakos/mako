@@ -75,8 +75,14 @@ impl EmojiPen {
         // every pointer is to a value alive through its call.
         unsafe {
             let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)?;
-            let (collection, family) = match face {
-                Face::File(file) => {
+            // Windows' own from their file: its list may name Google's (`everywhere`).
+            let file = match face {
+                Face::File(file) => Some(file.clone()),
+                Face::Windows => super::everywhere::windows_own(),
+                Face::Symbols => None,
+            };
+            let (collection, family) = match file {
+                Some(file) => {
                     let builder = dwrite.CreateFontSetBuilder()?;
                     builder.AddFontFile(
                         &dwrite.CreateFontFileReference(&HSTRING::from(file.as_path()), None)?,
@@ -90,7 +96,7 @@ impl EmojiPen {
                     name.pop();
                     (collection, HSTRING::from_wide(&name))
                 }
-                Face::Windows | Face::Symbols => {
+                None => {
                     let mut system = None;
                     // The base method: Windows' fonts and nothing else.
                     let base: windows::Win32::Graphics::DirectWrite::IDWriteFactory =

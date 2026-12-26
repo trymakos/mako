@@ -758,6 +758,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::EmojiEverywhere)),
+        title: |t| t.defaults_emoji_everywhere,
+        extras: &[|t| t.defaults, |t| t.defaults_emoji_section, |t| t.defaults_emoji_everywhere_hint],
+    },
+    IndexedItem {
+        page: Page::Defaults,
         control: Some(Control::Defaults(DefaultsControl::RestoreWindows)),
         title: |t| t.defaults_restore_windows,
         extras: &[

@@ -7,6 +7,7 @@ use shell_core::i18n::{SettingsStrings, fill};
 use super::desktop_page::DesktopControl;
 use super::clips_card;
 use super::layout::{CardKind, Control, DynamicSubtitle, GeneralState, Popup};
+use crate::emoji::everywhere::{self, Everywhere, NotDone};
 use crate::emoji::{PackState, pack};
 
 /// What there is on this PC of Google's emojis, as the pane shows it.
@@ -56,6 +57,84 @@ impl EmojiPack {
     }
 }
 
+/// Whether every app shows Google's emojis, as the pane shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EmojiEverywhere {
+    #[default]
+    Off,
+    /// The user is being asked whether to go on.
+    Asking,
+    /// It is being turned on, or off.
+    Working(bool),
+    On,
+    RestartToShow,
+    RestartToHide,
+    /// Windows put its own back.
+    Undone,
+    Refused,
+    Failed,
+}
+
+impl From<Everywhere> for EmojiEverywhere {
+    fn from(state: Everywhere) -> Self {
+        match state {
+            Everywhere::Off => Self::Off,
+            Everywhere::On => Self::On,
+            Everywhere::RestartToShow => Self::RestartToShow,
+            Everywhere::RestartToHide => Self::RestartToHide,
+            Everywhere::Undone => Self::Undone,
+        }
+    }
+}
+
+impl EmojiEverywhere {
+    pub fn now() -> Self {
+        everywhere::state().into()
+    }
+
+    /// Turns them on or off, and how that ended. Takes seconds.
+    pub fn set(on: bool) -> Self {
+        match everywhere::set(on) {
+            Ok(()) => Self::now(),
+            Err(NotDone::Refused) => Self::Refused,
+            Err(NotDone::Failed) => Self::Failed,
+        }
+    }
+
+    pub const fn is_on(self) -> bool {
+        matches!(self, Self::Asking | Self::Working(true) | Self::On | Self::RestartToShow)
+    }
+
+    /// Something is under way, and a press waits for it.
+    pub const fn is_busy(self) -> bool {
+        matches!(self, Self::Asking | Self::Working(_))
+    }
+
+    /// What is shown once `read` is how things are: why the last try did not work stays until then.
+    pub fn followed_by(self, read: Self) -> Self {
+        match self {
+            Self::Refused | Self::Failed if read == Self::Off => self,
+            Self::Asking | Self::Working(_) => self,
+            _ => read,
+        }
+    }
+
+    /// What its row says, given whether there is anything to turn on.
+    pub const fn says(self, pack: EmojiPack, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Off if !matches!(pack, EmojiPack::Ready) => t.defaults_emoji_everywhere_first,
+            Self::Off | Self::Asking | Self::Working(false) => t.defaults_emoji_everywhere_hint,
+            Self::Working(true) => t.defaults_emoji_everywhere_working,
+            Self::On => t.defaults_emoji_everywhere_on,
+            Self::RestartToShow => t.defaults_emoji_everywhere_restart_on,
+            Self::RestartToHide => t.defaults_emoji_everywhere_restart_off,
+            Self::Undone => t.defaults_emoji_everywhere_undone,
+            Self::Refused => t.defaults_emoji_everywhere_refused,
+            Self::Failed => t.defaults_emoji_everywhere_failed,
+        }
+    }
+}
+
 /// Controls owned exclusively by the Default Apps pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DefaultsControl {
@@ -79,6 +158,8 @@ pub(super) enum DefaultsControl {
     EmojiPack,
     /// Show Google's emojis in place of Windows'.
     EmojiNoto,
+    /// Have every app show Google's emojis in place of Windows' (`HKLM`).
+    EmojiEverywhere,
     /// Turn off Explorer, Task Manager and emoji overrides and restore Windows defaults.
     RestoreWindows,
 }
@@ -112,12 +193,16 @@ impl DefaultsControl {
                 let here = general.emoji_pack == EmojiPack::Ready;
                 (prefs.emoji_noto && here, !here)
             }
+            Self::EmojiEverywhere => {
+                let on = general.emoji_everywhere.is_on();
+                (on, !on && general.emoji_pack != EmojiPack::Ready)
+            }
             Self::EmojiPack | Self::RestoreWindows => return None,
         })
     }
 
     /// Toggles runtime `DefaultsPreferences` switches. OS-backed switches (`FinderSystem`,
-    /// `ActivitySystem`, `RestoreWindows`) and the emojis' download are handled in `settings::mod`.
+    /// `ActivitySystem`, `EmojiEverywhere`, `RestoreWindows`) and the emojis' download are handled in `settings::mod`.
     pub fn toggle_runtime(self, prefs: &mut DefaultsPreferences) -> bool {
         match self {
             Self::FinderWinE => prefs.finder_win_e = !prefs.finder_win_e,
@@ -134,6 +219,7 @@ impl DefaultsControl {
             | Self::ActivitySystem
             | Self::MediaSystem
             | Self::EmojiPack
+            | Self::EmojiEverywhere
             | Self::RestoreWindows => return false,
         }
         true
@@ -289,6 +375,12 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 7] {
                     t.defaults_emoji_noto,
                     t.defaults_emoji_noto_hint,
                 ),
+                // What it says changes: `EmojiEverywhere::says`.
+                sw(
+                    Control::Defaults(DefaultsControl::EmojiEverywhere),
+                    t.defaults_emoji_everywhere,
+                    t.defaults_emoji_everywhere_hint,
+                ),
             ],
         },
         Part {
@@ -373,6 +465,13 @@ mod tests {
         assert_eq!(DefaultsControl::EmojiNoto.toggle_state(&prefs, here), Some((true, false)));
         assert!(DefaultsControl::EmojiNoto.toggle_runtime(&mut prefs));
         assert_eq!(DefaultsControl::EmojiNoto.toggle_state(&prefs, here), Some((false, false)));
+        // The same goes for every app, but what is on can always be turned off.
+        let everywhere = DefaultsControl::EmojiEverywhere;
+        assert_eq!(everywhere.toggle_state(&prefs, missing_bins), Some((false, true)));
+        assert_eq!(everywhere.toggle_state(&prefs, here), Some((false, false)));
+        let on = GeneralState { emoji_everywhere: EmojiEverywhere::On, ..missing_bins };
+        assert_eq!(everywhere.toggle_state(&prefs, on), Some((true, false)));
+        assert!(!everywhere.toggle_runtime(&mut prefs), "it is Windows' to change, not a preference");
         assert!(DefaultsControl::EmojiKey.toggle_runtime(&mut prefs));
         assert_eq!(DefaultsControl::EmojiKey.toggle_state(&prefs, here), Some((false, false)));
 
@@ -381,6 +480,23 @@ mod tests {
             None
         );
         assert!(!DefaultsControl::RestoreWindows.toggle_runtime(&mut prefs));
+    }
+
+    #[test]
+    fn why_it_did_not_work_stays_until_things_change() {
+        use EmojiEverywhere::*;
+        for (shown, read, then) in [
+            (Refused, Off, Refused),
+            (Failed, Off, Failed),
+            (Failed, On, On),
+            (Off, Undone, Undone),
+            (On, Undone, Undone),
+            (RestartToShow, On, On),
+            (Asking, Off, Asking),
+            (Working(true), Off, Working(true)),
+        ] {
+            assert_eq!(shown.followed_by(read), then, "{shown:?} then {read:?}");
+        }
     }
 
     #[test]
