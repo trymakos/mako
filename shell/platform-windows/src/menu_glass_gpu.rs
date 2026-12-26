@@ -574,6 +574,13 @@ impl MenuMaterial {
         self
     }
 
+    /// With the edge of a macOS alert: a dark line around it, a fine light one inside, and a shadow
+    /// that falls further. Only the edge: the colours stay the theme's.
+    pub(crate) const fn with_alert_edge(mut self) -> Self {
+        self.turn_fx[3] = 1.0;
+        self
+    }
+
     /// The foreground `zoom` times its size, with its point `at` in the middle of the body.
     pub(crate) const fn with_zoom(mut self, at: [f32; 2], zoom: f32) -> Self {
         self.fuse_content = [at[0], at[1], zoom, 1.0];

@@ -259,6 +259,10 @@ trait GlassPanelController {
     fn is_popover(&self) -> bool {
         false
     }
+    /// Whether its glass has the edge of a macOS alert: a line all round, and a deeper shadow.
+    fn is_alert(&self) -> bool {
+        false
+    }
     /// How far the card has shrunk as it closes (`on_close`), or has yet to grow as it opens
     /// (`morphs_open`), its glass and all on it.
     fn glass_shrink(&self) -> Option<Shrink> {
@@ -289,6 +293,10 @@ trait GlassPanelController {
     /// Opened by a key no window of Mako's heard, over whatever is in front: Windows would not
     /// give it the keyboard for the asking.
     fn insists_on_foreground(&self) -> bool {
+        false
+    }
+    /// Whether it stays until it is answered, whatever else comes to the front or is clicked.
+    fn waits_for_answer(&self) -> bool {
         false
     }
     /// Where the card goes on screen, in place of beside the anchor.
@@ -352,7 +360,9 @@ mod battery;
 mod clipboard;
 mod clock;
 mod dialogs;
+mod downloaded;
 mod emoji;
+mod house;
 mod network;
 mod now_playing;
 mod place;
@@ -372,6 +382,7 @@ pub use dialogs::{
     Answer, WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_choice_dialog,
     show_confirm_dialog, show_force_quit_dialog, show_info_card_dialog, show_welcome_dialog,
 };
+pub(crate) use downloaded::{DownloadQuestion, ask_about_download};
 pub use emoji::prepare_emoji_picker;
 pub(crate) use emoji::show_emoji_picker;
 pub use network::show_network_panel;

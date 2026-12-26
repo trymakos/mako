@@ -420,7 +420,7 @@ fn set_flag(path: &Path, flag: FILE_FLAGS_AND_ATTRIBUTES, on: bool) -> bool {
     }
 }
 
-fn entry_of(path: &Path) -> FileEntry {
+pub(crate) fn entry_of(path: &Path) -> FileEntry {
     let meta = std::fs::metadata(path).ok();
     let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
     let at = |time: fn(&std::fs::Metadata) -> std::io::Result<SystemTime>| {
@@ -1101,7 +1101,7 @@ impl AppWindowHandler for InfoWindow {
 }
 
 /// What [`show`] says of a place.
-fn rect_of(told: &str) -> Option<ScreenRect> {
+pub(crate) fn rect_of(told: &str) -> Option<ScreenRect> {
     let numbers: Vec<i32> = told.split(',').map(|number| number.parse().ok()).collect::<Option<_>>()?;
     let [x, y, width, height] = numbers[..] else { return None };
     Some(ScreenRect::new(x, y, width, height))

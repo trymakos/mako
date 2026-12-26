@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -952,6 +952,12 @@ fn launch_through_shell(
     args: &[String],
     trace: Option<DockLaunchTrace>,
 ) -> Result<(), PortError> {
+    if args.is_empty() && crate::from_internet::opens(Path::new(exec)) {
+        if let Some(trace) = trace {
+            trace.record(format_args!("method=question target={exec:?}"));
+        }
+        return Ok(());
+    }
     if crate::elevation::is_elevated() {
         if let Some(trace) = trace {
             trace.record(format_args!("method=Explorer target={exec:?} argc={}", args.len()));

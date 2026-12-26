@@ -94,6 +94,23 @@ pub fn format_macos_date(
     }
 }
 
+/// The same, for the middle of a sentence: `"today at 14:27"`.
+pub fn format_macos_date_within(
+    unix_secs: i64,
+    utc_offset_secs: i32,
+    now_local: LocalDateTime,
+) -> String {
+    let text = format_macos_date(unix_secs, utc_offset_secs, now_local);
+    let day = unix_secs_to_local_datetime(unix_secs, utc_offset_secs).days_since_epoch();
+    // A month's name keeps its capital where the language gives it one.
+    if !(0..=1).contains(&(now_local.days_since_epoch() - day)) {
+        return text;
+    }
+    let mut letters = text.chars();
+    let first = letters.next().into_iter().flat_map(char::to_lowercase);
+    first.chain(letters).collect()
+}
+
 /// Formats a Finder Size column cell (`"--"` for folders, human-readable units for files).
 pub fn format_file_size(size_bytes: u64, is_dir: bool) -> String {
     if is_dir {
@@ -178,6 +195,16 @@ mod tests {
             format_macos_date(may5_secs, 0, now),
             "May 5, 2026 at 15:26"
         );
+    }
+
+    #[test]
+    fn a_date_in_a_sentence_has_no_capital_of_its_own() {
+        let now = unix_secs_to_local_datetime(days_from_civil(2026, 12, 4) * 86_400, 0);
+        let at = |day| format_macos_date_within(days_from_civil(2026, 12, day) * 86_400 + 60, 0, now);
+        assert_eq!(at(4), "today at 00:01");
+        assert_eq!(at(3), "yesterday at 00:01");
+        assert_eq!(at(2), "Dec 2, 2026 at 00:01");
+        with_language(Language::FrFr, || assert_eq!(at(4), "aujourd’hui à 00:01"));
     }
 
     #[test]

@@ -3,10 +3,12 @@ use super::agenda::*;
 use super::battery::*;
 use super::clock::*;
 use super::dialogs::*;
+use super::downloaded::{DownloadQuestion, DownloadedPanel, Part};
 use super::network::*;
 use super::now_playing::*;
 use super::spotlight::*;
 use super::tray::*;
+    use shell_core::i18n::with_language;
     use shell_core::{AudioDevice, MediaPlaybackState};
     use std::path::PathBuf;
 
@@ -902,7 +904,7 @@ use super::tray::*;
             };
             panel.draw(&mut canvas, None);
         }
-        let radius = 18.0 * scale;
+        let radius = panel.corner_radius_dip() * scale;
         let mut rgb = Vec::with_capacity(w * h * 3);
         for y in 0..h {
             for x in 0..w {
@@ -1161,6 +1163,163 @@ use super::tray::*;
         assert_eq!(given(&[VK_LEFT.0, VK_RETURN.0]), (true, false));
         assert_eq!(given(&[VK_TAB.0, VK_TAB.0, VK_TAB.0, VK_SPACE.0]), (false, true));
         assert_eq!(given(&[VK_ESCAPE.0]), (false, false));
+    }
+
+    /// The question about a file from the internet, whose answer to open counts in `opened`.
+    fn download_question(known: bool, scale: f32, opened: &std::rc::Rc<std::cell::Cell<u32>>) -> DownloadedPanel {
+        let t = shell_core::i18n::finder_strings();
+        let (name, when) = ("Instalador do Mako.exe", "hoje às 20:04");
+        let origin = fill(t.from_web_where, &[&"github.com", &when]);
+        let mut details = vec![format!("{}: 12 MB", t.size), format!("{}: C:\\Downloads", t.preview_where)];
+        let (title, text) = if known {
+            (fill(t.from_web_title, &[&name]), format!("{origin} {}", fill(t.from_web_maker, &[&"GitHub, Inc."])))
+        } else {
+            details.insert(0, origin);
+            (fill(t.from_web_unknown_title, &[&name]), t.from_web_unknown_text.to_string())
+        };
+        let question = DownloadQuestion {
+            title,
+            text,
+            details,
+            cancel: t.cancel.into(),
+            open: if known { t.open } else { t.from_web_open_anyway }.into(),
+            unknown: !known,
+        };
+        let opened = std::rc::Rc::clone(opened);
+        let mut panel = DownloadedPanel::new(question, scale, Box::new(move || opened.set(opened.get() + 1)));
+        panel.shown = Instant::now().checked_sub(Duration::from_secs(5));
+        panel
+    }
+
+    fn middle_of(panel: &DownloadedPanel, part: Part, scale: f32) -> (f32, f32) {
+        let rect = panel.rect_of(part);
+        (rect.cx() * scale, rect.cy() * scale)
+    }
+
+    #[test]
+    fn a_file_from_the_internet_opens_only_on_a_yes() {
+        let opened = std::rc::Rc::default();
+        let closes = |action: PanelAction| matches!(action, PanelAction::Close(_));
+        for known in [true, false] {
+            let new = || download_question(known, 1.5, &opened);
+            // Enter without having gone to a button, and Esc, are a no.
+            for key in [VK_RETURN, VK_ESCAPE] {
+                let mut panel = new();
+                assert!(closes(panel.on_key(key.0)) && !panel.opened);
+            }
+            assert!(!closes(new().on_key(VK_SPACE.0)));
+
+            // A press that ends elsewhere is no answer.
+            let mut panel = new();
+            let (x, y) = middle_of(&panel, Part::Open, 1.5);
+            panel.on_click(x, y);
+            assert!(!closes(panel.on_release(4.0, 4.0)) && !panel.opened);
+            // Nor is one on the words, or the end of the double click that asked.
+            assert!(matches!(panel.on_click(60.0, 160.0), PanelAction::None));
+            panel.shown = Some(Instant::now());
+            panel.on_click(x, y);
+            assert!(!closes(panel.on_release(x, y)) && !panel.opened);
+            let (x, y) = middle_of(&panel, Part::Cancel, 1.5);
+            panel.on_click(x, y);
+            assert!(closes(panel.on_release(x, y)) && !panel.opened);
+        }
+        assert_eq!(opened.get(), 0);
+
+        let mut panel = download_question(true, 1.5, &opened);
+        let (x, y) = middle_of(&panel, Part::Open, 1.5);
+        panel.on_click(x, y);
+        assert!(closes(panel.on_release(x, y)) && panel.opened);
+        assert_eq!(opened.get(), 1);
+        let mut panel = download_question(false, 1.0, &opened);
+        panel.on_key(VK_TAB.0);
+        panel.on_key(VK_RIGHT.0);
+        assert_eq!(panel.focus, Some(Part::Open));
+        assert!(closes(panel.on_key(VK_RETURN.0)) && panel.opened);
+        assert_eq!(opened.get(), 2);
+    }
+
+    #[test]
+    fn the_question_about_a_file_waits_and_tells_more_in_the_same_room() {
+        for lang in Language::ALL {
+            with_language(lang, || {
+                for known in [true, false] {
+                    let opened = std::rc::Rc::default();
+                    let mut panel = download_question(known, 1.0, &opened);
+                    assert!(panel.waits_for_answer());
+                    let size = panel.size_dip();
+                    let (x, y) = middle_of(&panel, Part::Help, 1.0);
+                    panel.on_click(x, y);
+                    panel.on_release(x, y);
+                    assert!(panel.detailed);
+                    assert_eq!(panel.size_dip(), size);
+                    // Backwards from nowhere is the last one, and around from it the first.
+                    panel.on_key(VK_UP.0);
+                    assert_eq!(panel.focus, Some(Part::Help));
+                    panel.on_key(VK_SPACE.0);
+                    assert!(!panel.detailed);
+                    panel.on_key(VK_DOWN.0);
+                    assert_eq!(panel.focus, Some(Part::Cancel));
+                    assert!(size.0 == 288.0 && (230.0..340.0).contains(&size.1), "{lang:?} {size:?}");
+                    assert_eq!(opened.get(), 0);
+                }
+            });
+        }
+    }
+
+    /// Through the real glass, over `backdrop-<known or unknown>.raw` of the folder (400 by 400 pixels
+    /// of BGRA, the panel 56 in from the top-left) when there is one.
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows downloaded_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes pictures to look at"]
+    fn downloaded_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        const PAGE: u32 = 400;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let page = |known: bool, dark: bool| -> Vec<u32> {
+            let name = if known { "backdrop-known.raw" } else { "backdrop-unknown.raw" };
+            match std::fs::read(dir.join(name)) {
+                Ok(told) => {
+                    told.as_chunks().0.iter().map(|&px| u32::from_le_bytes(px) | 0xFF00_0000).collect()
+                }
+                Err(_) => vec![if dark { 0xFF20_2428 } else { 0xFFF2_F3F5 }; (PAGE * PAGE) as usize],
+            }
+        };
+        with_language(Language::PtBr, || {
+            for (dark, theme) in [(true, "dark"), (false, "light")] {
+                for (known, state) in [(true, "known"), (false, "unknown"), (true, "more"), (false, "keys")] {
+                    for scale in [1.0, 2.0] {
+                        let mut panel = download_question(known, scale, &std::rc::Rc::default());
+                        panel.detailed = state == "more";
+                        panel.focus = (state == "keys").then_some(Part::Open);
+                        let side = (PAGE as f32 * scale) as u32;
+                        let page = page(known, dark);
+                        let at = |n: u32| (n as f32 / scale) as u32;
+                        let backdrop: Vec<u32> = (0..side * side)
+                            .map(|i| page[(at(i / side) * PAGE + at(i % side)) as usize])
+                            .collect();
+                        let look = if dark { DockTheme::dark() } else { DockTheme::light() };
+                        let margin = 56.0 * scale;
+                        let rgb = render_panel_glass(
+                            &gpu, &mut panel, scale, &look, (side, side), margin, &backdrop, 0.0, 1.0,
+                        );
+                        let name = format!("downloaded-{theme}-{state}-{scale}x.png");
+                        std::fs::write(dir.join(name), crate::test_png::encode_png(side, side, &rgb)).unwrap();
+                        if state == "unknown" {
+                            // Another of Mako's alerts over the same page: the two are to look alike.
+                            let mut other = custom_icon_error(Language::PtBr);
+                            let rgb = render_panel_glass(
+                                &gpu, &mut other, scale, &look, (side, side), 20.0 * scale, &backdrop, 0.0, 1.0,
+                            );
+                            let name = format!("downloaded-{theme}-beside-{scale}x.png");
+                            std::fs::write(dir.join(name), crate::test_png::encode_png(side, side, &rgb)).unwrap();
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// The glass error of a picture that cannot be an app's icon (`custom_icons`).

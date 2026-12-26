@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     IAssocHandler, IContextMenu, IContextMenu2, IContextMenu3, IShellDispatch4, IShellFolder,
     IShellItem, IShellItemArray, IShellLinkW, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
-    SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHAssocEnumHandlers,
+    SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SEE_MASK_UNICODE, SHAssocEnumHandlers,
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHELLEXECUTEINFOW,
     SHObjectProperties, SHOP_FILEPATH, SHOpenWithDialog, Shell, ShellExecuteExW, ShellLink,
 };
@@ -64,11 +64,15 @@ pub(super) fn shared_desktop() -> Option<PathBuf> {
 
 /// Runs a verb of the shell's on a path. Returns whether the shell took it.
 pub(crate) fn run_verb(path: &Path, verb: PCWSTR) -> bool {
+    execute(path, verb, 0)
+}
+
+fn execute(path: &Path, verb: PCWSTR, how: u32) -> bool {
     let file = wide(path);
     let folder = path.parent().map(wide).unwrap_or_default();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | how,
         lpVerb: verb,
         lpFile: PCWSTR(file.as_ptr()),
         lpDirectory: PCWSTR(folder.as_ptr()),
@@ -79,9 +83,17 @@ pub(crate) fn run_verb(path: &Path, verb: PCWSTR) -> bool {
     unsafe { ShellExecuteExW(&raw mut info) }.is_ok()
 }
 
-/// Opens a file with the program it is opened with.
+/// Opens a file with the program it is opened with. One from the internet may be asked about first
+/// (`crate::from_internet`).
 pub(crate) fn open(path: &Path) {
-    run_verb(path, PCWSTR::null());
+    if !crate::from_internet::opens(path) {
+        run_verb(path, PCWSTR::null());
+    }
+}
+
+/// Opens a file from the internet that was just asked about: Windows does not ask again.
+pub(crate) fn open_asked(path: &Path) {
+    execute(path, PCWSTR::null(), SEE_MASK_NOZONECHECKS);
 }
 
 /// Opens a folder in Mako's Finder when `use_finder` is enabled, otherwise directly in Windows
@@ -331,6 +343,10 @@ pub(crate) fn run_helper(args: &[std::ffi::OsString]) -> bool {
         return false;
     };
     match what {
+        crate::from_internet::ARG => {
+            crate::from_internet::run(args);
+            true
+        }
         PROPERTIES_ARG => {
             if let Some(path) = args.get(1) {
                 let _ole = OleInitGuard::init();

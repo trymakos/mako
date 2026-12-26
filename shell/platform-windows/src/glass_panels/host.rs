@@ -213,6 +213,7 @@ pub(super) struct Extras {
     zoom: Option<([f32; 2], f32)>,
     loose: Option<[f32; 4]>,
     popover: bool,
+    alert: bool,
 }
 
 impl Extras {
@@ -249,6 +250,7 @@ impl Extras {
                 ]
             }),
             popover: panel.is_popover(),
+            alert: panel.is_alert(),
         }
     }
 
@@ -264,6 +266,9 @@ impl Extras {
         }
         if self.popover {
             material = material.as_popover();
+        }
+        if self.alert {
+            material = material.with_alert_edge();
         }
         material
     }
@@ -800,6 +805,15 @@ impl PanelRuntime<'_> {
         None
     }
 
+    /// Closes over a click elsewhere, or something else coming to the front, unless the panel waits
+    /// to be answered.
+    fn close_unanswered(&mut self) {
+        if !self.controller.waits_for_answer() {
+            self.outcome = PanelOutcome::Closed;
+            self.done.store(true, Ordering::Release);
+        }
+    }
+
     pub(super) fn inside_card(&self, lx: f32, ly: f32) -> bool {
         lx >= 0.0 && lx <= self.cap_w && ly >= 0.0 && ly <= self.cap_h
     }
@@ -1067,8 +1081,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let lx = x - rt.cap_x;
             let ly = y - rt.cap_y;
             if !rt.inside_card(lx, ly) {
-                rt.outcome = PanelOutcome::Closed;
-                rt.done.store(true, Ordering::Release);
+                rt.close_unanswered();
                 return LRESULT(0);
             }
             rt.dragging = true;
@@ -1112,8 +1125,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let lx = x - rt.cap_x;
             let ly = y - rt.cap_y;
             if !rt.inside_card(lx, ly) {
-                rt.outcome = PanelOutcome::Closed;
-                rt.done.store(true, Ordering::Release);
+                rt.close_unanswered();
                 return LRESULT(0);
             }
             let action = rt.controller.on_right_click(lx, ly);
@@ -1193,11 +1205,11 @@ unsafe extern "system" fn panel_wnd_proc(
                 && !rt.context_menu_open
                 && rt.opened_at.elapsed() >= Duration::from_millis(80)
             {
-                rt.outcome = PanelOutcome::Closed;
-                rt.done.store(true, Ordering::Release);
+                rt.close_unanswered();
             }
             return LRESULT(0);
         }
+        WM_APP_DISMISS_POPUP if rt.controller.waits_for_answer() => return LRESULT(0),
         WM_APP_DISMISS_POPUP => {
             // A click on the Dock or the top bar closes the panel: at once when something opens
             // in its place, with its own closing motion when its item was clicked again.
@@ -1206,12 +1218,14 @@ unsafe extern "system" fn panel_wnd_proc(
             rt.done.store(true, Ordering::Release);
             return LRESULT(0);
         }
-        WM_KILLFOCUS | WM_CANCELMODE | WM_CLOSE => {
-            if msg == WM_CLOSE
-                || (!rt.context_menu_open && rt.opened_at.elapsed() >= Duration::from_millis(80))
-            {
-                rt.outcome = PanelOutcome::Closed;
-                rt.done.store(true, Ordering::Release);
+        WM_CLOSE => {
+            rt.outcome = PanelOutcome::Closed;
+            rt.done.store(true, Ordering::Release);
+            return LRESULT(0);
+        }
+        WM_KILLFOCUS | WM_CANCELMODE => {
+            if !rt.context_menu_open && rt.opened_at.elapsed() >= Duration::from_millis(80) {
+                rt.close_unanswered();
             }
             return LRESULT(0);
         }

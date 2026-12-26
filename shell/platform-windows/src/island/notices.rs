@@ -2,6 +2,7 @@
 //! privacy settings, which Mako neither changes nor goes around.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -83,7 +84,7 @@ impl Notice {
         let target = format!("shell:AppsFolder\\{}", self.app_id);
         let id = self.id;
         let _ = std::thread::Builder::new().name("mako-island-open".into()).spawn(move || {
-            if open_as_user(&target, "").is_ok() {
+            if crate::from_internet::opens(Path::new(&target)) || open_as_user(&target, "").is_ok() {
                 forget(id);
             }
         });

@@ -17,9 +17,14 @@ impl PanelFonts {
     pub(super) fn style(&self, role: FontRole) -> TextStyle {
         use mako_ui::tokens::Typography;
         let (semibold, dip) = match role {
+            FontRole::Strong => {
+                let face = mako_ui::text::FontFace::Bold;
+                return TextStyle { face, ..TextStyle::new(true, Typography::BODY, self.scale) };
+            }
             FontRole::Regular => (false, Typography::BODY),
             FontRole::Semibold => (true, Typography::BODY),
             FontRole::Title => (true, 15.0),
+            FontRole::Help => (false, 16.0),
             FontRole::Small => (false, Typography::FOOTNOTE),
             FontRole::LargeNum => (true, 22.0),
         };
@@ -31,7 +36,11 @@ impl PanelFonts {
 pub(super) enum FontRole {
     Regular,
     Semibold,
+    /// Bold, for what an alert asks.
+    Strong,
     Title,
+    /// The `?` of a button that tells more.
+    Help,
     Small,
     LargeNum,
 }

@@ -126,7 +126,11 @@ pub(super) fn open(target: &str) {
     let target = target.to_string();
     let _ = std::thread::Builder::new()
         .name("mako-island-open".into())
-        .spawn(move || open_as_user(&target, ""));
+        .spawn(move || {
+            if !crate::from_internet::opens(Path::new(&target)) {
+                let _ = open_as_user(&target, "");
+            }
+        });
 }
 
 /// Has `hwnd` take what `carrier` hands over, which comes from a process with fewer rights than an

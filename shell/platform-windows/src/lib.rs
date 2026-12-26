@@ -51,6 +51,8 @@ pub mod file_dialogs;
 #[cfg(windows)]
 pub mod file_info;
 #[cfg(windows)]
+mod from_internet;
+#[cfg(windows)]
 pub mod quick_actions;
 #[cfg(windows)]
 pub mod transfer;

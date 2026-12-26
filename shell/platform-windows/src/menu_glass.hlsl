@@ -38,7 +38,7 @@ cbuffer MenuGlass : register(b0) {
     float4 going;       // the page turned away from: how far right of its place, its opacity (0: gone), how far what is scrolled fades at the top and the bottom of it
     float4 tip;         // a name shown over the page, which does not turn with it, nor on a menu ends with the glass: left, top, right, bottom
     float4 aside;       // how far the glass is macOS's Spotlight's (`GlassFace::calm`), the colour of the dyed cards
-    float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), whether it is a popover's glass (0/1), how much of the launcher's glass is its theme's own (0..1)
+    float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), whether it is a popover's glass (0/1), how much of the launcher's glass is its theme's own (0..1), whether its edge is an alert's (0/1)
     float4 cards[32];   // per raised card: centre.xy, half-size.xy
     float4 card_fx[32]; // its corner radius, lift (0..1), whether it stays (0), turns with the page (1) or is cut where its view ends too (2), or goes with the page turned away from (3, 4), or stays and gives way to what splits (5); how much of the dye it has (0..1)
     float4 split_room;  // where what splits into drops is (`GlassSplit`), with its shadow: left, top, right, bottom
@@ -1022,6 +1022,31 @@ float3 popover_glass(float3 color, bool dark) {
     return saturate(kept + (color - luma) * (dark ? 0.42 : 0.62));
 }
 
+// The edge of an alert, as measured on macOS 26's; its colours are the theme's, as any panel's.
+// How far (pixels) it bends what is seen through it, `depth` DIPs in: a narrower edge than a
+// menu's (`menu_lens`), and twice as deep. It shows what is 40 DIPs further in, and 9 DIPs in nothing.
+float alert_lens(float depth) {
+    float band = max(1.5 * dock_optics.z, 0.1);
+    return 2.5 * dock_pill.y * (dock_optics.x - 1.0) / 0.52 * saturate(1.0 - depth / band);
+}
+
+// The light on it in the dark, `there` how much of the glass here is that line: the same all round, a
+// fifth of the way to white, which stands out as much from the glass as it does there.
+float3 alert_rim(float3 color, float there, float much) {
+    return lerp(color, 1.0, saturate(0.21 * there * much / 0.825));
+}
+
+// How dark it is around an alert, `d` pixels out from where it faces `normal`: its shadow, twice as
+// deep below as beside it and half as deep above, and a line all round, half a DIP wide and never less
+// than a pixel. The shadow is what `coverage` leaves of the pixel.
+float alert_around(float2 normal, float d, float turns, float coverage, bool dark) {
+    float dpi = geometry.x;
+    float far = saturate(1.0 - max(d, 0.0) / ((28.0 + 7.0 * normal.y) * dpi));
+    float cast = (0.21 + normal.y * (0.146 + 0.054 * normal.y)) * far * far;
+    float there = share(max(0.5 * dpi, 1.0) - d, turns) - share(-d, turns);
+    return cast * (1.0 - coverage) + (dark ? 0.90 : 0.32) * there * (1.0 - cast);
+}
+
 // Glass of the theme that carries text: light glass is lifted and dark glass dimmed, as far as the
 // tone asks for (`dock_light.w`). With less of it the glass is clear, its text follows what is
 // behind (`glass_ink.rs`), and only where that goes against the text is it helped: a little on clear
@@ -1605,7 +1630,11 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         ? 0.45 * lerp(side_x * side_x, 1.0, tile_card) * hairline(d, turns, true, cast)
         : lerp(contact(normal, d_dip, 0.0) * (1.0 - coverage), hairline(d, turns, dark, cast),
             frost_mix);
+    bool alert = turn_fx.w > 0.5;
     float shadow_alpha = (cast * (1.0 - coverage) + line_there) * lip_shadow_mask * material.x;
+    if (alert) {
+        shadow_alpha = alert_around(normal, d, turns, coverage, dark) * material.x;
+    }
     if (stem.y < 0.0) {
         // The island's: its own shape a little lower and rounder, the same all the way round, with
         // no line along its sides and none where it meets the top edge.
@@ -1640,6 +1669,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             bool pieces = tiles_info.x > 0.5;
             if (pieces) {
                 offset = -bent * piece_lens(shape, depth);
+            } else if (alert) {
+                offset = -bent * alert_lens(depth) * lens_there;
             }
             float2 center = p + offset;
 
@@ -1654,9 +1685,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             float2 along = bent * blur;
             float2 across = float2(-bent.y, bent.x) * blur;
             // Subtle RGB chromatic dispersion confined to the outer curved squircle lip. macOS 27's
-            // pieces have none: what their rims bend keeps its colours.
+            // pieces and macOS' alerts have none: what their rims bend keeps its colours.
             float2 split = float2(0.0, 0.0);
-            if (depth < prism_width && !pieces) {
+            if (depth < prism_width && !pieces && !alert) {
                 float u = depth / prism_width;
                 split = (offset * dock_optics.y - normal * max(dock_optics.y - 0.18, 0.0) * 20.0 * dpi) * (1.0 - u * u);
             }
@@ -1747,8 +1778,10 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         } else [branch] if (depth < 18.0) {
             // Deeper in no light of the rim is left.
             float line_wide = max(0.89 * dpi, 1.0);
-            float3 rim = menu_rim(
-                color, normal, depth, along_edge(d, line_wide, turns), dark, rim_much);
+            float bright = along_edge(d, line_wide, turns);
+            float3 rim = alert && dark
+                ? alert_rim(color, bright, rim_much)
+                : menu_rim(color, normal, depth, bright, dark, rim_much);
             [branch] if (frost_mix < 1.0) {
                 rim = lerp(edge_light(color, normal, depth, rim_much, 0.0), rim, frost_mix);
             }

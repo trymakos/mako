@@ -129,7 +129,7 @@ pub(crate) fn open_attachment(dir: &Path, att: &AttachmentRef) {
     let Some(path) = safe_child(dir, &att.file_name) else {
         return;
     };
-    if !path.exists() {
+    if !path.exists() || crate::from_internet::opens(&path) {
         return;
     }
     let wide = crate::tracker::to_wide_null(&path.to_string_lossy());
