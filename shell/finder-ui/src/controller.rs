@@ -3897,6 +3897,38 @@ impl FinderController {
                 }
             }
         }
+        // The columns look for the file chosen in them by its path. What a folder has goes with it.
+        let rename = |path: &mut PathBuf| {
+            let named = renamed_pairs.iter().find_map(|(from, to)| {
+                let rest = path.strip_prefix(from).ok()?;
+                Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+            });
+            if let Some(named) = named {
+                *path = named;
+            }
+        };
+        for col in &mut self.model.active_tab_mut().miller_columns {
+            rename(&mut col.path);
+            col.entries.iter_mut().for_each(|file| rename(&mut file.path));
+        }
+    }
+
+    /// Chooses one file of the folder, as a click on it does, and brings it into sight.
+    pub fn choose_entry(&mut self, vis_idx: usize, effects: &mut Vec<FinderEffect>) {
+        self.model.active_tab_mut().selection.select_only(vis_idx);
+        if self.model.config.view_mode != ViewMode::Columns {
+            self.ensure_entry_visible(vis_idx);
+            return;
+        }
+        // Each column keeps by itself what is chosen in it.
+        let tab = self.model.active_tab();
+        let place = tab.visible_entry(vis_idx).and_then(|entry| {
+            let files = &tab.miller_columns.first()?.entries;
+            files.iter().position(|file| file.path == entry.path)
+        });
+        if let Some(place) = place {
+            self.choose_in_column(0, place, effects);
+        }
     }
 
     /// Scrolls the content viewport just enough to keep `vis_idx` visible (e.g. when starting
@@ -4439,6 +4471,7 @@ impl FinderController {
             } else if lost || tab.location == FinderLocation::ThisPc {
                 let tab = &mut self.model.tabs[at];
                 tab.location = FinderLocation::ThisPc;
+                tab.reset_miller_for_location(&FinderLocation::ThisPc);
                 let (tab_id, location) = (tab.id, FinderLocation::ThisPc);
                 effects.push(FinderEffect::LoadLocation { tab_id, location });
             }
@@ -4794,6 +4827,9 @@ impl FinderController {
             }
             FinderHitTarget::MillerColumnBg(col_idx) => {
                 let col = self.model.active_tab().miller_columns.get(col_idx)?;
+                if col.path.as_os_str().is_empty() {
+                    return None;
+                }
                 Some(DropTarget::MillerColumnBackground {
                     col_idx,
                     dir: col.path.clone(),
@@ -4850,9 +4886,12 @@ impl FinderController {
             .filter(|dir| self.takes_files(dir))
     }
 
-    /// Nothing is put on a disc or on a disk image, which are only read.
+    /// Nothing is put on a disc or on a disk image, which are only read, nor in a column that is
+    /// of no folder.
     fn takes_files(&self, dir: &std::path::Path) -> bool {
-        !is_in_the_trash(dir) && !self.model.drive_for_path(dir).is_some_and(|disk| disk.read_only)
+        !dir.as_os_str().is_empty()
+            && !is_in_the_trash(dir)
+            && !self.model.drive_for_path(dir).is_some_and(|disk| disk.read_only)
     }
 
     /// The folder a search starts in, or an empty path for all the disks.
@@ -6428,6 +6467,83 @@ mod tests {
             selected,
             vec![PathBuf::from(r"C:\Users\Deon\BigFolder\file_35.txt")]
         );
+    }
+
+    #[test]
+    fn the_headings_sort_the_files_of_every_view() {
+        for view in [ViewMode::List, ViewMode::Icons, ViewMode::Columns, ViewMode::Gallery] {
+            let mut ctrl = sample_controller();
+            ctrl.model.set_view_mode(view);
+            ctrl.recompute_layout();
+            let layout = &ctrl.layout;
+            assert_eq!(layout.content_viewport.y, layout.list_header_rect.bottom(), "{view:?}");
+            let kind = layout.list_columns.iter().find(|heading| heading.column == SortColumn::Kind);
+            let (x, y) = kind.map(|heading| (heading.rect.center_x(), heading.rect.center_y())).unwrap();
+            let press = |ctrl: &mut FinderController| {
+                let (button, mods) = (MouseButton::Left, Modifiers::default());
+                ctrl.handle_input(UiInput::PointerDown { x, y, button, mods });
+                ctrl.handle_input(UiInput::PointerUp { x, y, button, mods });
+            };
+            press(&mut ctrl);
+            assert_eq!(ctrl.model.active_sort(), (SortColumn::Kind, SortOrder::Asc), "{view:?}");
+            press(&mut ctrl);
+            assert_eq!(ctrl.model.active_sort(), (SortColumn::Kind, SortOrder::Desc), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn the_disks_show_in_columns_and_nothing_is_put_among_them() {
+        let mut ctrl = sample_controller();
+        ctrl.model.set_view_mode(ViewMode::Columns);
+        let disks = ctrl.model.active_tab().entries.clone();
+        let tab = ctrl.model.active_tab_mut();
+        tab.show_instead(FinderLocation::ThisPc);
+        tab.set_entries(disks, SortColumn::Name, SortOrder::Asc, true, None);
+        ctrl.recompute_layout();
+        assert_eq!(ctrl.layout.miller_columns[0].rows.len(), 2);
+        assert_eq!(ctrl.current_writable_dir(), None);
+
+        // What one of them has opens beside it, and there files can be put.
+        let mut effects = Vec::new();
+        ctrl.choose_in_column(0, 0, &mut effects);
+        ctrl.model.active_tab_mut().active_miller_col = 1;
+        assert_eq!(ctrl.current_writable_dir(), Some(PathBuf::from(r"C:\Users\Deon\Documents")));
+    }
+
+    #[test]
+    fn a_file_shown_to_the_person_is_chosen_in_every_view() {
+        let readme = PathBuf::from(r"C:\Users\Deon\readme.md");
+        for view in [ViewMode::Columns, ViewMode::List, ViewMode::Icons, ViewMode::Gallery] {
+            let mut ctrl = sample_controller();
+            ctrl.model.set_view_mode(view);
+            ctrl.recompute_layout();
+            let place = |ctrl: &FinderController, path: &PathBuf| {
+                let tab = ctrl.model.active_tab();
+                (0..tab.visible_len()).find(|at| tab.visible_entry(*at).unwrap().path == *path).unwrap()
+            };
+            let mut effects = Vec::new();
+            ctrl.choose_entry(place(&ctrl, &readme), &mut effects);
+            assert_eq!(ctrl.selected_paths_for_active_view(), vec![readme.clone()], "{view:?}");
+            if view != ViewMode::Columns {
+                continue;
+            }
+            assert!(ctrl.layout.miller_inspector.is_some(), "what is known of the file shows");
+
+            // A folder opens in the next column, and it is the one whose name is written.
+            let folder = PathBuf::from(r"C:\Users\Deon\Documents");
+            ctrl.choose_entry(place(&ctrl, &folder), &mut effects);
+            assert!(effects.iter().any(
+                |effect| matches!(effect, FinderEffect::LoadMillerColumn { col_idx: 1, dir, .. } if *dir == folder)
+            ));
+            ctrl.start_inline_rename();
+            assert_eq!(ctrl.model.rename.as_ref().map(|rename| rename.target_path.clone()), Some(folder.clone()));
+
+            // With its new name it is still the one chosen when the folder is read again.
+            let named = PathBuf::from(r"C:\Users\Deon\Papers");
+            ctrl.remap_pending_selection(&[(folder, named.clone())]);
+            assert_eq!(ctrl.selected_paths_for_active_view(), vec![named.clone()]);
+            assert_eq!(ctrl.model.active_tab().miller_columns[1].path, named);
+        }
     }
 
     #[test]

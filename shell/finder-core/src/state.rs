@@ -151,6 +151,17 @@ impl MillerColumn {
     pub fn selected_entry(&self) -> Option<&FileEntry> {
         self.selected_index.and_then(|i| self.entries.get(i))
     }
+
+    /// Changes the files or their order. The same file stays chosen, wherever it is now, and
+    /// none when it is gone: then this tells `false`.
+    fn keeping_the_choice(&mut self, change: impl FnOnce(&mut Vec<FileEntry>)) -> bool {
+        let chosen = self.selected_entry().map(|entry| entry.path.clone());
+        change(&mut self.entries);
+        self.selected_index = chosen
+            .as_ref()
+            .and_then(|path| self.entries.iter().position(|entry| entry.path == *path));
+        self.selected_index.is_some() == chosen.is_some()
+    }
 }
 
 /// Hidden or illegal Windows filename characters rejected while editing a name.
@@ -880,9 +891,7 @@ impl FinderTab {
     pub fn reset_miller_for_location(&mut self, loc: &FinderLocation) {
         self.miller_columns.clear();
         self.active_miller_col = 0;
-        if let FinderLocation::Directory(dir) = loc {
-            self.miller_columns.push(MillerColumn::new(dir.clone()));
-        }
+        self.miller_columns.extend(loc.first_column().map(MillerColumn::new));
     }
 
     pub fn set_entries(
@@ -925,6 +934,7 @@ impl FinderTab {
         if matches!(self.location, FinderLocation::Search { .. }) {
             // More are found while the first are being chosen from.
             self.keeping_the_selection(add);
+            self.sync_first_miller_column();
         } else {
             add(self);
             self.rebuild_visible_indices();
@@ -944,18 +954,27 @@ impl FinderTab {
     }
 
     fn sync_first_miller_column(&mut self) {
-        if let FinderLocation::Directory(ref dir) = self.location {
-            if let Some(col0) = self.miller_columns.first_mut()
-                && col0.path == *dir
-            {
-                col0.entries = self.entries.clone();
-                col0.is_loading = false;
-            } else if self.miller_columns.is_empty() {
-                let mut col0 = MillerColumn::new(dir.clone());
-                col0.entries = self.entries.clone();
-                col0.is_loading = false;
-                self.miller_columns.push(col0);
-            }
+        let Some(place) = self.location.first_column() else {
+            return;
+        };
+        if self.miller_columns.is_empty() {
+            self.miller_columns.push(MillerColumn::new(place.clone()));
+        }
+        if self.miller_columns[0].path == place {
+            self.fill_miller_column(0, self.entries.clone());
+        }
+    }
+
+    /// Gives a column the files that were read. When the one chosen in it is gone, what it had
+    /// open in the next ones closes.
+    pub fn fill_miller_column(&mut self, col_idx: usize, files: Vec<FileEntry>) {
+        let Some(col) = self.miller_columns.get_mut(col_idx) else {
+            return;
+        };
+        col.is_loading = false;
+        if !col.keeping_the_choice(|old| *old = files) {
+            self.miller_columns.truncate(col_idx + 1);
+            self.active_miller_col = self.active_miller_col.min(col_idx);
         }
     }
 
@@ -964,7 +983,9 @@ impl FinderTab {
             sort_entries(&mut tab.entries, sort_col, sort_order, folders_first);
         });
         for col in &mut self.miller_columns {
-            sort_entries(&mut col.entries, sort_col, sort_order, folders_first);
+            col.keeping_the_choice(|files| {
+                sort_entries(files, sort_col, sort_order, folders_first);
+            });
         }
     }
 
@@ -1269,9 +1290,9 @@ impl FinderModel {
         if mode == ViewMode::Columns {
             let tab = self.active_tab_mut();
             if tab.miller_columns.is_empty()
-                && let FinderLocation::Directory(ref dir) = tab.location
+                && let Some(place) = tab.location.first_column()
             {
-                let mut col = MillerColumn::new(dir.clone());
+                let mut col = MillerColumn::new(place);
                 col.entries = tab.entries.clone();
                 col.is_loading = tab.is_loading;
                 tab.miller_columns.push(col);
@@ -1731,6 +1752,65 @@ mod tests {
         assert_eq!(load2, Some(PathBuf::from(r"C:\Root\SubB")));
         assert_eq!(tab.miller_columns.len(), 2);
         assert_eq!(tab.miller_columns[1].path, PathBuf::from(r"C:\Root\SubB"));
+    }
+
+    #[test]
+    fn a_column_keeps_the_file_chosen_in_it_and_not_its_place() {
+        let folder = |names: &[&str]| -> Vec<FileEntry> {
+            names.iter().map(|name| raw_dir(name, &format!(r"C:\Root\{name}"))).collect()
+        };
+        let fill = |tab: &mut FinderTab, names: &[&str]| {
+            tab.set_entries(folder(names), SortColumn::Name, SortOrder::Asc, true, None);
+        };
+        let chosen = |tab: &FinderTab| {
+            tab.active_entry_for_view(ViewMode::Columns).map(|entry| entry.name.clone())
+        };
+        let mut tab = FinderTab::new(1, FinderLocation::Directory(PathBuf::from(r"C:\Root")));
+        fill(&mut tab, &["B", "C"]);
+        tab.select_miller_entry(0, 1);
+
+        // Another file comes before it, as when something is downloaded.
+        fill(&mut tab, &["A", "B", "C"]);
+        assert_eq!(chosen(&tab).as_deref(), Some("C"));
+        assert_eq!(tab.miller_columns.len(), 2, "and what it has stays open");
+
+        tab.resort(SortColumn::Name, SortOrder::Desc, true);
+        assert_eq!(chosen(&tab).as_deref(), Some("C"));
+
+        // Deleted: nothing is chosen in its place, and what it had closes.
+        fill(&mut tab, &["A", "B"]);
+        assert_eq!(chosen(&tab), None);
+        assert_eq!(tab.miller_columns.len(), 1);
+    }
+
+    #[test]
+    fn a_place_that_is_no_folder_has_a_column_too() {
+        let search = FinderLocation::Search {
+            root: PathBuf::new(),
+            query: "a".to_string(),
+            filter: crate::search::SearchFilter::default(),
+        };
+        let places = [
+            FinderLocation::ThisPc,
+            FinderLocation::Recents,
+            FinderLocation::Applications,
+            FinderLocation::Trash,
+            FinderLocation::Tag(TagColor::Red),
+            search,
+        ];
+        let disks = || vec![raw_dir("C", r"C:\"), raw_dir("D", r"D:\")];
+        for place in places {
+            let mut tab = FinderTab::new(1, FinderLocation::Directory(PathBuf::from(r"C:\Root")));
+            tab.show_instead(place.clone());
+            assert!(tab.miller_columns[0].is_loading, "{place:?}");
+            tab.set_entries(disks(), SortColumn::Name, SortOrder::Asc, true, None);
+            assert_eq!(tab.miller_columns[0].entries.len(), 2, "{place:?}");
+            assert_eq!(tab.select_miller_entry(0, 1), Some(PathBuf::from(r"D:\")));
+            assert_eq!(tab.miller_columns.len(), 2);
+        }
+        let mut tab = FinderTab::new(1, FinderLocation::ThisPc);
+        tab.show_nowhere();
+        assert!(tab.miller_columns.is_empty());
     }
 
     #[test]

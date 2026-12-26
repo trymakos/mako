@@ -947,12 +947,9 @@ impl FinderLayout {
                 (main_w, None)
             };
 
-        // 5. List View Column Headers (Name flexes to fill remaining width cleanly)
-        let list_header_h = if model.config.view_mode == ViewMode::List {
-            (26.0 * s).round()
-        } else {
-            0.0
-        };
+        // 5. Headings, over the files of every view, as they say the order too (Name flexes to
+        // fill the width that is left)
+        let list_header_h = (26.0 * s).round();
         let list_header_rect = RectF::new(main_x, content_top, list_area_w, list_header_h);
         let row_inset_x = (10.0 * s).round();
         let inner_w = (list_area_w - row_inset_x * 2.0).max(200.0);

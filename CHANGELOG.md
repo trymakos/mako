@@ -47,6 +47,9 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
   - *This PC* and the sidebar show how much is free, and what is plugged in or taken out appears and goes at once. External disks, discs, disk images and servers have an eject button, also Ctrl+E.
   - A disk is renamed in place. A locked one asks for its password, and an external one can be erased, both in Windows' own windows.
 - **Every kind of file has an icon of Mako's own, with its extension on it**, in the Finder, on the desktop, in Get Info, in Quick Look and while it is copied: 136 extensions, from songs and films to code, fonts, 3D models and installers. Archives are Mako's folder with a zipper, each format in its colour. A file still shows its preview, and a program its own icon, when there is one.
+- **The Finder's headings are over every view**: click *Name*, *Size*, *Kind* or a date over the icons, the columns and the gallery too, not only over a list, to sort by it.
+- **In columns, the Finder shows This PC, Recents, Applications, the Recycle Bin, tags and searches**, which were empty there.
+- **In columns, a file that another app shows is chosen**, a new folder opens its name to be written, and the file you chose stays the one chosen when the folder changes: before, the choice went to the file next to it.
 - **An icon file (`.icns`) shows the icon that is in it**, on a sheet with its extension, in the Finder and on the desktop; in a list, where the letters could not be read, only the icon. Quick Look, Get Info and the launcher show it too.
 - **By date, size or kind, folders are among the files**, as in macOS: *Keep Folders on Top* is for the order by name.
 - **Finder: a gallery**, the fourth view (Ctrl+4): the file that is chosen, large, over the row of all of them.

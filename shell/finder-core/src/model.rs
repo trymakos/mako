@@ -484,6 +484,12 @@ impl FinderLocation {
     }
 
     /// Returns `true` if mutations like Paste or New Folder can target this location directly.
+    /// The folder that the first of the columns is of: an empty path for a place that is not one,
+    /// as the disks, the Trash or a search, and none where nothing is.
+    pub fn first_column(&self) -> Option<PathBuf> {
+        (*self != Self::Nowhere).then(|| self.as_dir_path().map(PathBuf::from).unwrap_or_default())
+    }
+
     pub fn is_writable_directory(&self) -> bool {
         matches!(self, Self::Directory(_))
     }

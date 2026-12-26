@@ -2960,12 +2960,7 @@ mod windows_finder {
                 };
                 if let Some(vis_idx) = immediate_idx {
                     self.pending_reveal_path = None;
-                    self.controller
-                        .model
-                        .active_tab_mut()
-                        .selection
-                        .select_only(vis_idx);
-                    self.controller.ensure_entry_visible(vis_idx);
+                    self.controller.choose_entry(vis_idx, effects);
                     self.controller.mark_dirty(DirtyRegion::FULL);
                 } else if parent.exists() {
                     let parent_dir = parent.to_path_buf();
@@ -2991,6 +2986,22 @@ mod windows_finder {
                 self.controller
                     .navigate_to(FinderLocation::Directory(path), effects);
                 self.sync_shell_window();
+            }
+        }
+
+        /// Chooses what the folder was read for: a new folder, to be named, or a file to show.
+        fn choose_awaited(&mut self, effects: &mut Vec<FinderEffect>) {
+            let tab = self.controller.model.active_tab();
+            let place_of = |path: PathBuf| {
+                tab.visible_indices.iter().position(|&at| {
+                    tab.entries[at].path.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+                })
+            };
+            if let Some(vis_idx) = self.pending_select_and_rename.take().and_then(place_of) {
+                self.controller.choose_entry(vis_idx, effects);
+                self.controller.start_inline_rename();
+            } else if let Some(vis_idx) = self.pending_reveal_path.take().and_then(place_of) {
+                self.controller.choose_entry(vis_idx, effects);
             }
         }
 
@@ -3070,7 +3081,7 @@ mod windows_finder {
                         }
                         let (sc, so) = self.controller.model.sort_for_tab(tab_id);
                         let ff = self.controller.model.config.folders_first;
-                        let mut renamed_vis_idx = None;
+                        let mut is_read = false;
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
                             && tab.location == location
                         {
@@ -3093,41 +3104,13 @@ mod windows_finder {
                                     streamed_tab_needs_sort = None;
                                 }
                                 tab.finish_streaming_load(free_bytes);
-                                if let Some(target_path) = self.pending_select_and_rename.take()
-                                    && let Some(vis_idx) = tab
-                                        .visible_indices
-                                        .iter()
-                                        .position(|&ei| tab.entries[ei].path == target_path)
-                                {
-                                    tab.selection.select_only(vis_idx);
-                                    self.controller.start_inline_rename();
-                                    renamed_vis_idx = Some(vis_idx);
-                                } else if let Some(reveal_path) = self.pending_reveal_path.take()
-                                    && let Some(vis_idx) = tab.visible_indices.iter().position(
-                                        |&ei| {
-                                            tab.entries[ei]
-                                                .path
-                                                .as_os_str()
-                                                .eq_ignore_ascii_case(reveal_path.as_os_str())
-                                        },
-                                    )
-                                {
-                                    tab.selection.select_only(vis_idx);
-                                    renamed_vis_idx = Some(vis_idx);
-                                }
+                                is_read = true;
                             }
                         }
                         self.controller.recompute_layout();
                         self.controller.apply_pending_restore_for_tab(tab_id);
-                        if let Some(vis_idx) = renamed_vis_idx
-                            && self.controller.model.active_tab().id == tab_id
-                        {
-                            self.controller
-                                .model
-                                .active_tab_mut()
-                                .selection
-                                .select_only(vis_idx);
-                            self.controller.ensure_entry_visible(vis_idx);
+                        if is_read && self.controller.model.active_tab().id == tab_id {
+                            self.choose_awaited(&mut reload_effects);
                         }
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
@@ -3178,7 +3161,7 @@ mod windows_finder {
                                 })
                                 .collect()
                         };
-                        let mut renamed_vis_idx = None;
+                        let mut is_read = false;
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
                             && tab.location == location
                         {
@@ -3190,41 +3173,13 @@ mod windows_finder {
                                 tab.load_error = Some(friendly_location_error(&location, &err_msg));
                             } else {
                                 tab.set_entries(domain_entries, sc, so, ff, free_bytes);
-                                if let Some(target_path) = self.pending_select_and_rename.take()
-                                    && let Some(vis_idx) = tab
-                                        .visible_indices
-                                        .iter()
-                                        .position(|&ei| tab.entries[ei].path == target_path)
-                                {
-                                    tab.selection.select_only(vis_idx);
-                                    self.controller.start_inline_rename();
-                                    renamed_vis_idx = Some(vis_idx);
-                                } else if let Some(reveal_path) = self.pending_reveal_path.take()
-                                    && let Some(vis_idx) = tab.visible_indices.iter().position(
-                                        |&ei| {
-                                            tab.entries[ei]
-                                                .path
-                                                .as_os_str()
-                                                .eq_ignore_ascii_case(reveal_path.as_os_str())
-                                        },
-                                    )
-                                {
-                                    tab.selection.select_only(vis_idx);
-                                    renamed_vis_idx = Some(vis_idx);
-                                }
+                                is_read = true;
                             }
                         }
                         self.controller.recompute_layout();
                         self.controller.apply_pending_restore_for_tab(tab_id);
-                        if let Some(vis_idx) = renamed_vis_idx
-                            && self.controller.model.active_tab().id == tab_id
-                        {
-                            self.controller
-                                .model
-                                .active_tab_mut()
-                                .selection
-                                .select_only(vis_idx);
-                            self.controller.ensure_entry_visible(vis_idx);
+                        if is_read && self.controller.model.active_tab().id == tab_id {
+                            self.choose_awaited(&mut reload_effects);
                         }
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
@@ -3237,11 +3192,8 @@ mod windows_finder {
                         dir,
                         entries,
                     } => {
-                        let (sc, so) = self
-                            .controller
-                            .model
-                            .config
-                            .sort_for_location(&FinderLocation::Directory(dir.clone()));
+                        // One order for all the columns: the one the headings over them say.
+                        let (sc, so) = self.controller.model.sort_for_tab(tab_id);
                         let ff = self.controller.model.config.folders_first;
                         let mut domain_entries: Vec<FileEntry> = entries
                             .into_iter()
@@ -3252,11 +3204,9 @@ mod windows_finder {
                             .collect();
                         finder_core::sort_entries(&mut domain_entries, sc, so, ff);
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
-                            && let Some(col) = tab.miller_columns.get_mut(col_idx)
-                            && col.path == dir
+                            && tab.miller_columns.get(col_idx).is_some_and(|col| col.path == dir)
                         {
-                            col.entries = domain_entries;
-                            col.is_loading = false;
+                            tab.fill_miller_column(col_idx, domain_entries);
                         }
                         self.controller.recompute_layout();
                         self.controller.mark_dirty(DirtyRegion::CONTENT);

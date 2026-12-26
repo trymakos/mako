@@ -1011,6 +1011,7 @@ impl FinderRenderer {
         let ctrl = ctx.controller;
         let model = &ctrl.model;
 
+        self.render_headings(canvas, ctx);
         match model.config.view_mode {
             ViewMode::List => self.render_list_view(canvas, ctx),
             ViewMode::Icons => self.render_icon_view(canvas, ctx),
@@ -1042,15 +1043,15 @@ impl FinderRenderer {
         }
     }
 
-    fn render_list_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
-        let ctrl = ctx.controller;
-        let layout = &ctrl.layout;
-        let model = &ctrl.model;
+    /// The headings over the files (`Name`, `Size`, `Kind`, a date), which say and change their order.
+    fn render_headings(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let layout = &ctx.controller.layout;
+        if !canvas.is_visible(layout.list_header_rect) {
+            return;
+        }
+        let model = &ctx.controller.model;
         let theme = &model.theme;
         let s = layout.scale;
-        let tab = model.active_tab();
-
-        // 1. Sticky Table Header (`Name`, `Size`, `Kind`, `Date Modified` / `Date Added`)
         let (active_sort_col, active_sort_order) = model.active_sort();
         let hdr_font = (11.0 * s).round();
         for (idx, col_l) in layout.list_columns.iter().enumerate() {
@@ -1112,8 +1113,17 @@ impl FinderRenderer {
             ),
             theme.divider_hairline,
         );
+    }
 
-        // 2. Virtualized Rounded Zebra Rows (or Connecting / Error Card)
+    fn render_list_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let layout = &ctrl.layout;
+        let model = &ctrl.model;
+        let theme = &model.theme;
+        let s = layout.scale;
+        let tab = model.active_tab();
+
+        // Virtualized Rounded Zebra Rows (or Connecting / Error Card)
         let mut vp = canvas.with_clip(ClipRect::from_rect_f(layout.content_viewport));
         if tab.load_error.is_some() || (tab.is_loading && tab.visible_len() == 0) {
             self.render_status_card(&mut vp, ctx);
@@ -1590,6 +1600,11 @@ impl FinderRenderer {
         if tab.load_error.is_some() || (tab.is_loading && tab.visible_len() == 0) {
             self.render_status_card(&mut vp, ctx);
             return;
+        }
+        if !tab.is_loading && tab.miller_columns.first().is_none_or(|column| column.entries.is_empty()) {
+            let (face, size) = (FontFace::Regular, (13.0 * s).round());
+            let nothing = Self::nothing_here(model);
+            self.text.draw_text_centered(&mut vp, nothing, layout.content_viewport, face, size, theme.text_muted);
         }
         let zoom = (layout.content_scale / s.max(0.01)).clamp(0.75, 2.0);
         let font_px = (12.5 * s * zoom.clamp(0.85, 1.35)).round();
