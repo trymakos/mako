@@ -16,13 +16,13 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL, CBN_SELCHANGE,
-    CBN_SELENDOK, EnumChildWindows, GetDlgCtrlID, GetParent, IDCANCEL, IDOK, IsWindow,
-    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND, WM_GETTEXT,
-    WM_GETTEXTLENGTH,
+    CBN_SELENDOK, EnumChildWindows, GWL_STYLE, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW,
+    IDCANCEL, IDOK, InternalGetWindowText, IsWindow, IsWindowVisible, PostMessageW,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WS_VISIBLE,
 };
 use windows::core::{BOOL, BSTR};
 
-use super::places;
+use super::{DIALOG, places};
 use crate::window_query::class_name;
 
 /// The field of the name, by what is asked for. Windows has had these since the dialogs of Vista.
@@ -31,6 +31,11 @@ const OPEN_FIELD: i32 = 1148;
 const SAVE_FIELD: i32 = 1001;
 /// The kinds of file, in a dialog to open.
 const OPEN_KINDS: i32 = 1136;
+/// The list of places at the top of a dialog of before Vista.
+const PLACES: i32 = 1137;
+/// The strip at the top, with Back, Forward and the address. It comes once the dialog knows what it
+/// is asked, and has hidden the fields it has no use for.
+const STRIP: &str = "WorkerW";
 /// What the breadcrumbs of the folder are in.
 const ADDRESS: &str = "Breadcrumb Parent";
 /// The most that an app is waited for to take in one message.
@@ -47,6 +52,65 @@ pub(super) struct Part {
     pub parent: isize,
     pub parent_class: String,
     pub id: i32,
+    /// It shows, or will once the dialog does.
+    pub shows: bool,
+}
+
+/// The class of the first thing that tells one of these dialogs from any other: the field of the
+/// name, which is in every one of them, whatever it asks for.
+pub(super) const FIRST_FIELD: &str = "ComboBoxEx32";
+
+/// Whether `field`, of the class of the first one and right in `dialog`, is that. Asks nothing of
+/// its program. A dialog of before Vista, which an app changes as it likes, has the same, and only
+/// says what it asks for as it shows.
+pub(super) fn begins_with(dialog: HWND, field: HWND) -> bool {
+    // SAFETY: Plain queries of windows.
+    unsafe { GetDlgCtrlID(field) == OPEN_FIELD && GetDlgItem(Some(dialog), PLACES).is_err() }
+}
+
+/// What a dialog that is still being made asks for. `None` while it does not know itself: it has
+/// the fields of all three from its first moment, and then hides those of the other two.
+pub(super) fn mode_of(parts: &[Part]) -> Option<PickerMode> {
+    let is_settled = parts.iter().any(|part| part.class == STRIP && part.parent_class == DIALOG);
+    let shows = |class: &str, id| {
+        let is_it = |part: &&Part| part.id == id && part.class == class && part.parent_class == DIALOG;
+        parts.iter().find(is_it).is_some_and(|part| part.shows)
+    };
+    is_settled.then(|| match (shows("Edit", FOLDER_FIELD), shows("ComboBoxEx32", OPEN_FIELD)) {
+        (true, _) => PickerMode::PickFolder,
+        (_, true) => PickerMode::OpenFile,
+        _ => PickerMode::SaveFile,
+    })
+}
+
+/// What a dialog that is still being made is known to ask, with nothing asked of its program: that
+/// is busy making it, and would answer when it is done.
+pub(super) struct Glance {
+    pub mode: PickerMode,
+    pub title: Option<String>,
+    pub address: Option<String>,
+    /// The list of the kinds of file, to be asked.
+    pub kinds: Option<isize>,
+}
+
+impl Glance {
+    pub fn of(window: HWND) -> Option<Self> {
+        let parts = children_of(window);
+        let mode = mode_of(&parts)?;
+        let address = parts.iter().find(|part| part.parent_class == ADDRESS);
+        let kinds = parts.iter().find(|part| part.id == OPEN_KINDS && part.class == "ComboBox");
+        Some(Self {
+            mode,
+            title: written_on(window),
+            address: address.and_then(|part| written_on(HWND(part.hwnd as *mut c_void))),
+            kinds: kinds.filter(|_| mode == PickerMode::OpenFile).map(|part| part.hwnd),
+        })
+    }
+}
+
+/// The kinds of file in a list of `Glance::kinds`, and which is chosen. Waits for the program.
+pub(super) fn filters_in(list: isize) -> Option<(Vec<PickerFilter>, usize)> {
+    kinds_in(HWND(list as *mut c_void)).map(|(kinds, filters)| (filters, kinds.chosen))
 }
 
 /// The field where the name goes, and what the dialog asks for.
@@ -109,6 +173,9 @@ pub(super) struct Dialog {
     pub asks: PickerRequest,
 }
 
+// SAFETY: Another program's windows, which are asked the same from any thread.
+unsafe impl Send for Dialog {}
+
 impl Dialog {
     /// `None` for a dialog that is not one to open or save, or that is not all there yet.
     pub fn read(window: HWND) -> Option<Self> {
@@ -129,15 +196,17 @@ impl Dialog {
             filters,
             default_name: (mode == PickerMode::SaveFile).then(|| text_of(field)).flatten(),
             initial_dir: folder.as_deref().and_then(places::folder_of),
-            multiple: mode == PickerMode::OpenFile && takes_several(window),
             ..Default::default()
         };
         Some(Self { window, field, kinds, asks })
     }
 
-    /// Answers with `paths`, of the kind at `filter`. `false` when the dialog did not take them.
-    pub fn answer(&self, paths: &[PathBuf], filter: usize) -> bool {
-        if let Some(kinds) = self.kinds.as_ref().filter(|kinds| kinds.chosen != filter) {
+    /// Answers with `paths`, of the kind at `filter`, or of the one it has when that is `None`.
+    /// `false` when the dialog did not take them.
+    pub fn answer(&self, paths: &[PathBuf], filter: Option<usize>) -> bool {
+        if let (Some(kinds), Some(filter)) = (&self.kinds, filter)
+            && kinds.chosen != filter
+        {
             choose(kinds.list, filter);
             std::thread::sleep(KIND_SETTLES);
         }
@@ -205,20 +274,28 @@ impl Dialog {
     }
 }
 
+/// The parts of a dialog that are seen in it.
 fn parts_of(window: HWND) -> Vec<Part> {
+    let mut parts = children_of(window);
+    // SAFETY: A plain query of a window.
+    parts.retain(|part| unsafe { IsWindowVisible(HWND(part.hwnd as *mut c_void)) }.as_bool());
+    parts
+}
+
+/// All that is in a window, whether it shows or not.
+pub(super) fn children_of(window: HWND) -> Vec<Part> {
     unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> BOOL {
-        // SAFETY: `list` is the vector of `parts_of`, which outlives the call; reads of a window.
+        // SAFETY: `list` is the vector of `children_of`, which outlives the call; reads of a window.
         unsafe {
-            if IsWindowVisible(hwnd).as_bool() {
-                let parent = GetParent(hwnd).unwrap_or_default();
-                (*(list.0 as *mut Vec<Part>)).push(Part {
-                    hwnd: hwnd.0 as isize,
-                    class: class_name(hwnd),
-                    parent: parent.0 as isize,
-                    parent_class: class_name(parent),
-                    id: GetDlgCtrlID(hwnd),
-                });
-            }
+            let parent = GetParent(hwnd).unwrap_or_default();
+            (*(list.0 as *mut Vec<Part>)).push(Part {
+                hwnd: hwnd.0 as isize,
+                class: class_name(hwnd),
+                parent: parent.0 as isize,
+                parent_class: class_name(parent),
+                id: GetDlgCtrlID(hwnd),
+                shows: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0,
+            });
         }
         true.into()
     }
@@ -258,7 +335,7 @@ fn choose(list: HWND, row: usize) {
 }
 
 /// Whether more than one file may be chosen: only the list of files knows.
-fn takes_several(window: HWND) -> bool {
+pub(super) fn takes_several(window: HWND) -> bool {
     let ask = || -> windows::core::Result<bool> {
         // SAFETY: COM is initialized on this thread, and every pointer outlives its call.
         unsafe {
@@ -272,6 +349,15 @@ fn takes_several(window: HWND) -> bool {
         }
     };
     ask().unwrap_or(false)
+}
+
+/// The text of a window as Windows itself keeps it. What is typed in a field is not there.
+fn written_on(window: HWND) -> Option<String> {
+    let mut text = [0u16; 512];
+    // SAFETY: The buffer outlives the call, which sends nothing to the window.
+    let length = unsafe { InternalGetWindowText(window, &mut text) };
+    let text = String::from_utf16_lossy(&text[..usize::try_from(length).unwrap_or(0)]);
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn text_of(window: HWND) -> Option<String> {

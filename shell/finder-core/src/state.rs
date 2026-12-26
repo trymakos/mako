@@ -405,6 +405,7 @@ pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Ve
             location: location.clone(),
             is_drive: false,
         }],
+        FinderLocation::Nowhere => Vec::new(),
     }
 }
 
@@ -791,6 +792,27 @@ impl FinderTab {
     pub fn show_instead(&mut self, next: FinderLocation) {
         self.location = next.clone();
         self.wait_for(&next);
+    }
+
+    /// Waits for a place to be told, with nothing on show and nothing being read.
+    pub fn show_nowhere(&mut self) {
+        self.show_instead(FinderLocation::Nowhere);
+        self.is_loading = false;
+    }
+
+    /// The place that was waited for is `place`. Whether it is what shows now: who went somewhere
+    /// else meanwhile stays there, and goes *Back* to it.
+    pub fn settle_at(&mut self, place: &FinderLocation) -> bool {
+        for before in self.back_stack.iter_mut().chain(&mut self.forward_stack) {
+            if *before == FinderLocation::Nowhere {
+                before.clone_from(place);
+            }
+        }
+        let was_waiting = self.location == FinderLocation::Nowhere;
+        if was_waiting {
+            self.show_instead(place.clone());
+        }
+        was_waiting
     }
 
     /// Has nothing on show until the files of `next` come.
@@ -1794,6 +1816,30 @@ mod tests {
         assert_eq!(g.selected_suggestion, Some(1));
         assert!(g.accept_suggestion());
         assert_eq!(g.text(), r"D:\Projects2\");
+    }
+
+    #[test]
+    fn a_place_told_later_is_not_forced_on_who_went_somewhere_else() {
+        let (told, chosen) = (FinderLocation::Directory(PathBuf::from(r"C:\Told")), FinderLocation::ThisPc);
+        let waits = || {
+            let mut tab = FinderTab::new(1, FinderLocation::Recents);
+            tab.show_nowhere();
+            tab
+        };
+        let mut tab = waits();
+        assert!(!tab.is_loading, "nothing is read, so nothing moves");
+        assert_eq!((tab.title().as_str(), tab.can_go_back()), ("", false));
+        assert!(path_breadcrumbs(&tab.location, &[]).is_empty());
+        assert!(tab.settle_at(&told) && tab.is_loading);
+        assert_eq!((&tab.location, tab.can_go_back()), (&told, false));
+        assert!(!tab.settle_at(&chosen), "it was told once");
+        assert_eq!(tab.location, told);
+
+        let mut tab = waits();
+        tab.navigate_to(chosen.clone());
+        assert!(!tab.settle_at(&told));
+        assert_eq!(tab.location, chosen);
+        assert_eq!(tab.go_back(), Some(told));
     }
 
     #[test]

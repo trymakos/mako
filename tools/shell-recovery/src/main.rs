@@ -53,11 +53,12 @@ fn main() {
         SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ANIMATIONINFO, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetPropW, GetWindowRect,
-        LWA_ALPHA, PostMessageW, RemovePropW, SetLayeredWindowAttributes,
+        ANIMATIONINFO, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetPropW,
+        GetWindowLongPtrW, GetWindowRect, LWA_ALPHA, PostMessageW, RemovePropW, SetLayeredWindowAttributes,
         SetWindowLongPtrW,
         SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOW, SW_SHOWNA,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
+        WS_EX_LAYERED,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
@@ -505,17 +506,17 @@ fn main() {
         }
     }
 
-    /// Shows again the windows of other apps Mako Shell had made clear while one was dragged by its
-    /// bar, with the extended style each had, kept with it plus one. The same as `bring_back_all` of
-    /// `platform-windows`.
+    /// Shows again the windows of other apps Mako Shell had made clear: one that was dragged by its
+    /// bar, a dialog to open or save that the Finder was there for. Each keeps the extended style it
+    /// has by now, but for what made it clear. The same as `bring_back_all` of `platform-windows`.
     fn restore_clear_windows() {
         unsafe extern "system" fn each(window: HWND, _: LPARAM) -> BOOL {
-            // SAFETY: Reads, and the style kept with the window given back to it.
+            // SAFETY: Reads and plain style writes of a window that carries Mako's own mark.
             unsafe {
-                let kept = GetPropW(window, w!("MakoStandInClear")).0 as usize;
-                if kept != 0 {
+                if !GetPropW(window, w!("MakoStandInClear")).0.is_null() {
                     let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
-                    SetWindowLongPtrW(window, GWL_EXSTYLE, (kept - 1) as isize);
+                    let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+                    SetWindowLongPtrW(window, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
                     let _ = RemovePropW(window, w!("MakoStandInClear"));
                 }
             }

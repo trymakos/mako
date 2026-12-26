@@ -1000,6 +1000,8 @@ impl FinderRenderer {
             t.no_matches
         } else if tab.location == FinderLocation::Trash {
             t.trash_is_empty
+        } else if tab.location == FinderLocation::Nowhere {
+            ""
         } else {
             t.empty_folder
         }

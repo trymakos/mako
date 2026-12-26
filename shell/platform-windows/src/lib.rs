@@ -49,6 +49,8 @@ pub mod trash;
 #[cfg(windows)]
 pub mod file_dialogs;
 #[cfg(windows)]
+mod picker_ready;
+#[cfg(windows)]
 pub mod file_info;
 #[cfg(windows)]
 mod from_internet;

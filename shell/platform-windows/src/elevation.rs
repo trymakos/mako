@@ -188,6 +188,11 @@ fn desktop_of_explorer() -> windows::core::Result<IShellDispatch2> {
 pub(crate) struct UserProcess(Owned);
 
 impl UserProcess {
+    #[cfg(test)]
+    pub fn of(handle: HANDLE) -> Self {
+        Self(Owned(handle))
+    }
+
     pub fn handle(&self) -> HANDLE {
         self.0.0
     }

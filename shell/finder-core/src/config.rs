@@ -341,6 +341,7 @@ impl FinderConfig {
             FinderLocation::Applications => "virtual:applications".to_string(),
             FinderLocation::ThisPc => "virtual:this_pc".to_string(),
             FinderLocation::Trash => "virtual:trash".to_string(),
+            FinderLocation::Nowhere => "virtual:nowhere".to_string(),
             FinderLocation::Tag(color) => format!("virtual:tag:{color:?}").to_ascii_lowercase(),
             FinderLocation::Search { root, .. } => format!(
                 "virtual:search:{}",

@@ -494,21 +494,46 @@ impl Drop for StandIn {
 /// Makes a non-layered top-level window of another app temporarily invisible (`alpha = 0`), marked
 /// with [`MARK`] so `shell-recovery.exe` and [`bring_back_all`] always restore it on crash.
 /// Returns its original `GWL_EXSTYLE` when hidden, or `None` if it already uses `WS_EX_LAYERED`.
-pub(crate) fn hide_clear(hwnd: HWND) -> Option<isize> {
-    // SAFETY: Plain style read/write on a top-level window; original style is recorded in `MARK`.
+pub(super) fn hide_clear(hwnd: HWND) -> Option<isize> {
+    let style = mark_clear(hwnd)?;
+    clear_marked(hwnd, style);
+    Some(style)
+}
+
+/// The first half of [`hide_clear`], which asks nothing of the window's program and so never waits
+/// for it: `None` also when Mako may not touch the window, for its program has more rights.
+pub(crate) fn mark_clear(hwnd: HWND) -> Option<isize> {
+    // SAFETY: A plain style read, kept with the window in `MARK`.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let is_layered = style & WS_EX_LAYERED.0 as isize != 0;
+    (!is_layered && keep_style(hwnd, style)).then_some(style)
+}
+
+/// The second half: waits until the window's program has a moment for its messages.
+pub(crate) fn clear_marked(hwnd: HWND, style: isize) {
+    let layered = |style: isize| style | WS_EX_LAYERED.0 as isize;
+    // SAFETY: Plain style writes on a top-level window, whose own style is recorded in `MARK`.
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if style & WS_EX_LAYERED.0 as isize != 0 {
-            return None;
-        }
-        let kept = HANDLE(std::ptr::without_provenance_mut(style as usize + 1));
-        if SetPropW(hwnd, MARK, Some(kept)).is_err() {
-            return None;
-        }
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        let had = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, layered(style));
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        Some(style)
+        // Its program gave it another style in the time it took: that is the one it has.
+        if had != 0 && had != style && had != layered(style) {
+            keep_style(hwnd, had);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, layered(had));
+        }
     }
+}
+
+fn keep_style(hwnd: HWND, style: isize) -> bool {
+    let kept = HANDLE(std::ptr::without_provenance_mut(style as usize + 1));
+    // SAFETY: A number kept with the window, which nothing takes for a pointer.
+    unsafe { SetPropW(hwnd, MARK, Some(kept)) }.is_ok()
+}
+
+/// Whether a window made clear still is: its program may have written its style over ours.
+pub(crate) fn is_clear(hwnd: HWND) -> bool {
+    // SAFETY: A plain style read.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize != 0 }
 }
 
 /// Restores a window hidden by [`hide_clear`] to full opacity and its original `GWL_EXSTYLE`.
@@ -522,16 +547,14 @@ pub(crate) fn show_clear(hwnd: HWND, style: isize) {
 }
 
 /// Gives back every window still clear from a drag of Mako's that never ended, as when Mako was
-/// gone in the middle of one.
+/// gone in the middle of one. Each keeps the style it has by now, but for what made it clear: a
+/// dialog is made clear while its program still makes it, and may have changed since.
 pub(super) fn bring_back_all() {
     unsafe extern "system" fn each(window: HWND, _: LPARAM) -> BOOL {
         // SAFETY: Reads, and the style kept with the window given back to it.
         unsafe {
-            let kept = GetPropW(window, MARK).0 as usize;
-            if kept != 0 {
-                let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
-                SetWindowLongPtrW(window, GWL_EXSTYLE, (kept - 1) as isize);
-                let _ = RemovePropW(window, MARK);
+            if !GetPropW(window, MARK).0.is_null() {
+                show_clear(window, GetWindowLongPtrW(window, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
             }
         }
         true.into()

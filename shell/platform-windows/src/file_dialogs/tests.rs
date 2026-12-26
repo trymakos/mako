@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use finder_core::{PickerFilter, PickerMode};
+use finder_core::{PickerFilter, PickerMode, PickerRequest};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
-use super::{Place, is_in_the_folder_of, place_of};
+use super::{Glance, Known, News, Place, is_in_the_folder_of, place_of};
 use super::places::{folder_of, shown_in};
-use super::theirs::{Part, field_of, filter_of, lists_of, typed};
+use super::theirs::{Part, field_of, filter_of, lists_of, mode_of, typed};
 
 fn part(hwnd: isize, class: &str, id: i32, parent: isize, parent_class: &str) -> Part {
-    Part { hwnd, class: class.into(), parent, parent_class: parent_class.into(), id }
+    Part { hwnd, class: class.into(), parent, parent_class: parent_class.into(), id, shows: true }
 }
 
 /// What Windows 11 has in each, as read from its own.
@@ -58,6 +58,75 @@ fn each_dialog_is_told_by_the_field_of_its_name() {
     assert_eq!(field_of(&to_save()), Some((PickerMode::SaveFile, 4)));
     let folder = [part(2, "Edit", 1152, 1, "#32770")];
     assert_eq!(field_of(&folder), Some((PickerMode::PickFolder, 2)));
+}
+
+/// The fields that every dialog is made with, and which of them it is left with.
+fn being_made(folder: bool, open: bool, is_settled: bool) -> Vec<Part> {
+    let mut parts = vec![
+        Part { shows: folder, ..part(2, "Edit", 1152, 1, "#32770") },
+        Part { shows: open, ..part(3, "ComboBoxEx32", 1148, 1, "#32770") },
+        part(4, "ComboBox", 1148, 3, "ComboBoxEx32"),
+    ];
+    if is_settled {
+        parts.push(part(5, "WorkerW", 0, 1, "#32770"));
+    }
+    parts
+}
+
+#[test]
+fn what_a_dialog_asks_for_is_known_before_it_shows_and_not_guessed_before_that() {
+    assert_eq!(mode_of(&being_made(false, true, true)), Some(PickerMode::OpenFile));
+    assert_eq!(mode_of(&being_made(true, false, true)), Some(PickerMode::PickFolder));
+    // The field of the name of one to save comes later, with the list of the files.
+    assert_eq!(mode_of(&being_made(false, false, true)), Some(PickerMode::SaveFile));
+    for (folder, open) in [(true, true), (false, true), (false, false)] {
+        assert_eq!(mode_of(&being_made(folder, open, false)), None, "it still has all of them");
+    }
+    assert_eq!(mode_of(&[]), None);
+}
+
+#[test]
+fn the_finder_is_told_what_is_new_and_nothing_twice() {
+    let glance = |address: Option<&str>| Glance {
+        mode: PickerMode::OpenFile,
+        title: Some("Abrir".into()),
+        address: address.map(str::to_string),
+        kinds: None,
+    };
+    let told = |known: &mut Known| std::mem::take(&mut known.is_news);
+    let mut known = Known::default();
+    assert!(!known.is_enough && !known.is_news);
+    assert_eq!(known.see(&glance(None)), None);
+    assert!(known.is_enough && told(&mut known), "the Finder opens with no more than this");
+    assert_eq!(known.see(&glance(None)), None);
+    assert!(!told(&mut known));
+
+    assert_eq!(known.see(&glance(Some("Endereço: Imagens"))).as_deref(), Some("Endereço: Imagens"));
+    assert_eq!(known.see(&glance(Some("Endereço: Imagens"))), None, "it is looked for once");
+    assert!(!told(&mut known), "an address is no place yet");
+    let images = PathBuf::from(r"C:\Images");
+    assert!(known.hear(News::Place(images.clone())).is_none());
+    assert!(told(&mut known));
+    assert_eq!(known.asks.initial_dir, Some(images.clone()));
+
+    let filters = vec![PickerFilter::new("Images", "*.png")];
+    known.hear(News::Kinds(filters.clone(), 0));
+    known.hear(News::Several);
+    assert!(told(&mut known));
+
+    // All of it, but for the place, which was there before.
+    let over = Some(shell_core::ScreenRect::new(1, 2, 3, 4));
+    known.asks.over = over;
+    let all = PickerRequest { mode: PickerMode::OpenFile, filters: filters.clone(), ..Default::default() };
+    known.learn_all(&all);
+    assert!(told(&mut known) && known.is_all);
+    assert_eq!((known.asks.over, known.asks.initial_dir.as_ref()), (over, Some(&images)));
+    assert!(known.asks.multiple);
+    // What comes late says no more than the dialog itself did.
+    known.hear(News::Kinds(Vec::new(), 0));
+    known.hear(News::Place(PathBuf::from(r"D:\")));
+    assert!(!told(&mut known));
+    assert_eq!((known.asks.filters, known.asks.initial_dir), (filters, Some(images)));
 }
 
 #[test]
@@ -125,12 +194,12 @@ fn a_window_is_none_to_mako_only_while_the_finder_answers_it() {
     let nobody = HWND(3 as *mut _);
     assert!(!super::is_answered(nobody));
     let hwnd = nobody.0 as isize;
-    super::lock(&super::CLEAR).push(super::Clear { hwnd, style: None, over: None, saves_over: false });
+    super::lock(&super::CLEAR).push(super::Clear { hwnd, is_done: false, over: None, saves_over: false });
     assert!(super::is_answered(nobody));
     drop(super::Unseen(hwnd));
     assert!(!super::is_answered(nobody));
     // One that cannot be made clear is left to Windows, and to Mako as any other.
-    assert!(!super::take_away(nobody, None));
+    assert!(!super::make_clear(nobody));
     assert!(!super::is_answered(nobody));
 }
 

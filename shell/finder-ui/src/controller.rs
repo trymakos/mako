@@ -13,6 +13,7 @@ use finder_core::{
     BatchRenameField, BatchRenameState, DragState, DriveConnectionState, DropTarget, FileEntry,
     FinderLocation, FinderModel, GoToFolderState, PickerMode, QuickLookContent, QuickLookState,
     RenameState, SavedSearch, SearchFilter, TagColor, UndoAction, ViewMode, is_in_the_trash,
+    PickerRequest, PickerState,
     path_breadcrumbs,
 };
 use shell_ports::{DiskKind, DiskState};
@@ -4206,6 +4207,9 @@ impl FinderController {
 
     pub fn reload_active_tab(&mut self, effects: &mut Vec<FinderEffect>) {
         let loc = self.model.active_tab().location.clone();
+        if loc == FinderLocation::Nowhere {
+            return;
+        }
         let is_network = loc
             .as_dir_path()
             .is_some_and(|p| self.model.is_network_path(p));
@@ -4507,6 +4511,36 @@ impl FinderController {
             self.recompute_layout();
             self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
         }
+    }
+
+    /// Takes what a picker that stood ready is told of who asks: what is picked, and the place it
+    /// `begins` in once that is known. What the user did meanwhile stays.
+    pub fn learn_picker(
+        &mut self,
+        request: PickerRequest,
+        begins: Option<FinderLocation>,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        let model = &mut self.model;
+        let before = model.picker.as_ref().map(PickerState::rule);
+        match &mut model.picker {
+            Some(picker) => picker.learn(request),
+            none => *none = Some(PickerState::from_request(request)),
+        }
+        if model.picker.as_ref().map(PickerState::rule) != before {
+            model.refresh_active_visible();
+        }
+        if let Some(place) = begins {
+            let message = fill(finder_strings().opening_place, &[&place.title()]);
+            for tab in &mut model.tabs {
+                if tab.settle_at(&place) {
+                    tab.loading_message = Some(message.clone());
+                    effects.push(FinderEffect::LoadLocation { tab_id: tab.id, location: place.clone() });
+                }
+            }
+        }
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
     }
 
     /// Attempts to confirm the active modal Picker, emitting `PickerConfirm` on success or
@@ -7157,6 +7191,43 @@ mod tests {
             confirm,
             vec![FinderEffect::PickerConfirm(vec![PathBuf::from(r"C:\Users\Deon")])]
         );
+    }
+
+    #[test]
+    fn a_picker_that_stood_ready_opens_before_it_knows_the_place_and_goes_there_once() {
+        use finder_core::{PickerFilter, PickerMode, PickerRequest};
+
+        let place = FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Pictures"));
+        let request = PickerRequest { mode: PickerMode::OpenFile, ..Default::default() };
+        let filters = vec![PickerFilter::new("Images", "*.png")];
+        let full = PickerRequest { filters: filters.clone(), ..request.clone() };
+        let waiting = || {
+            let mut ctrl = sample_controller();
+            ctrl.model.active_tab_mut().show_nowhere();
+            ctrl.learn_picker(PickerRequest::default(), None, &mut Vec::new());
+            ctrl
+        };
+
+        let (mut ctrl, mut effects) = (waiting(), Vec::new());
+        ctrl.learn_picker(request.clone(), None, &mut effects);
+        assert_eq!(effects, vec![], "there is nothing to read yet");
+        assert!(ctrl.layout.picker_footer.is_some());
+        ctrl.confirm_picker(&mut effects);
+        assert_eq!(effects, vec![], "nor to choose");
+        ctrl.learn_picker(request.clone(), Some(place.clone()), &mut effects);
+        assert_eq!(ctrl.model.active_tab().location, place);
+        assert!(matches!(&effects[..], [FinderEffect::LoadLocation { location, .. }] if *location == place));
+        ctrl.learn_picker(full.clone(), Some(place.clone()), &mut effects);
+        assert_eq!(effects.len(), 1, "it is read once");
+        assert_eq!(ctrl.model.picker.as_ref().unwrap().filters, filters);
+
+        // Who went somewhere else before the place was known stays there.
+        let (mut ctrl, mut effects) = (waiting(), Vec::new());
+        let own = FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Documents"));
+        ctrl.model.active_tab_mut().navigate_to(own.clone());
+        ctrl.learn_picker(full, Some(place), &mut effects);
+        assert_eq!(ctrl.model.active_tab().location, own);
+        assert_eq!(effects, vec![]);
     }
 
     #[test]

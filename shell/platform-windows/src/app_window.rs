@@ -912,10 +912,16 @@ impl MakoAppWindow {
         Ok(win)
     }
 
+    /// Leaves the window unseen as its loop starts. Who has it so shows it, with
+    /// [`Self::show_opening`].
+    pub(crate) fn stay_unseen(&mut self) {
+        self.show_on_loop_start = false;
+    }
+
     /// Shows the window the first time, after its first frame is drawn: asks the shell to
     /// cover the screen first, so it opens like a window brought forward from the Dock.
     /// Takes `hwnd`, not `&self`: the window's messages are handled while it waits and shows.
-    fn show_opening(hwnd: HWND, quiet: bool) {
+    pub(crate) fn show_opening(hwnd: HWND, quiet: bool) {
         if quiet {
             // SAFETY: Displays the app window, and leaves the focus where it is.
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };

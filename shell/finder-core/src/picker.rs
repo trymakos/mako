@@ -138,6 +138,21 @@ impl Default for PickerRequest {
     }
 }
 
+/// Has the Finder get ready to pick with nobody asking yet: its window is made and not shown, and
+/// each [`PickerTold`] comes to it as a message.
+pub const PICKER_STANDBY: &str = "--picker-standby";
+
+/// What a Finder that stands ready is told of who asks, as often as more is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PickerTold {
+    pub request: PickerRequest,
+    /// The file the answer goes to.
+    pub result: PathBuf,
+    /// Nothing more will be known: what is not said by now never is.
+    pub is_all: bool,
+}
+
 /// JSON-serializable outcome written by `mako-finder` when the picker closes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -145,13 +160,13 @@ pub struct PickerResult {
     pub chosen: Option<PathBuf>,
     /// The other files, when more than one could be chosen.
     pub also: Vec<PathBuf>,
-    /// Which of the filters it was chosen with.
-    pub filter: usize,
+    /// Which of the filters it was chosen with. `None` when there were none to choose from.
+    pub filter: Option<usize>,
 }
 
 impl PickerResult {
     /// `None` is that nothing was chosen.
-    pub fn new(chosen: Option<Vec<PathBuf>>, filter: usize) -> Self {
+    pub fn new(chosen: Option<Vec<PathBuf>>, filter: Option<usize>) -> Self {
         let mut chosen = chosen.unwrap_or_default().into_iter();
         Self { chosen: chosen.next(), also: chosen.collect(), filter }
     }
@@ -203,6 +218,9 @@ pub struct PickerState {
     /// Whether the Save filename field currently owns keyboard input.
     pub name_focused: bool,
     pub validation_error: Option<PickerError>,
+    /// The name and the filter as who asks said them, to know what the user changed since.
+    told_name: String,
+    told_filter: usize,
 }
 
 impl PickerState {
@@ -222,17 +240,42 @@ impl PickerState {
             .default_ext
             .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|e| !e.is_empty());
+        let active_filter = if req.active_filter < req.filters.len() { req.active_filter } else { 0 };
         Self {
             mode: req.mode,
             title: req.title.filter(|t| !t.trim().is_empty()),
-            active_filter: if req.active_filter < req.filters.len() { req.active_filter } else { 0 },
+            active_filter,
             filters: req.filters,
             multiple: req.multiple && req.mode == PickerMode::OpenFile,
             default_ext,
             name_field,
             name_focused: req.mode == PickerMode::SaveFile,
             validation_error: None,
+            told_name: initial_name,
+            told_filter: active_filter,
         }
+    }
+
+    /// Takes what more is known of who asks. What the user changed meanwhile stays as they left it.
+    pub fn learn(&mut self, req: PickerRequest) {
+        let mut now = Self::from_request(req);
+        if now.mode == self.mode {
+            let was_typed = self.name_field.text() != self.told_name;
+            if was_typed || now.told_name == self.told_name {
+                now.name_field = self.name_field.clone();
+            }
+            now.name_focused = self.name_focused;
+            if now.filters == self.filters && self.active_filter != self.told_filter {
+                now.active_filter = self.active_filter;
+            }
+            now.validation_error = self.validation_error;
+        }
+        *self = now;
+    }
+
+    /// Which of the filters is chosen, when there is one.
+    pub fn chosen_filter(&self) -> Option<usize> {
+        self.active_filter().map(|_| self.active_filter)
     }
 
     pub fn active_filter(&self) -> Option<&PickerFilter> {
@@ -572,13 +615,65 @@ mod tests {
         assert_eq!(decoded, req);
 
         let notes = [PathBuf::from(r"C:\Notes\a.md"), PathBuf::from(r"C:\Notes\b.md")];
-        let res = PickerResult::new(Some(notes.to_vec()), 1);
+        let res = PickerResult::new(Some(notes.to_vec()), Some(1));
         assert_eq!(res.chosen.as_ref(), notes.first(), "who asks for one file reads this one");
         let res_json = serde_json::to_string(&res).unwrap();
         let decoded_res: PickerResult = serde_json::from_str(&res_json).unwrap();
         assert_eq!(decoded_res, res);
-        assert_eq!((decoded_res.filter, decoded_res.all()), (1, notes.to_vec()));
-        assert!(PickerResult::new(None, 0).all().is_empty());
+        assert_eq!((decoded_res.filter, decoded_res.all()), (Some(1), notes.to_vec()));
+        assert!(PickerResult::new(None, None).all().is_empty());
+
+        let told = PickerTold { request: req, result: PathBuf::from(r"C:\Temp\answer.json"), is_all: true };
+        let json = serde_json::to_string(&told).unwrap();
+        assert_eq!(serde_json::from_str::<PickerTold>(&json).unwrap(), told);
+    }
+
+    #[test]
+    fn what_is_learned_later_leaves_alone_what_the_user_changed() {
+        let filters = || vec![PickerFilter::new("Notes", "*.md"), PickerFilter::new("Text", "*.txt")];
+        let asks = |name: &str, filters: Vec<PickerFilter>, active_filter| PickerRequest {
+            mode: PickerMode::SaveFile,
+            default_name: Some(name.to_string()),
+            filters,
+            active_filter,
+            ..Default::default()
+        };
+        let begins = || PickerState::from_request(asks("", Vec::new(), 0));
+
+        let mut picker = begins();
+        assert_eq!(picker.chosen_filter(), None, "there is none to choose from yet");
+        picker.learn(asks("nota.txt", filters(), 1));
+        assert_eq!((picker.name_field.text(), picker.chosen_filter()), ("nota.txt", Some(1)));
+
+        // The same again moves nothing: neither the caret nor what is selected.
+        picker.name_field.move_to(2, false);
+        let caret = picker.name_field.clone();
+        picker.learn(asks("nota.txt", filters(), 1));
+        assert_eq!(picker.name_field, caret);
+
+        picker.set_active_filter(0);
+        picker.learn(asks("nota.txt", filters(), 1));
+        assert_eq!(picker.chosen_filter(), Some(0), "the user chose this kind");
+
+        let mut picker = begins();
+        picker.name_field.set_text("mine");
+        picker.name_focused = false;
+        picker.learn(asks("nota.md", filters(), 0));
+        assert_eq!(picker.name_field.text(), "mine", "the user typed before the name was known");
+        assert!(!picker.name_focused, "and had left the field");
+
+        // What it was taken for at first was wrong: nothing of it stays.
+        picker.learn(PickerRequest { mode: PickerMode::PickFolder, ..Default::default() });
+        assert_eq!((picker.mode, picker.name_field.text()), (PickerMode::PickFolder, ""));
+    }
+
+    #[test]
+    fn nothing_is_picked_before_there_is_a_place() {
+        for mode in [PickerMode::OpenFile, PickerMode::SaveFile, PickerMode::PickFolder] {
+            let default_name = Some("a.txt".to_string());
+            let picker = PickerState::from_request(PickerRequest { mode, default_name, ..Default::default() });
+            assert!(!picker.can_confirm(&FinderLocation::Nowhere, None), "{mode:?}");
+        }
     }
 
     #[test]

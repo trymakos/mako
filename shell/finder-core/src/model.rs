@@ -432,6 +432,9 @@ pub enum FinderLocation {
     Trash,
     /// The files in `root`, or in all the disks when it is empty.
     Search { root: PathBuf, query: String, filter: SearchFilter },
+    /// Where a picker is before who asks has said the folder: nothing is there, and nothing can be
+    /// put there.
+    Nowhere,
 }
 
 /// What the Recycle Bin is called to Windows, which is how others name it to the Finder.
@@ -459,6 +462,7 @@ impl FinderLocation {
             Self::Tag(color) => color.label().to_string(),
             Self::Trash => finder_strings().recycle_bin.to_string(),
             Self::Search { query, .. } => fill(finder_strings().search_title, &[query]),
+            Self::Nowhere => String::new(),
         }
     }
 

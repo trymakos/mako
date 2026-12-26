@@ -33,7 +33,7 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, PickerMode, PickerRequest, PickerResult, PickerState,
+        FinderThemeMode, LocalDateTime, PICKER_STANDBY, PickerMode, PickerRequest, PickerResult, PickerState, PickerTold,
         QuickLookContent, SearchTerms, TagStore, UndoAction, ViewMode,
         TRASH_NAME, compute_duplicate_name, expand_folder_input, is_in_the_trash,
         unix_secs_to_local_datetime,
@@ -98,6 +98,8 @@ mod windows_finder {
         /// What another program of Mako's asks to have picked, and where the answer goes.
         picker_request: Option<PathBuf>,
         picker_result: Option<PathBuf>,
+        /// Gets ready to pick, unseen, before anybody asks.
+        picker_standby: bool,
     }
 
     fn is_virtual_shell_target(raw: &str) -> bool {
@@ -188,6 +190,7 @@ mod windows_finder {
                     }
                     "--picker-request" => out.picker_request = it.next().map(PathBuf::from),
                     "--picker-result" => out.picker_result = it.next().map(PathBuf::from),
+                    PICKER_STANDBY => out.picker_standby = true,
                     "--select" => {
                         if let Some(next) = it.next() {
                             fallback_args.push(format!("/select,{next}"));
@@ -304,7 +307,12 @@ mod windows_finder {
                 PickerMode::SaveFile => t.picker_save_title,
                 PickerMode::PickFolder => t.picker_choose_folder_title,
             });
-            return format!("{prefix} — {}", model.active_tab().title());
+            let place = model.active_tab().title();
+            // Until who asks has said where it begins.
+            if place.is_empty() {
+                return prefix.to_string();
+            }
+            return format!("{prefix} — {place}");
         }
         fill(finder_strings().window_title, &[&model.active_tab().title()])
     }
@@ -619,6 +627,7 @@ mod windows_finder {
                 Err(e) => (Vec::new(), None, None, Some(e.to_string())),
             },
             FinderLocation::Trash => (trash::list(), None, None, None),
+            FinderLocation::Nowhere => (Vec::new(), None, None, None),
             FinderLocation::Tag(_) => {
                 let mut list = Vec::new();
                 for p in tagged_paths {
@@ -1828,6 +1837,8 @@ mod windows_finder {
         picker_result: Option<PathBuf>,
         /// What Windows was asked to open and has not yet.
         opening: Vec<std::thread::JoinHandle<()>>,
+        /// Nobody has asked for files yet, and the window is not seen.
+        stands_by: bool,
         player: FilmPlayer,
         /// The film that plays, and where.
         film: Option<PlayingFilm>,
@@ -1843,10 +1854,29 @@ mod windows_finder {
         /// Tells who asked what was picked, once: nothing, when it was given up.
         fn write_picker_result(&mut self, chosen: Option<Vec<PathBuf>>) {
             let Some(dest) = self.picker_result.take() else { return };
-            let filter = self.controller.model.picker.as_ref().map_or(0, |picker| picker.active_filter);
+            let filter = self.controller.model.picker.as_ref().and_then(PickerState::chosen_filter);
             if let Ok(json) = serde_json::to_string(&PickerResult::new(chosen, filter)) {
                 let _ = std::fs::write(dest, json);
             }
+        }
+
+        /// Takes what is told of who asks for files, which this window stood ready for.
+        fn hear_who_asks(&mut self, window: &mut FinderWindowCtx<'_>, told: PickerTold) {
+            if std::mem::take(&mut self.stands_by) {
+                self.picker_result = Some(told.result);
+                // It may have stood for days.
+                self.controller.model.utc_offset_secs = local_utc_offset_secs();
+                self.catch_up(window);
+                self.sample_wallpaper(window);
+                let _ = self.fs_tx.send(FsJob::LoadSidebarDrives);
+            }
+            let said = told.request.initial_dir.clone();
+            let begins = said.or_else(|| told.is_all.then(|| self.home_dir.clone()));
+            let mut effects = Vec::new();
+            self.controller.learn_picker(told.request, begins.map(FinderLocation::of_path), &mut effects);
+            window.set_title(&window_title(&self.controller.model));
+            self.dispatch_effects(window, effects);
+            self.show_answer(window);
         }
 
         fn end_picker(&mut self, window: &mut MakoAppWindow, chosen: Option<Vec<PathBuf>>) {
@@ -3511,7 +3541,8 @@ mod windows_finder {
         }
 
         fn ensure_animation_timer(&mut self, window: &mut MakoAppWindow) {
-            let needs = self.controller.is_animating();
+            // Nothing moves where nobody sees it.
+            let needs = !self.stands_by && self.controller.is_animating();
             if needs != self.animating {
                 if needs {
                     self.last_tick = Instant::now();
@@ -3660,6 +3691,7 @@ mod windows_finder {
 
         fn on_event(&mut self, window: &mut FinderWindowCtx<'_>, event: FinderWindowEvent) {
             match event {
+                FinderWindowEvent::PickerTold(told) => self.hear_who_asks(window, *told),
                 FinderWindowEvent::WorkerWake => {
                     let t_wake = perf::is_enabled().then(Instant::now);
                     self.coalesced_wake.clear_pending();
@@ -3947,6 +3979,8 @@ mod windows_finder {
         }
 
         let picker_request = cli.picker_request.as_deref().map(read_picker_request).transpose()?;
+        let stands_by = cli.picker_standby && picker_request.is_none();
+        let picker_request = picker_request.or_else(|| stands_by.then(PickerRequest::default));
         let is_picker = picker_request.is_some();
 
         let fallback_home = std::env::var_os("USERPROFILE")
@@ -4083,6 +4117,9 @@ mod windows_finder {
             model.picker = Some(PickerState::from_request(request));
             model.refresh_active_visible();
         }
+        if stands_by {
+            model.active_tab_mut().show_nowhere();
+        }
         let mut glass = GlassProfile::default();
         if let Some((appearance, os_dark)) = load_global_dock_glass(&base_dir) {
             model.apply_appearance(appearance, os_dark);
@@ -4099,6 +4136,10 @@ mod windows_finder {
         )
         .context("failed to create Finder window")?;
         window.set_glass(glass, dark_mode);
+
+        if stands_by {
+            window.stand_by();
+        }
 
         if let Some(ms) = cli.smoke_test_ms {
             window.start_smoke_timer(ms);
@@ -4147,13 +4188,15 @@ mod windows_finder {
         let show_hidden = controller.model.config.show_hidden;
         let mut tab_load_gen = HashMap::new();
         tab_load_gen.insert(initial_tab_id, 1);
-        let _ = fs_tx.send(FsJob::LoadLocation {
-            tab_id: initial_tab_id,
-            generation: 1,
-            location: initial_location,
-            show_hidden,
-            tagged_paths: Vec::new(),
-        });
+        if !stands_by {
+            let _ = fs_tx.send(FsJob::LoadLocation {
+                tab_id: initial_tab_id,
+                generation: 1,
+                location: initial_location,
+                show_hidden,
+                tagged_paths: Vec::new(),
+            });
+        }
         let _ = fs_tx.send(FsJob::LoadSidebarDrives);
 
         let mut app = FinderApp {
@@ -4207,6 +4250,7 @@ mod windows_finder {
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
             picker_result: cli.picker_result,
+            stands_by,
             opening: Vec::new(),
             player: {
                 let wake = coalesced_wake.clone();
@@ -4286,6 +4330,11 @@ mod windows_finder {
             ]);
             assert_eq!(picker.picker_request, Some(PathBuf::from(r"C:\Temp\req.json")));
             assert_eq!(picker.picker_result, Some(PathBuf::from(r"C:\Temp\res.json")));
+            assert!(!picker.picker_standby);
+
+            let ready = CliArgs::parse_from([PICKER_STANDBY]);
+            assert!(ready.picker_standby && ready.picker_request.is_none());
+            assert!(ready.target.is_none(), "it waits to be told where to begin");
 
             let long_select = CliArgs::parse_from(["--select", r"C:\temp\archive.zip"]);
             assert_eq!(

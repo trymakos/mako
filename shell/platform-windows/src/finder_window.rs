@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
+use finder_core::PickerTold;
 use finder_ui::FinderCommand;
 use mako_ui::scroll::Travel;
 use shell_core::app_menus::{AppCommand, AppMenu, AppMenuRow};
@@ -70,6 +71,9 @@ pub enum FinderWindowEvent {
     Answered(Answer),
     /// A row of the menu bar's menus was chosen.
     BarCommand(FinderCommand),
+    /// More is known of who asks this window, which stood ready, for files. It is seen after the
+    /// first time.
+    PickerTold(Box<PickerTold>),
 }
 
 impl FinderWindowEvent {
@@ -271,6 +275,20 @@ struct PendingFinderOps {
     /// Started lazily on first context menu open so apps do not spin up a DWM capture session
     /// or compile menu shaders until a menu is actually opened.
     menu_capture: Option<MenuCapture>,
+    /// `None` for a window that opens by itself, which nobody has anything to tell.
+    standby: Option<Standby>,
+    /// What was told last, until the window hears it. Each says all that the one before did.
+    told: Option<Box<PickerTold>>,
+}
+
+/// How far a window that stands ready to pick files is on its way to being seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standby {
+    /// Nobody asked yet.
+    Waits,
+    /// It is where it will show, with nothing of who asks drawn yet.
+    InPlace,
+    Seen,
 }
 
 /// Mutable view of `MakoAppWindow` + Finder modal queues passed into `FinderWindowHandler`.
@@ -408,6 +426,12 @@ impl FinderWindow {
         )
     }
 
+    /// Keeps the window unseen until it is told who asks for files ([`crate::picker_ready`]).
+    pub fn stand_by(&mut self) {
+        self.app.stay_unseen();
+        self.ops.borrow_mut().standby = Some(Standby::Waits);
+    }
+
     pub fn run_event_loop<H: FinderWindowHandler>(&mut self, handler: &mut H) {
         let mut bridge = FinderLoopBridge {
             handler,
@@ -422,6 +446,35 @@ struct FinderLoopBridge<'a, H: FinderWindowHandler> {
     handler: &'a mut H,
     ops: Rc<RefCell<PendingFinderOps>>,
     bar: Actions<FinderCommand>,
+}
+
+impl<H: FinderWindowHandler> FinderLoopBridge<'_, H> {
+    /// Hears what is told of who asks. The first time the window goes where it will show before
+    /// that, as its size and its scale come from there, and is seen after.
+    fn hear_who_asks(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        let told = self.ops.borrow_mut().told.take()?;
+        let hwnd = window.hwnd();
+        if self.ops.borrow().standby == Some(Standby::Waits) {
+            let ops = Rc::clone(&self.ops);
+            return Some(Box::new(move || {
+                crate::picker_ready::put_over(hwnd, told.request.over);
+                let mut ops = ops.borrow_mut();
+                ops.standby = Some(Standby::InPlace);
+                // Unless more was told meanwhile.
+                ops.told.get_or_insert(told);
+                Some(Box::new(|window, _| window.wake_handle().wake()))
+            }));
+        }
+        let mut ctx = FinderWindowCtx { app: window, ops: &self.ops };
+        self.handler.on_event(&mut ctx, FinderWindowEvent::PickerTold(told));
+        let before = self.ops.borrow_mut().standby.replace(Standby::Seen);
+        (before == Some(Standby::InPlace)).then(|| -> ModalTask {
+            Box::new(move || {
+                MakoAppWindow::show_opening(hwnd, false);
+                None
+            })
+        })
+    }
 }
 
 impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
@@ -464,7 +517,27 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
         self.handler.on_event(&mut ctx, FinderWindowEvent::BarCommand(command));
     }
 
+    fn raw_message(
+        &mut self,
+        window: &mut MakoAppWindow,
+        msg: u32,
+        _wparam: usize,
+        lparam: isize,
+    ) -> Option<isize> {
+        let told = crate::picker_ready::told_in(msg, lparam)?;
+        let mut ops = self.ops.borrow_mut();
+        ops.standby?;
+        ops.told = Some(Box::new(told));
+        // What is sent does not end the wait of the loop, which is what hears it.
+        window.wake_handle().wake();
+        Some(crate::picker_ready::TAKEN)
+    }
+
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        if let Some(task) = self.hear_who_asks(window) {
+            return Some(task);
+        }
+
         // First deliver any finished menu outcome queued by the previous modal continuation.
         let finished_menu = self.ops.borrow_mut().completed_menu_result.take();
         if let Some(outcome) = finished_menu {

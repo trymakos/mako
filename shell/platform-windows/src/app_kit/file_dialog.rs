@@ -243,39 +243,59 @@ pub(crate) fn show_native(req: &FileDialogRequest) -> Option<PathBuf> {
 }
 
 /// What is asked of a Finder that is opened to choose, and where it leaves the answer. Gone with this.
-pub(crate) struct Exchange {
+struct Exchange {
     request: TempFileGuard,
-    result: TempFileGuard,
+    result: AnswerFile,
 }
 
 impl Exchange {
-    pub(crate) fn new(asks: &PickerRequest) -> Option<Self> {
-        let nonce = PICKER_NONCE.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let place = |what: &str| {
-            TempFileGuard(std::env::temp_dir().join(format!("mako-picker-{what}-{pid}-{nonce}.json")))
-        };
-        let exchange = Self { request: place("req"), result: place("res") };
+    fn new(asks: &PickerRequest) -> Option<Self> {
+        let exchange = Self { request: TempFileGuard::new("req"), result: AnswerFile::new() };
         std::fs::write(&exchange.request.0, serde_json::to_string(asks).ok()?).ok()?;
         Some(exchange)
     }
 
-    pub(crate) fn args(&self) -> [OsString; 4] {
+    fn args(&self) -> [OsString; 4] {
         [
             "--picker-request".into(),
             self.request.0.clone().into(),
             "--picker-result".into(),
-            self.result.0.clone().into(),
+            self.result.path().into(),
         ]
     }
 
+    fn answer(&self) -> Option<PickerResult> {
+        self.result.read()
+    }
+}
+
+/// Where a Finder leaves its answer. Gone with this.
+pub(crate) struct AnswerFile(TempFileGuard);
+
+impl AnswerFile {
+    pub(crate) fn new() -> Self {
+        Self(TempFileGuard::new("res"))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.0
+    }
+
     /// `None` when the Finder ended with no answer, as when it fails. That nothing was chosen is one.
-    pub(crate) fn answer(&self) -> Option<PickerResult> {
-        serde_json::from_str(&std::fs::read_to_string(&self.result.0).ok()?).ok()
+    pub(crate) fn read(&self) -> Option<PickerResult> {
+        serde_json::from_str(&std::fs::read_to_string(self.path()).ok()?).ok()
     }
 }
 
 struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn new(what: &str) -> Self {
+        let nonce = PICKER_NONCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("mako-picker-{what}-{}-{nonce}.json", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+}
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
