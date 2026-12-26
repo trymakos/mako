@@ -6,12 +6,16 @@
 //   mode 3.0: Apple Top-to-Bottom Proportional Scale Close
 //   mode 4.0: Apple Top-to-Bottom Scale Maximize / Unmaximize (live cross-morph)
 //   mode 5.0: Activate (a window behind others brought forward: grows in about its bottom)
+// The shadow of a Mako window goes with it in all of them, bent and faded as the window is.
 
 static const float PI = 3.14159265359;
 // Genie progress from which the window fades into the Dock icon.
 static const float GENIE_MELT_FROM = 0.85;
 // Activation progress by which the window is drawn solid (`activate_frame` mirrors it).
 static const float ACTIVATE_SOLID_AT = 0.35;
+// Genie progress by which a window going into the Dock has no shadow left: it leaves the desktop
+// it was cast on, and a funnel casts none.
+static const float GENIE_SHADOW_GONE = 0.4;
 
 cbuffer AnimParams : register(b0) {
     float4 viewport;      // x = overlay_x, y = overlay_y, z = overlay_w, w = overlay_h
@@ -25,6 +29,9 @@ cbuffer AnimParams : register(b0) {
     float4 hole_rect;     // x, y, w, h (screen px) the backdrop leaves clear; w = 0: none
     float4 patch_rect;    // x, y, w, h (screen px) `tex_patch` covers inside the hole; w = 0: none
     float4 backdrop_uv;   // u_min, v_min, u_max, v_max of `tex_backdrop` covered by `backdrop_rect`
+    float4 shadow_look;   // x = corner radius, y, z = how dark its wide and its close part are, w = margin (px)
+    float4 shadow_blur;   // x, y = sigma and drop of the wide part, z, w = of the close one (px)
+    float4 shadow_area;   // left, top, right, bottom (screen px) it is drawn in
 };
 
 Texture2D tex_primary    : register(t0);
@@ -53,15 +60,19 @@ BackdropOut backdrop_vs(uint vid : SV_VertexID) {
     return o;
 }
 
+bool inside(float2 world, float4 rect) {
+    return rect.z > 0.0 && all(world >= rect.xy) && all(world < rect.xy + rect.zw);
+}
+
 float4 backdrop_ps(BackdropOut i) : SV_Target {
     // The Dock's glass: a screen copy has the Dock in it; left clear, the glass sees what is
     // really behind it instead of a copy of itself.
     float2 world = i.pos.xy + viewport.xy;
-    if (hole_rect.z > 0.0 && all(world >= hole_rect.xy) && all(world < hole_rect.xy + hole_rect.zw)) {
+    if (inside(world, hole_rect)) {
         // What the glass saw there before the window moved (its own capture, without the Dock):
         // the glass keeps showing it, with the window growing in over it, instead of the real
         // window that is already in front under the overlay.
-        if (patch_rect.z > 0.0 && all(world >= patch_rect.xy) && all(world < patch_rect.xy + patch_rect.zw)) {
+        if (inside(world, patch_rect)) {
             float2 puv = (world - patch_rect.xy) / patch_rect.zw;
             return float4(tex_patch.Sample(samp_aniso, puv).rgb, 1.0);
         }
@@ -98,18 +109,25 @@ float scale_spring(float t) {
     return (1.0 - (1.0 + w * p) * exp(-w * p)) / norm;
 }
 
-MeshOut mesh_vs(MeshIn inp) {
-    float u = inp.uv.x;
-    float v = inp.uv.y;
+// Where the point of the window at `uv` is on screen, how opaque it is there, and how much of the
+// window's shadow is left.
+struct Placed {
+    float2 world;
+    float alpha;
+    float shadow;
+};
+
+// `uv` may be out of [0, 1]: what surrounds the window goes along with the edge nearest to it.
+Placed place(float2 uv) {
+    float u = uv.x;
+    float v = uv.y;
 
     float mode = params0.y;
     float progress = saturate(params0.x);
-    float entry_y = params0.w;
 
     float2 world = float2(0.0, 0.0);
-    float2 tex_uv = float2(u, v);
     float anim_alpha = params0.z;
-    float lip_amount = 0.0;
+    float shadow = 1.0;
 
     if (mode < 1.5) {
         // macOS Dock genie (bottom Dock). One parameter `p` on a linear 500 ms clock; restore is
@@ -192,7 +210,7 @@ MeshOut mesh_vs(MeshIn inp) {
         // Grid rows run top to bottom of the window texture.
         float y_top = down ? lead_mono : last;
         float y_bot = down ? last : lead_mono;
-        float y = lerp(y_top, y_bot, v);
+        float y = lerp(y_top, y_bot, saturate(v));
 
         bool in_head = has_head && (down ? (y > trail_c) : (y < trail_c));
         float el_trail = 0.5 - 0.5 * cos(PI * (trail_c - base) / len);
@@ -207,9 +225,8 @@ MeshOut mesh_vs(MeshIn inp) {
         float x_left = wx + Lx * edge_k;
         float x_right = wx + ww + Rx * edge_k;
 
-        world = float2(lerp(x_left, x_right, u), y);
-        tex_uv = float2(u, v);
-        lip_amount = 0.0;
+        world = float2(lerp(x_left, x_right, u), lerp(y_top, y_bot, v));
+        shadow = 1.0 - smoothstep(0.0, GENIE_SHADOW_GONE, p);
         // The last stretch melts into the icon instead of vanishing at full opacity (and a
         // restore, the time reverse, fades in as it leaves the icon).
         anim_alpha *= 1.0 - smoothstep(GENIE_MELT_FROM, 1.0, p);
@@ -256,16 +273,115 @@ MeshOut mesh_vs(MeshIn inp) {
         world = r.xy + float2(u, v) * r.zw;
     }
 
-    float2 rel = (world - viewport.xy) * extra.xy;
+    Placed at;
+    at.world = world;
+    at.alpha = anim_alpha;
+    at.shadow = shadow;
+    return at;
+}
 
+float4 on_overlay(float2 world) {
+    float2 rel = (world - viewport.xy) * extra.xy;
+    return float4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
+}
+
+MeshOut mesh_vs(MeshIn inp) {
+    Placed at = place(inp.uv);
     MeshOut o;
-    o.pos = float4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
-    o.tex_uv = tex_uv;
+    o.pos = on_overlay(at.world);
+    o.tex_uv = inp.uv;
     o.edge_uv = inp.uv;
-    o.world = world;
-    o.alpha = anim_alpha;
-    o.lip_amount = lip_amount;
+    o.world = at.world;
+    o.alpha = at.alpha;
+    o.lip_amount = 0.0;
     return o;
+}
+
+// The window's shadow, between the backdrop and the window: the one its app draws around it
+// (`settings_shadow.rs`, whose sums these are), worked out in the window's own pixels and carried
+// wherever `place` takes them. With the window at its place it is that shadow to the pixel.
+struct ShadowOut {
+    float4 pos   : SV_Position;
+    float2 local : TEXCOORD0; // from the middle of the window, in its own pixels
+    float  alpha : TEXCOORD1;
+    nointerpolation float2 corner : TEXCOORD2; // span, and how far from round it is
+    float2 over : TEXCOORD3; // 0 at its place to 1 from a pixel away on, and how opaque it is
+};
+
+ShadowOut shadow_vs(MeshIn inp) {
+    float2 size = max(src_rect.zw, float2(1.0, 1.0));
+    float2 reach = shadow_look.w / size;
+    float2 uv = lerp(-reach, 1.0 + reach, inp.uv);
+    Placed at = place(uv);
+
+    // `continuous_corner_mix` and `continuous_corner_span` of `tidal_glass::math`.
+    float least = min(size.x, size.y) * 0.5;
+    float r = min(shadow_look.x, least);
+    float t = saturate((r / least - 0.72) / (0.94 - 0.72));
+    float squircle = (r > 0.0) ? 1.0 - t * t * (3.0 - 2.0 * t) : 0.0;
+
+    ShadowOut o;
+    o.pos = on_overlay(at.world);
+    o.local = (uv - 0.5) * size;
+    o.alpha = at.alpha * at.shadow;
+    o.corner = float2(min(r * (1.0 + 0.35 * squircle), least), squircle);
+    float2 away = abs(at.world - (src_rect.xy + uv * size));
+    o.over = float2(saturate(max(away.x, away.y)), saturate(at.alpha));
+    return o;
+}
+
+// `sdf_continuous_rect` of `tidal_glass::math`.
+float window_distance(float2 p, float2 corner) {
+    float r = corner.x;
+    float2 q = abs(p) - (src_rect.zw * 0.5 - r);
+    if (q.x <= 0.0 || q.y <= 0.0) {
+        return max(q.x, q.y) - r;
+    }
+    float dist2 = length(q);
+    float2 q2 = q * q;
+    float s2 = sqrt(dot(q2, q2));
+    float dist4 = sqrt(s2);
+    float2 g = q * q2 / max(s2 * dist4, 1e-12);
+    float d4 = (dist4 - r) / max(length(g), 1e-6);
+    return lerp(dist2 - r, d4, corner.y);
+}
+
+// How much of a blurred edge is left `d` past it (`gaussian_edge`, on the same approximation).
+float blurred_edge(float d, float sigma) {
+    float x = d / (sigma * 1.41421356237);
+    float t = 1.0 / (1.0 + 0.3275911 * abs(x));
+    float poly = t * (0.2548296 + t * (-0.28449674 + t * (1.4214137 + t * (-1.4531521 + t * 1.0614054))));
+    float e = 1.0 - poly * exp(-x * x);
+    return 0.5 * (1.0 - (x < 0.0 ? -e : e));
+}
+
+float4 shadow_ps(ShadowOut i) : SV_Target {
+    float2 world = i.pos.xy + viewport.xy;
+    // Where the overlay is left clear, under the Dock's glass, the window's own shadow shows.
+    bool left_clear = inside(world, hole_rect) && !inside(world, patch_rect);
+    if (left_clear || any(world < shadow_area.xy) || any(world >= shadow_area.zw)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    // Under the window itself it stays clear: its glass is not darkened.
+    float edge = window_distance(i.local, i.corner);
+    float pixel = lerp(1.0, max(fwidth(edge), 1e-3), i.over.x);
+    float outside = saturate(edge / pixel + 0.5);
+    [branch]
+    if (outside <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    // In motion the window covers only a part of the pixels at its edges (`mesh_ps`; none of those
+    // whose middle is out of it), and goes over all that is in them: as much more of the shadow is
+    // there as it takes away, or a light line runs between the two.
+    float covered = (1.0 - outside) * (edge > 0.0 ? 1.0 - i.over.x : 1.0);
+    outside = saturate((1.0 - covered) / max(1.0 - i.over.x * i.over.y * covered, 1e-3));
+    float wide = window_distance(i.local - float2(0.0, shadow_blur.y), i.corner);
+    float close = window_distance(i.local - float2(0.0, shadow_blur.w), i.corner);
+    float shade = 1.0 - (1.0 - shadow_look.y * blurred_edge(wide, shadow_blur.x))
+        * (1.0 - shadow_look.z * blurred_edge(close, shadow_blur.z));
+    // In steps of the bitmap the app's own is.
+    float alpha = floor(shade * outside * saturate(i.alpha) * 255.0 + 0.5) / 255.0;
+    return float4(0.0, 0.0, 0.0, alpha);
 }
 
 float4 mesh_ps(MeshOut i) : SV_Target {

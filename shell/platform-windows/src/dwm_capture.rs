@@ -2343,8 +2343,9 @@ pub(crate) fn dwm_capture_loop(
                 {
                     return None;
                 }
-                // Nor over a visual that was spared a change right there (`elsewhere`).
-                if elsewhere.is_some() {
+                // Nor over a visual that was spared a change right there (`elsewhere`), or that has
+                // not heard of one yet, where that matters.
+                if elsewhere.is_some() || snap.as_shown {
                     let now =
                         window_query::shown_with_places(|raw, _| active_excluded.contains(&raw));
                     if !same_behind_glass(&built_places, &now, &[snap.rect]) {

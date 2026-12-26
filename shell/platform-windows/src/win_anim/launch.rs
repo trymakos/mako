@@ -153,6 +153,7 @@ pub(super) fn put_cover(raw: isize, renderer: &mut OverlayRenderer) -> Result<bo
         renderer.dcomp().immediate_context(),
         renderer.glass_captures(),
         work,
+        false,
         GPU_COVER_WAIT,
     ) {
         let patch = GlassPatch {
@@ -201,6 +202,7 @@ pub(super) fn put_cover(raw: isize, renderer: &mut OverlayRenderer) -> Result<bo
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
+        shadow: None,
         hold: Some(Hold {
             watch: HoldWatch::Launch,
             bounds: work,
@@ -274,6 +276,7 @@ pub(super) fn animate(
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         })
         .is_some()
@@ -407,6 +410,7 @@ pub(super) fn pour_out(
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         })
         .is_some()

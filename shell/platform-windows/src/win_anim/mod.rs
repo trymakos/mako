@@ -11,6 +11,8 @@
 
 #[cfg(test)]
 mod blink_tests;
+#[cfg(test)]
+mod shadow_film;
 mod ahead;
 mod caption;
 mod watchdog;
@@ -25,6 +27,7 @@ pub(crate) use hooks::is_eligible_anim_window;
 mod launch;
 pub(crate) mod opening;
 mod renderer;
+mod shadow;
 mod tile_store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1773,6 +1776,7 @@ fn worker_main(
                 provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
                 glide: None,
                 needs_close_cleanup: true,
+                shadow: None,
                 hold: None,
             });
             force_immediate_frame = true;
@@ -2205,6 +2209,7 @@ fn zoom_under_picture(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
+        shadow: None,
         hold: Some(Hold {
             watch: HoldWatch::Zoom,
             bounds: now_at,
@@ -2271,6 +2276,13 @@ fn launch_dock_minimize(
     recently_dock_minimized.insert(raw, Instant::now());
 
     let (overlay_bounds, dst) = compute_genie_surface_and_target(ext_rc, icon_rect);
+    // A Mako app takes its window's shadow off the screen by itself, some moment after it is told:
+    // the genie sets off then, with the shadow drawn here in its place.
+    let hwnd = HWND(raw as *mut c_void);
+    let hold = crate::settings_shadow::cast_by(hwnd).map(|_| Hold {
+        watch: HoldWatch::Minimize,
+        ..close_hold(hwnd, ext_rc, now + CAPTION_MINIMIZE_HOLD)
+    });
     let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
         kind: AnimKind::GenieMinimize,
@@ -2296,7 +2308,8 @@ fn launch_dock_minimize(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
-        hold: None,
+        shadow: None,
+        hold,
     });
     capture_log(&format!(
         "genie: minimize hwnd={raw:#x} frame zero {}",
@@ -2905,6 +2918,7 @@ fn arm_close(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: true,
+        shadow: None,
         hold: Some(close_hold(hwnd, bounds, deadline)),
     });
 }
@@ -3048,6 +3062,7 @@ fn start_caption_hold(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: kind == AnimKind::ScaleClose,
+        shadow: None,
         hold: Some(Hold { watch, ..close_hold(hwnd, src, now + hold_for) }),
     });
     capture_log(&format!(
@@ -3121,6 +3136,7 @@ fn handle_dock_restore(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
+        shadow: None,
         hold: None,
     });
     *force_immediate_frame = true;
@@ -3470,6 +3486,7 @@ fn handle_hook_event(
                 provisional_close_until: None,
                 glide: None,
                 needs_close_cleanup: false,
+                shadow: None,
                 hold: None,
             });
             *force_immediate_frame = true;
@@ -3594,6 +3611,7 @@ fn handle_hook_event(
                 provisional_close_until: None,
                 glide: None,
                 needs_close_cleanup: false,
+                shadow: None,
                 hold: None,
             });
             *force_immediate_frame = true;
@@ -3691,6 +3709,7 @@ fn handle_hook_event(
                     provisional_close_until: None,
                     glide: None,
                     needs_close_cleanup: false,
+                    shadow: None,
                     hold: None,
                 });
                 *force_immediate_frame = true;
@@ -3744,6 +3763,7 @@ fn handle_hook_event(
                     provisional_close_until: None,
                     glide: None,
                     needs_close_cleanup: false,
+                    shadow: None,
                     hold: None,
                 });
                 *force_immediate_frame = true;
@@ -4454,6 +4474,7 @@ fn start_open_animation(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
+        shadow: None,
         hold: None,
     });
     capture_log(&format!(
@@ -4667,6 +4688,7 @@ fn activate_window(
         renderer.dcomp().immediate_context(),
         renderer.glass_captures(),
         target.ext_rc,
+        false,
         ACTIVATE_GLASS_PATCH_WAIT,
     ) {
         let patch = GlassPatch {
@@ -4725,6 +4747,7 @@ fn activate_window(
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
+        shadow: None,
         hold: None,
     });
     follow_activation(raw, target.ext_rc, look, in_flight, renderer);

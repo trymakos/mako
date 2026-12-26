@@ -6,12 +6,16 @@
 //! painted with a soft ambient shadow, and a faint contact shadow that both
 //! follow the large corner radius. The area under the window itself stays clear, so the
 //! translucent sidebar is not darkened.
+//!
+//! While the shell animates the window (`win_anim`) this window is covered, or gone already, so
+//! the shell draws the same shadow along with it. How it looks is left on the window for that, as a
+//! property ([`Cast`]).
 
 use shell_core::ScreenRect;
 use shell_ui::RectF;
 use std::cell::RefCell;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
@@ -19,15 +23,83 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetPropW, RegisterClassExW, RemovePropW,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetPropW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WM_ACTIVATE,
     WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGED,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
+
+/// The property a window with this shadow has: a [`Cast`], as a number.
+const PROPERTY: PCWSTR = w!("Mako.WindowShadow.v1");
+
+/// The shadow a window casts, as its app draws it now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cast {
+    /// The window the app draws it on.
+    pub(crate) window: isize,
+    /// Of the corners it follows, in pixels.
+    pub(crate) radius: f32,
+    /// Pixels to a DIP.
+    pub(crate) dpi: f32,
+    pub(crate) active: bool,
+    pub(crate) dark: bool,
+}
+
+impl Cast {
+    /// Never zero, which a property is when there is none.
+    fn packed(self) -> u64 {
+        let dpi = (self.dpi * 96.0).round().clamp(1.0, 4095.0) as u64;
+        let radius = self.radius.round().clamp(0.0, 65535.0) as u64;
+        // Windows says handles have 32 bits that count.
+        let window = u64::from(self.window as u32);
+        1 | u64::from(self.active) << 1 | u64::from(self.dark) << 2 | dpi << 4 | radius << 16 | window << 32
+    }
+
+    fn unpacked(value: u64) -> Option<Self> {
+        let dpi = value >> 4 & 0xFFF;
+        (value & 1 != 0 && dpi != 0).then(|| Self {
+            window: (value >> 32) as u32 as i32 as isize,
+            radius: (value >> 16 & 0xFFFF) as f32,
+            dpi: dpi as f32 / 96.0,
+            active: value & 2 != 0,
+            dark: value & 4 != 0,
+        })
+    }
+
+    /// How dark its two parts are, the wide one and the one that hugs the window: 0 to 1.
+    pub(crate) const fn strengths(self) -> [f32; 2] {
+        match (self.active, self.dark) {
+            (true, true) => [0.50, 0.14],
+            (true, false) => [0.26, 0.08],
+            (false, true) => [0.30, 0.09],
+            (false, false) => [0.14, 0.05],
+        }
+    }
+
+    /// How soft each part is and how far it falls below the window, in pixels: the wide one's
+    /// sigma and drop, then the other's.
+    pub(crate) fn blur(self) -> [f32; 4] {
+        // The second is wider and fainter than an outline: macOS draws no line around app windows.
+        [14.0, 10.0, 3.0, 1.5].map(|dip| dip * self.dpi)
+    }
+
+    /// How far it is drawn around the window, in pixels.
+    pub(crate) fn margin(self) -> i32 {
+        (MARGIN * self.dpi).round() as i32
+    }
+}
+
+/// The shadow `window` casts by itself, of whatever process it is. `None`: Windows draws it, or it
+/// has none (maximized, in full screen).
+pub(crate) fn cast_by(window: HWND) -> Option<Cast> {
+    // SAFETY: Reads a property of a window that may be gone (then there is none).
+    Cast::unpacked(unsafe { GetPropW(window, PROPERTY) }.0 as u64)
+}
 
 thread_local! {
     /// Shadow windows hosted by this thread, keyed by their owner HWND.
@@ -40,6 +112,8 @@ struct Attached {
     radius: f32,
     active: bool,
     dark: bool,
+    /// What the window's property says ([`cast_by`]).
+    told: Option<Cast>,
     /// True while the user is actively dragging/resizing (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`).
     /// Keeps the staging DIB allocated across resize steps, then releases it back to 0 bytes idle.
     resizing: bool,
@@ -60,6 +134,7 @@ pub(crate) fn attach(owner: HWND, radius_dip: f32, dark: bool) -> bool {
             radius: radius_dip,
             active: false,
             dark,
+            told: None,
             resizing: false,
         });
     });
@@ -90,6 +165,8 @@ pub(crate) fn observe(owner: HWND, msg: u32, wparam: usize) {
             ATTACHED.with(|cell| {
                 cell.borrow_mut().retain(|a| a.owner != owner);
             });
+            // SAFETY: A property of this thread's own window, which goes.
+            let _ = unsafe { RemovePropW(owner, PROPERTY) };
         }
         _ => {}
     }
@@ -116,17 +193,16 @@ fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
         };
         update(a);
         // SAFETY: Read-only queries on this thread's own window.
-        let frame = unsafe {
+        let (seen, frame) = unsafe {
+            let seen = IsWindowVisible(owner).as_bool() && !IsIconic(owner).as_bool();
             // Maximized or in full screen, it has no edge to cast a shadow from.
             let full_screen =
                 crate::app_window::is_full_screen_style(GetWindowLongW(owner, GWL_STYLE) as u32);
-            let shown = IsWindowVisible(owner).as_bool()
-                && !IsIconic(owner).as_bool()
-                && !IsZoomed(owner).as_bool()
-                && !full_screen;
+            let shown = seen && !IsZoomed(owner).as_bool() && !full_screen;
             let mut rc = RECT::default();
-            (shown && GetWindowRect(owner, &mut rc).is_ok())
-                .then(|| ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+            let frame = (shown && GetWindowRect(owner, &mut rc).is_ok())
+                .then(|| ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top));
+            (seen, frame)
         };
         // SAFETY: Per-window DPI query on our own window.
         let dpi = match unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) } {
@@ -135,8 +211,33 @@ fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
         };
         let (radius, active, dark, resizing) =
             ((a.radius * dpi).round(), a.active, a.dark, a.resizing);
+        // Minimized or hidden, what it says stays: the shell draws the shadow as the window goes,
+        // and as it comes back.
+        if seen {
+            let window = a.shadow.hwnd.0 as isize;
+            a.tell(frame.map(|_| Cast { window, radius, dpi, active, dark }));
+        }
         a.shadow.follow(owner, frame, radius, dpi, active, dark, resizing);
     });
+}
+
+impl Attached {
+    /// Leaves on the window how its shadow looks, when that changed.
+    fn tell(&mut self, cast: Option<Cast>) {
+        if self.told == cast {
+            return;
+        }
+        self.told = cast;
+        // SAFETY: A property of this thread's own window, which holds a plain number.
+        let _ = unsafe {
+            match cast {
+                Some(cast) => {
+                    SetPropW(self.owner, PROPERTY, Some(HANDLE(cast.packed() as *mut _))).is_ok()
+                }
+                None => RemovePropW(self.owner, PROPERTY).is_ok(),
+            }
+        };
+    }
 }
 
 /// Shadow reach around the window, in DIPs.
@@ -312,16 +413,13 @@ struct Shade {
 
 impl Shade {
     fn of(look: Look, margin: i32) -> Self {
-        let s = look.dpi;
         // macOS: a wide, soft ambient shadow that sinks a little below the window, plus a tight
         // contact shadow hugging its edge; both lighter when the window is inactive. Each is a
         // Gaussian-blurred copy of the window shape, so there is no hard band anywhere.
-        let (ambient, contact) = match (look.active, look.dark) {
-            (true, true) => (0.50, 0.14),
-            (true, false) => (0.26, 0.08),
-            (false, true) => (0.30, 0.09),
-            (false, false) => (0.14, 0.05),
-        };
+        let Look { radius, dpi, active, dark, .. } = look;
+        let cast = Cast { window: 0, radius, dpi, active, dark };
+        let [ambient, contact] = cast.strengths();
+        let [ambient_sigma, ambient_drop, contact_sigma, contact_drop] = cast.blur();
         let corner_span = tidal_glass::math::continuous_corner_span(
             tidal_glass::math::Vec2::new(look.width as f32 * 0.5, look.height as f32 * 0.5),
             look.radius,
@@ -337,11 +435,10 @@ impl Shade {
             corner_span,
             ambient,
             contact,
-            ambient_sigma: 14.0 * s,
-            ambient_drop: 10.0 * s,
-            // Wider and fainter than an outline: macOS draws no line around app windows.
-            contact_sigma: 3.0 * s,
-            contact_drop: 1.5 * s,
+            ambient_sigma,
+            ambient_drop,
+            contact_sigma,
+            contact_drop,
         }
     }
 
@@ -378,6 +475,15 @@ fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
     let mut pixels = vec![0u32; (w * h) as usize];
     render_into(&mut pixels, w as usize, look, margin, w, h);
     pixels
+}
+
+/// The bitmap of the shadow `cast` around a window of `width` by `height`, with its margin.
+#[cfg(test)]
+pub(crate) fn bitmap_of(cast: Cast, width: i32, height: i32) -> (Vec<u32>, i32, i32) {
+    let Cast { radius, dpi, active, dark, .. } = cast;
+    let margin = cast.margin();
+    let (w, h) = (width + margin * 2, height + margin * 2);
+    (render(Look { width, height, radius, dpi, active, dark }, margin, w, h), w, h)
 }
 
 /// Paints the shadow into the top-left `w` by `h` of `pixels`, whose rows are `stride` wide.
@@ -676,6 +782,23 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn what_a_window_says_of_its_shadow_comes_back_whole() {
+        let casts = [
+            Cast { window: 0x4EB_0B28, radius: 26.0, dpi: 1.0, active: true, dark: true },
+            // A handle with its top bit set, as Windows extends it.
+            Cast { window: 0x8001_0002_u32 as i32 as isize, radius: 39.0, dpi: 1.5, active: false, dark: true },
+            Cast { window: 2, radius: 0.0, dpi: 1.25, active: true, dark: false },
+            Cast { window: 4, radius: 130.0, dpi: 5.0, active: false, dark: false },
+        ];
+        for cast in casts {
+            assert_eq!(Cast::unpacked(cast.packed()), Some(cast));
+        }
+        assert_eq!(Cast::unpacked(0), None, "a window with no property");
+        assert_eq!(Cast::unpacked(0xFFFF_FFFE), None);
+        assert_eq!(cast_by(HWND::default()), None);
     }
 
     #[test]

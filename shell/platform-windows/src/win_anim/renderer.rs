@@ -45,6 +45,7 @@ use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
 use super::gaps::{self, Part};
 use super::glass_feed::GlassFeed;
+use super::shadow::{Behind, MovingShadow};
 use super::{DockPlace, OnItsWay};
 
 /// `Send`-safe cancellation token mirroring `ActivationContext::{latest, id}` (B2).
@@ -89,6 +90,9 @@ const SCALE_LIVE_WAIT: Duration = Duration::from_millis(450);
 /// Progress range over which `ScaleMaximize`/`ScaleUnmaximize` blends `old_tex` into `new_tex`:
 /// launches cleanly as `old_tex`, blends during peak spring velocity, and lands 100% crisp `new_tex`.
 const SCALE_CROSSFADE_MOTION_RANGE: (f32, f32) = (0.22, 0.72);
+/// From where on a restoring window has a copy of the screen behind it, taken before it is told to
+/// come back: its app's own shadow shows with it, under what the overlay draws (`shadow.rs`).
+const RESTORE_BACKDROP_FROM: f32 = 0.88;
 /// How long after the window shows the overlay waits for that fresh frame before handing off
 /// without it.
 const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
@@ -178,9 +182,13 @@ impl AnimKind {
 
     /// Kinds whose backdrop, when they have one, is a copy of the screen at `backdrop_rect` alone,
     /// taken before the window came up under the overlay: an activation, an app opening from the
-    /// Dock, and a minimized window with no picture of it, restored under that copy.
+    /// Dock, and a minimized window restored under that copy. One about to go has the copy around
+    /// it until it does (`shadow.rs`).
     pub(crate) const fn backdrop_is_screen_copy(self) -> bool {
-        matches!(self, Self::ScaleActivate | Self::GenieRestore)
+        matches!(
+            self,
+            Self::ScaleActivate | Self::GenieRestore | Self::GenieMinimize | Self::ScaleClose
+        )
     }
 
     /// Goes into the Dock, or comes out of it.
@@ -238,6 +246,11 @@ fn anim_painted_bounds(anim: &ActiveAnimation) -> Option<ScreenRect> {
     if anim.hold.map(|h| h.watch) != Some(HoldWatch::Launch) {
         include(anim.src_rect, 4);
         include(anim.dst_rect, 4);
+        // It is gone from a genie before that leaves the window's place, and is never larger than
+        // around the window as it is there.
+        if let Some(shadow) = &anim.shadow {
+            include(shadow.around(anim.src_rect), 0);
+        }
     }
     bounds
 }
@@ -284,6 +297,37 @@ pub(crate) struct ActiveAnimation {
     /// Started from a caption-button click or a shortcut, before the app has acted: frame 0
     /// (the window as it is) is held over the window until it minimizes or goes away.
     pub(crate) hold: Option<Hold>,
+    /// The shadow of a Mako window, drawn with it. Found as the animation is put on the overlay.
+    pub(crate) shadow: Option<MovingShadow>,
+}
+
+impl ActiveAnimation {
+    /// Finds the shadow of the window, of a Mako app, as it is now.
+    fn take_shadow(&mut self) {
+        if self.shadow.is_none() {
+            self.shadow = MovingShadow::of(self.hwnd, self.kind, self.src_rect);
+        }
+    }
+
+    /// The shadow to draw at `progress` and where. Not while the app's own is seen: held over its
+    /// window, or with nothing drawn behind it before that is gone.
+    fn drawn_shadow(&self, progress: f32) -> Option<(&MovingShadow, ScreenRect)> {
+        let shadow = self.shadow.as_ref()?;
+        let over_a_copy = self.backdrop_tex.is_some() && !self.backdrop_rect.is_empty();
+        (self.hold.is_none()
+            && anim_mesh_visible(self.kind, progress, None)
+            && (over_a_copy || !shadow.own_shown))
+            .then_some((shadow, if over_a_copy { self.backdrop_rect } else { shadow.area }))
+    }
+
+    /// Puts a copy of the screen around the window behind it, and all of what it is over.
+    fn stand_on(&mut self, copy: Behind) {
+        let Behind { tex, rect, without_dock } = copy;
+        self.backdrop_rect = rect;
+        // Without the Dock in it, nothing is left out under its glass.
+        self.glass_patch = without_dock.then(|| GlassPatch { tex: tex.clone(), rect });
+        self.backdrop_tex = Some(tex);
+    }
 }
 
 /// How fast a genie's end goes after an icon that moves: there within some 150 ms, about as fast as
@@ -392,6 +436,16 @@ pub(crate) fn hold_outcome(
         return HoldOutcome::Drop;
     }
     HoldOutcome::Wait
+}
+
+/// A Mako window went, and its app takes its shadow off the screen right after it. While `it_stays`
+/// the window is held a moment longer, over the copy of the screen that hides that: the one drawn
+/// here is in its place from the next frame on.
+fn once_shadow_went(outcome: HoldOutcome, it_stays: bool) -> HoldOutcome {
+    match outcome {
+        HoldOutcome::Minimized | HoldOutcome::Closed if it_stays => HoldOutcome::Wait,
+        outcome => outcome,
+    }
 }
 
 /// Lifecycle side-effects emitted by `OverlayRenderer::render_frame` back to `worker_main` (B4).
@@ -547,13 +601,19 @@ struct AnimParamsCb {
     patch_rect: [f32; 4],
     /// u_min, v_min, u_max, v_max of `tex_backdrop` covered by `backdrop_rect`.
     backdrop_uv: [f32; 4],
+    /// The window's shadow: its corner radius, how dark its two parts are, its margin.
+    shadow_look: [f32; 4],
+    /// `Cast::blur`.
+    shadow_blur: [f32; 4],
+    /// Left, top, right, bottom (screen px) it is drawn in.
+    shadow_area: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AnimParamsCb>() == 176);
+const _: () = assert!(size_of::<AnimParamsCb>() == 224);
 
 /// Maps `backdrop_rect` into `tex_backdrop`'s normalized UV space:
-/// - `ScaleActivate` (including `HoldWatch::Launch`) and `GenieRestore` (a screen copy, see
-///   [`AnimKind::backdrop_is_screen_copy`]): `tex_backdrop` covers `backdrop_rect` alone.
+/// - A screen copy (see [`AnimKind::backdrop_is_screen_copy`]): `tex_backdrop` covers
+///   `backdrop_rect` alone.
 /// - `ScaleOpen` / `ScaleMaximize`: `tex_backdrop` covers `monitor_bounds`, so normalizing against
 ///   `monitor_bounds` keeps the backdrop pixel-locked even when `overlay_bounds` spans two monitors.
 fn backdrop_uv_bounds(
@@ -730,6 +790,8 @@ pub(crate) struct GpuAnimPipeline {
     backdrop_ps: ID3D11PixelShader,
     mesh_vs: ID3D11VertexShader,
     mesh_ps: ID3D11PixelShader,
+    shadow_vs: ID3D11VertexShader,
+    shadow_ps: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     mesh_vb: ID3D11Buffer,
     mesh_ib: ID3D11Buffer,
@@ -749,8 +811,11 @@ impl GpuAnimPipeline {
         let bps_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("backdrop_ps"), s!("ps_4_0"))?;
         let mvs_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("mesh_vs"), s!("vs_4_0"))?;
         let mps_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("mesh_ps"), s!("ps_4_0"))?;
+        let svs_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("shadow_vs"), s!("vs_4_0"))?;
+        let sps_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("shadow_ps"), s!("ps_4_0"))?;
 
         let (mut backdrop_vs, mut backdrop_ps, mut mesh_vs, mut mesh_ps) = (None, None, None, None);
+        let (mut shadow_vs, mut shadow_ps) = (None, None);
         let mut input_layout = None;
         let layout_desc = [D3D11_INPUT_ELEMENT_DESC {
             SemanticName: s!("TEXCOORD"),
@@ -796,6 +861,8 @@ impl GpuAnimPipeline {
             device.CreatePixelShader(blob_bytes(&bps_blob), None, Some(&mut backdrop_ps))?;
             device.CreateVertexShader(blob_bytes(&mvs_blob), None, Some(&mut mesh_vs))?;
             device.CreatePixelShader(blob_bytes(&mps_blob), None, Some(&mut mesh_ps))?;
+            device.CreateVertexShader(blob_bytes(&svs_blob), None, Some(&mut shadow_vs))?;
+            device.CreatePixelShader(blob_bytes(&sps_blob), None, Some(&mut shadow_ps))?;
             device.CreateInputLayout(&layout_desc, blob_bytes(&mvs_blob), Some(&mut input_layout))?;
 
             device.CreateBuffer(
@@ -902,6 +969,8 @@ impl GpuAnimPipeline {
             backdrop_ps: backdrop_ps.ok_or(E_FAIL)?,
             mesh_vs: mesh_vs.ok_or(E_FAIL)?,
             mesh_ps: mesh_ps.ok_or(E_FAIL)?,
+            shadow_vs: shadow_vs.ok_or(E_FAIL)?,
+            shadow_ps: shadow_ps.ok_or(E_FAIL)?,
             input_layout: input_layout.ok_or(E_FAIL)?,
             mesh_vb: mesh_vb.ok_or(E_FAIL)?,
             mesh_ib: mesh_ib.ok_or(E_FAIL)?,
@@ -958,6 +1027,11 @@ impl GpuAnimPipeline {
         if !draw_backdrop && !draw_mesh {
             return;
         }
+
+        let shadow = anim.drawn_shadow(progress);
+        let ([wide, close], shadow_area) = shadow.map_or(([0.0; 2], ScreenRect::default()), |(shadow, area)| {
+            (shadow.strengths, area)
+        });
 
         let w = overlay_bounds.width.max(1) as f32;
         let h = overlay_bounds.height.max(1) as f32;
@@ -1043,6 +1117,16 @@ impl GpuAnimPipeline {
                 }
             },
             backdrop_uv: backdrop_uv_bounds(anim.kind, anim.backdrop_rect, anim.monitor_bounds),
+            shadow_look: shadow.map_or([0.0; 4], |(shadow, _)| {
+                [shadow.cast.radius, wide, close, shadow.cast.margin() as f32]
+            }),
+            shadow_blur: shadow.map_or([0.0; 4], |(shadow, _)| shadow.cast.blur()),
+            shadow_area: [
+                shadow_area.x as f32,
+                shadow_area.y as f32,
+                shadow_area.right() as f32,
+                shadow_area.bottom() as f32,
+            ],
         };
 
         let vp = D3D11_VIEWPORT {
@@ -1093,13 +1177,46 @@ impl GpuAnimPipeline {
                 context.Draw(4, 0);
             }
 
-            // Pass 2: 64x64 curved mesh for Genie, or a 2-triangle quad with linear filtering for
-            // flat `Scale*` animations (skipped completely when alpha == 0, e.g. `HoldWatch::Launch`).
+            // Pass 2: the shadow of a Mako window, on the same mesh as the window but with its margin
+            // around it. Pass 3: 64x64 curved mesh for Genie, or a 2-triangle quad with linear
+            // filtering for flat `Scale*` animations. (Both skipped completely when alpha == 0, e.g.
+            // `HoldWatch::Launch`.)
             if draw_mesh {
                 let stride = size_of::<[f32; 2]>() as u32;
                 let offset = 0u32;
                 let curved = anim.kind.uses_curved_mesh();
+                let draw_window = || {
+                    if curved {
+                        context.IASetVertexBuffers(
+                            0,
+                            1,
+                            Some(&Some(self.mesh_vb.clone())),
+                            Some(&stride),
+                            Some(&offset),
+                        );
+                        context.IASetIndexBuffer(&self.mesh_ib, DXGI_FORMAT_R16_UINT, 0);
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context.DrawIndexed(GRID_INDICES as u32, 0, 0);
+                    } else {
+                        context.IASetVertexBuffers(
+                            0,
+                            1,
+                            Some(&Some(self.quad_vb.clone())),
+                            Some(&stride),
+                            Some(&offset),
+                        );
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        context.Draw(4, 0);
+                    }
+                };
                 context.IASetInputLayout(&self.input_layout);
+                if wide > 0.0 || close > 0.0 {
+                    context.VSSetShader(&self.shadow_vs, None);
+                    context.PSSetShader(&self.shadow_ps, None);
+                    context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                    context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                    draw_window();
+                }
                 context.VSSetShader(&self.mesh_vs, None);
                 context.PSSetShader(&self.mesh_ps, None);
                 context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
@@ -1111,30 +1228,9 @@ impl GpuAnimPipeline {
                         anim.secondary_tex.as_ref().map(|t| t.srv.clone()),
                     ]),
                 );
-                if curved {
-                    context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-                    context.IASetVertexBuffers(
-                        0,
-                        1,
-                        Some(&Some(self.mesh_vb.clone())),
-                        Some(&stride),
-                        Some(&offset),
-                    );
-                    context.IASetIndexBuffer(&self.mesh_ib, DXGI_FORMAT_R16_UINT, 0);
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    context.DrawIndexed(GRID_INDICES as u32, 0, 0);
-                } else {
-                    context.PSSetSamplers(0, Some(&[Some(self.sampler_linear.clone())]));
-                    context.IASetVertexBuffers(
-                        0,
-                        1,
-                        Some(&Some(self.quad_vb.clone())),
-                        Some(&stride),
-                        Some(&offset),
-                    );
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                    context.Draw(4, 0);
-                }
+                let sampler = if curved { &self.sampler } else { &self.sampler_linear };
+                context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                draw_window();
             }
 
             context.PSSetShaderResources(0, Some(&[None, None, None, None]));
@@ -1522,10 +1618,12 @@ impl OverlayRenderer {
     /// may well stay, with one tab less: nothing of this shows and nothing waits for it. If it
     /// goes, `reveal_close` has its picture in its place with a single call, where copying,
     /// drawing and presenting one only then leaves the screen without it for some frames.
-    pub(crate) fn arm_close(&mut self, anim: ActiveAnimation) -> bool {
+    pub(crate) fn arm_close(&mut self, mut anim: ActiveAnimation) -> bool {
         if self.has_active() || anim.hold.is_none() {
             return false;
         }
+        // Now: the window may be gone, and what it says with it, by the time this shows.
+        anim.take_shadow();
         let bounds = anim.monitor_bounds;
         let up = self.armed.take().is_some() && self.visible && self.surface_bounds == bounds;
         if !up {
@@ -1626,6 +1724,9 @@ impl OverlayRenderer {
         let Some(mut anim) = self.armed.take() else {
             return false;
         };
+        // Not done yet: what is around the window may have changed since this was drawn.
+        anim.hold = hold;
+        self.hide_own_shadow(&mut anim);
         // The marbles may have come over it meanwhile, and stay a moment longer than the window.
         // With no opacity yet, it is never seen over the Dock.
         crate::z_order::raise(self.overlay_hwnd);
@@ -1636,10 +1737,14 @@ impl OverlayRenderer {
         anim.started = true;
         anim.started_at = now;
         anim.provisional_close_until = hold.is_none().then(|| now + provisional);
-        anim.hold = hold;
         gaps::start();
         gaps::presented();
+        // The copy goes behind it now, and may have had to be taken without the overlay.
+        let changed = anim.backdrop_tex.is_some() || !self.visible;
         self.push_animation(anim);
+        if changed {
+            let _ = self.render_frame(Instant::now());
+        }
         true
     }
 
@@ -1649,7 +1754,36 @@ impl OverlayRenderer {
         let _ = unsafe { SetLayeredWindowAttributes(self.overlay_hwnd, COLORREF(0), alpha, LWA_ALPHA) };
     }
 
-    pub(crate) fn push_animation(&mut self, anim: ActiveAnimation) {
+    /// Puts a copy of the screen around `anim`'s window behind it, for its own shadow to go under,
+    /// when it is held over a Mako window that is about to go.
+    fn hide_own_shadow(&mut self, anim: &mut ActiveAnimation) {
+        let about_to_go = anim.hold.is_some_and(|hold| {
+            matches!(hold.watch, HoldWatch::Minimize | HoldWatch::Close | HoldWatch::Either)
+        });
+        if let Some(shadow) = anim.shadow.as_ref().filter(|shadow| about_to_go && shadow.own_shown)
+            && anim.backdrop_tex.is_none()
+            && let Some(copy) = self.copy_around(shadow, anim.src_rect)
+        {
+            anim.stand_on(copy);
+        }
+    }
+
+    /// A copy of the screen around a window whose animation is about to start.
+    fn copy_around(&mut self, shadow: &MovingShadow, window: ScreenRect) -> Option<Behind> {
+        Behind::at_once(&self.dcomp, &self.glass_captures, shadow, window, false).or_else(|| {
+            self.ready_for_screen_copy()
+                .then(|| Behind::from_screen(&self.dcomp, shadow, window))?
+        })
+    }
+
+    pub(crate) fn push_animation(&mut self, mut anim: ActiveAnimation) {
+        anim.take_shadow();
+        if anim.kind == AnimKind::GenieRestore
+            && anim.backdrop_tex.is_none()
+            && let Some(shadow) = &mut anim.shadow
+        {
+            shadow.before = self.copy_around(shadow, anim.src_rect);
+        }
         self.disarm();
         self.last_present_static = false;
         self.undrawn.take_if(|hwnd| *hwnd == anim.hwnd);
@@ -1823,6 +1957,8 @@ impl OverlayRenderer {
     /// on screen BEFORE `on_minimize()` hides the real window (mathematically 0 invisible frames).
     pub(crate) fn present_frame_zero_and_flush(&mut self, mut anim: ActiveAnimation) -> Option<Instant> {
         let target_hwnd = anim.hwnd;
+        anim.take_shadow();
+        self.hide_own_shadow(&mut anim);
         let now = Instant::now();
         anim.started = true;
         anim.started_at = now;
@@ -1975,6 +2111,10 @@ impl OverlayRenderer {
                 continue;
             }
 
+            if let Some(shadow) = &mut anim.shadow {
+                shadow.follow(anim.hwnd, anim.kind.hands_off_to_window(), now);
+            }
+
             // 1b. Check provisional `ScaleClose` validity during its 40 ms window.
             if let Some(until) = anim.provisional_close_until {
                 if now < until {
@@ -2032,6 +2172,9 @@ impl OverlayRenderer {
                 // SAFETY: Read-only state query.
                 let asks = hold.enabled && alive && !unsafe { IsWindowEnabled(hwnd) }.as_bool();
                 let outcome = hold_outcome(&hold, now, iconic, gone, asks, bounds);
+                let own_shadow = anim.backdrop_tex.is_some()
+                    && anim.shadow.as_ref().is_some_and(|shadow| shadow.own_shown);
+                let outcome = once_shadow_went(outcome, own_shadow && now < hold.deadline);
                 match outcome {
                     HoldOutcome::Wait => {}
                     HoldOutcome::Drop => {
@@ -2062,6 +2205,10 @@ impl OverlayRenderer {
                             anim.hwnd, anim.kind
                         ));
                         anim.hold = None;
+                        // The window is off the screen, and moves over what is there now.
+                        anim.backdrop_tex = None;
+                        anim.backdrop_rect = ScreenRect::default();
+                        anim.glass_patch = None;
                         state_changed = true;
                     }
                 }
@@ -2122,6 +2269,18 @@ impl OverlayRenderer {
 
             // 1d. Genie Restore / activation handoff state machine (B4).
             if anim.kind.hands_off_to_window() {
+                if let Some(shadow) = anim.shadow.as_mut().filter(|shadow| !shadow.own_shown)
+                    && anim.kind == AnimKind::GenieRestore
+                    && anim.backdrop_tex.is_none()
+                    && !anim.restore_fired
+                    && progress >= RESTORE_BACKDROP_FROM
+                {
+                    let (dcomp, captures) = (&self.dcomp, &self.glass_captures);
+                    let copy = Behind::at_once(dcomp, captures, shadow, anim.src_rect, true);
+                    if let Some(copy) = copy.or_else(|| shadow.before.take()) {
+                        anim.stand_on(copy);
+                    }
+                }
                 if !anim.restore_fired && progress >= RESTORE_TRIGGER_PROGRESS {
                     anim.restore_fired = true;
                     if let Some(cb) = anim.on_restore.take() {
@@ -2905,6 +3064,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: true,
+            shadow: None,
             hold: Some(Hold { watch: HoldWatch::Close, bounds: at, deadline: until, enabled: false }),
         };
         let (now, soon) = (Instant::now(), Instant::now() + Duration::from_secs(60));
@@ -3010,6 +3170,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         let started_at = renderer.present_frame_zero_and_flush(anim);
@@ -3053,6 +3214,7 @@ mod tests {
             provisional_close_until: Some(now + Duration::from_millis(40)),
             glide: None,
             needs_close_cleanup: true,
+            shadow: None,
             hold: None,
         });
         let _ = renderer.render_frame(now);
@@ -3087,6 +3249,7 @@ mod tests {
             provisional_close_until: Some(now + Duration::from_millis(40)),
             glide: None,
             needs_close_cleanup: true,
+            shadow: None,
             hold: None,
         });
         assert!(renderer.promote_provisional_close(0x9ABC));
@@ -3124,6 +3287,7 @@ mod tests {
             provisional_close_until: Some(now + Duration::from_millis(40)),
             glide: None,
             needs_close_cleanup: true,
+            shadow: None,
             hold: None,
         });
         let _ = renderer.render_frame(now);
@@ -3240,6 +3404,319 @@ mod tests {
         }
     }
 
+    /// A Mako window with nothing in its picture, so that only its shadow shows.
+    fn shadow_alone(
+        device: &ID3D11Device,
+        kind: AnimKind,
+        overlay: ScreenRect,
+        src: ScreenRect,
+        cast: crate::settings_shadow::Cast,
+    ) -> ActiveAnimation {
+        ActiveAnimation {
+            hwnd: 0x1234,
+            kind,
+            started: true,
+            started_at: Instant::now(),
+            duration: kind.duration(),
+            monitor_bounds: overlay,
+            src_rect: src,
+            dst_rect: if kind.is_genie() {
+                ScreenRect::new(src.x + src.width / 2 - 30, overlay.bottom() - 60, 60, 40)
+            } else {
+                src
+            },
+            primary_tex: test_texture(device, 8, 8, &[0; 64]),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: true,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_ended_at: None,
+            provisional_close_until: None,
+            glide: None,
+            needs_close_cleanup: false,
+            shadow: Some(MovingShadow::new(cast, overlay)),
+            hold: None,
+        }
+    }
+
+    fn cast_at(dpi: f32, active: bool, dark: bool) -> crate::settings_shadow::Cast {
+        crate::settings_shadow::Cast { window: 0, radius: (26.0 * dpi).round(), dpi, active, dark }
+    }
+
+    /// Of the overlay's first frame of a window that goes, and its last of one that comes: the
+    /// shadow the app draws takes over from it, or it from that, with nothing to see.
+    #[test]
+    fn a_window_at_its_place_has_the_shadow_its_app_draws() {
+        let Some(dcomp) = DCompAlone::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+        // Small enough for its corners to go from Mako's own shape to round, as the scale grows.
+        let overlay = ScreenRect::new(-900, 40, 450, 370);
+        let src = ScreenRect::new(-770, 170, 190, 110);
+        let (w, h) = (overlay.width as usize, overlay.height as usize);
+        // What the windows are over: every level of grey, and some colour.
+        let behind: Vec<u32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as u32, (i / w) as u32);
+                0xFF00_0000 | (x * 255 / w as u32) << 16 | (y * 255 / h as u32) << 8 | (x ^ y) & 0xFF
+            })
+            .collect();
+        let screen = test_texture(device, w as u32, h as u32, &behind);
+        let now = Instant::now();
+        let mut at_its_place = [
+            (AnimKind::ScaleClose, 0.0),
+            (AnimKind::GenieMinimize, 0.0),
+            (AnimKind::GenieRestore, 1.0),
+        ]
+        .into_iter()
+        .cycle();
+        for dpi in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for (active, dark) in [(true, true), (true, false), (false, true), (false, false)] {
+                let cast = cast_at(dpi, active, dark);
+                let (real, rw, _) = crate::settings_shadow::bitmap_of(cast, src.width, src.height);
+                let around = MovingShadow::new(cast, overlay).around(src);
+                let real_at = |i: usize| {
+                    let (x, y) = ((i % w) as i32 + overlay.x, (i / w) as i32 + overlay.y);
+                    if !around.contains(x, y) {
+                        return 0;
+                    }
+                    real[((y - around.y) * rw + (x - around.x)) as usize] >> 24
+                };
+
+                let (kind, progress) = at_its_place.next().unwrap();
+                let anim = shadow_alone(device, kind, overlay, src, cast);
+                let drawn = draw_offscreen(device, &context, &pipeline, overlay, &anim, progress, now);
+                let off = (0..w * h).map(|i| (drawn[i] >> 24).abs_diff(real_at(i))).max();
+                assert!(off <= Some(1), "{kind:?} at {dpi}, active={active} dark={dark}: {off:?}");
+
+                let mut anim = shadow_alone(device, AnimKind::ScaleActivate, overlay, src, cast);
+                anim.backdrop_tex = Some(screen.clone());
+                anim.backdrop_rect = overlay;
+                let drawn = draw_offscreen(device, &context, &pipeline, overlay, &anim, 1.0, now);
+                let off = (0..w * h)
+                    .flat_map(|i| {
+                        let left = 255 - real_at(i);
+                        [0, 8, 16].map(|shift| {
+                            let behind = behind[i] >> shift & 0xFF;
+                            (drawn[i] >> shift & 0xFF).abs_diff((behind * left + 127) / 255)
+                        })
+                    })
+                    .max();
+                assert!(off <= Some(1), "opened at {dpi}, active={active} dark={dark}: {off:?}");
+            }
+        }
+    }
+
+    /// Neither a light line, where the window covers only a part of a pixel and the shadow would
+    /// fill only a part of the rest, nor a dark one, where the window can be seen through.
+    #[test]
+    fn nothing_shows_between_a_moving_window_and_its_shadow() {
+        let Some(dcomp) = DCompAlone::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+        let overlay = ScreenRect::new(0, 0, 320, 280);
+        let src = ScreenRect::new(70, 60, 180, 120);
+        let (w, h) = (overlay.width as usize, overlay.height as usize);
+        let now = Instant::now();
+        for kind in [AnimKind::ScaleActivate, AnimKind::ScaleClose] {
+            for step in 1..=16 {
+                let mut anim = shadow_alone(device, kind, overlay, src, cast_at(1.0, true, true));
+                anim.dst_rect = ScreenRect::new(79, 71, 162, 108);
+                anim.primary_tex = test_texture(device, 8, 8, &[0xFF00_0000; 64]);
+                anim.backdrop_tex = Some(test_texture(device, 8, 8, &[0xFFFF_FFFF; 64]));
+                anim.backdrop_rect = overlay;
+                let progress = step as f32 / 17.0;
+                let drawn = draw_offscreen(device, &context, &pipeline, overlay, &anim, progress, now);
+                // From the middle of a black window over a white desk to where its shadow starts.
+                let (down, right) = (src.y as usize + 60, src.x as usize + 90);
+                let below: Vec<u32> = (down..h).map(|y| drawn[y * w + right] & 0xFF).collect();
+                let beside: Vec<u32> = (right..w).map(|x| drawn[down * w + x] & 0xFF).collect();
+                for way in [below, beside] {
+                    assert!(way.windows(2).all(|p| p[0] <= p[1] + 1), "{kind:?} at {progress}: {way:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shadow_comes_in_with_its_window_and_goes_before_the_funnel() {
+        let Some(dcomp) = DCompAlone::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+        let overlay = ScreenRect::new(0, 0, 520, 460);
+        let src = ScreenRect::new(100, 80, 320, 220);
+        let now = Instant::now();
+        let dark_at = |kind, progress| {
+            let anim = shadow_alone(device, kind, overlay, src, cast_at(1.0, true, true));
+            let drawn = draw_offscreen(device, &context, &pipeline, overlay, &anim, progress, now);
+            drawn.iter().map(|p| u64::from(p >> 24)).sum::<u64>()
+        };
+        let steps = |kind| (0..=20).map(|i| dark_at(kind, i as f32 / 20.0)).collect::<Vec<_>>();
+
+        let opening = steps(AnimKind::ScaleActivate);
+        assert_eq!(opening[0], 0, "nothing of the window is drawn yet");
+        assert!(opening.windows(2).all(|s| s[0] <= s[1]), "{opening:?}");
+        // As the window does, which is solid by a third of the way (`ACTIVATE_SOLID_AT`).
+        assert!(opening[1] > 0 && opening[1] < opening[20] / 2, "{opening:?}");
+        assert!(opening[4] < opening[20] && opening[7] == opening[20], "{opening:?}");
+
+        let closing = steps(AnimKind::ScaleClose);
+        assert!(closing.windows(2).all(|s| s[0] >= s[1]) && closing[20] == 0, "{closing:?}");
+
+        let sinking = steps(AnimKind::GenieMinimize);
+        assert!(sinking.windows(2).all(|s| s[0] >= s[1]), "{sinking:?}");
+        assert!(sinking[0] > 0 && sinking[12..].iter().all(|dark| *dark == 0), "{sinking:?}");
+        let rising = steps(AnimKind::GenieRestore);
+        assert!(rising.windows(2).all(|s| s[0] <= s[1]) && rising[0] == 0, "{rising:?}");
+    }
+
+    /// The time the GPU takes for a frame of a window of 1200 by 760 that opens, on a display of
+    /// 1920 by 1080, with and without its shadow.
+    #[test]
+    #[ignore = "measures the GPU, which other work slows down"]
+    fn what_a_shadow_costs() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT,
+        };
+        const FRAMES: usize = 400;
+        let dcomp = DCompAlone::new().expect("device");
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+        let query = |kind| {
+            let desc = D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 };
+            let mut query = None;
+            // SAFETY: Creates a query of the test's own.
+            unsafe { device.CreateQuery(&desc, Some(&mut query)) }.expect("query");
+            query.unwrap()
+        };
+        let overlay = ScreenRect::new(0, 0, 1920, 1080);
+        let src = ScreenRect::new(360, 140, 1200, 760);
+        let screen = test_texture(device, 1920, 1080, &vec![0xFF80_8080; 1920 * 1080]);
+        let window = test_texture(device, 1200, 760, &vec![0xFFFF_FFFF; 1200 * 760]);
+        let now = Instant::now();
+        for (kind, progress) in [
+            (AnimKind::ScaleActivate, 0.6),
+            (AnimKind::ScaleClose, 0.2),
+            (AnimKind::GenieMinimize, 0.1),
+        ] {
+            let mut took = [Vec::new(), Vec::new()];
+            let mut cpu = [0.0; 2];
+            read_back(device, &context, overlay, |rtv| {
+                let mut anim = shadow_alone(device, kind, overlay, src, cast_at(1.0, true, true));
+                anim.primary_tex = window.clone();
+                if kind == AnimKind::ScaleActivate {
+                    anim.backdrop_tex = Some(screen.clone());
+                    anim.backdrop_rect = overlay;
+                }
+                let shadow = anim.shadow.take();
+                for frame in 0..FRAMES * 2 {
+                    let with = frame % 2;
+                    anim.shadow = shadow.clone().filter(|_| with == 1);
+                    let (whole, from, to) = (
+                        query(D3D11_QUERY_TIMESTAMP_DISJOINT),
+                        query(D3D11_QUERY_TIMESTAMP),
+                        query(D3D11_QUERY_TIMESTAMP),
+                    );
+                    let (mut clock, mut start, mut end) =
+                        (D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default(), 0u64, 0u64);
+                    // SAFETY: The test's own queries, on its own thread.
+                    unsafe {
+                        context.Begin(&whole);
+                        context.End(&from);
+                    }
+                    let began = Instant::now();
+                    pipeline.draw_animation(&context, rtv, overlay, &anim, progress, now);
+                    cpu[with] += began.elapsed().as_secs_f64() * 1e6 / FRAMES as f64;
+                    // SAFETY: As above.
+                    unsafe {
+                        context.End(&to);
+                        context.End(&whole);
+                    }
+                    // Written only once they are there; asked for before, it is no error either.
+                    while clock.Frequency == 0 || start == 0 || end == 0 {
+                        // SAFETY: Each has the size its kind of query asks for.
+                        unsafe {
+                            let size = size_of_val(&clock) as u32;
+                            let _ = context.GetData(&whole, Some((&raw mut clock).cast()), size, 0);
+                            let _ = context.GetData(&from, Some((&raw mut start).cast()), 8, 0);
+                            let _ = context.GetData(&to, Some((&raw mut end).cast()), 8, 0);
+                        }
+                        std::thread::yield_now();
+                    }
+                    if !clock.Disjoint.as_bool() && end > start {
+                        took[with].push((end - start) as f64 * 1e6 / clock.Frequency as f64);
+                    }
+                }
+            });
+            let [without, with] = took.map(|mut took| {
+                took.sort_by(f64::total_cmp);
+                (took[took.len() / 2], took[took.len() * 99 / 100])
+            });
+            eprintln!(
+                "{kind:?}: GPU {:.0} us (99%: {:.0}) without, {:.0} us (99%: {:.0}) with; CPU {:.0} and {:.0} us",
+                without.0, without.1, with.0, with.1, cpu[0], cpu[1]
+            );
+            assert!(with.0 - without.0 < 1000.0, "more than a millisecond of the refresh");
+        }
+    }
+
+    #[test]
+    fn a_window_never_has_two_shadows() {
+        let Some(dcomp) = DCompAlone::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        let overlay = ScreenRect::new(0, 28, 520, 432);
+        let src = ScreenRect::new(100, 80, 320, 220);
+        let mut anim =
+            shadow_alone(device, AnimKind::ScaleActivate, overlay, src, cast_at(1.0, true, true));
+        let place = |anim: &ActiveAnimation, progress| anim.drawn_shadow(progress).map(|(_, area)| area);
+        assert_eq!(place(&anim, 0.0), None, "the window is not drawn yet");
+        assert_eq!(place(&anim, 0.5), Some(overlay));
+        anim.shadow.as_mut().unwrap().own_shown = true;
+        assert_eq!(place(&anim, 0.5), None, "the app's own is seen");
+        let tex = test_texture(device, 8, 8, &[0; 64]);
+        anim.stand_on(Behind { tex, rect: src, without_dock: true });
+        assert_eq!(place(&anim, 0.5), Some(src), "the app's own is under the copy");
+        anim.hold = Some(Hold {
+            watch: HoldWatch::Minimize,
+            bounds: src,
+            deadline: Instant::now(),
+            enabled: true,
+        });
+        assert_eq!(place(&anim, 0.5), None, "it is in the copy");
+        anim.hold = None;
+        anim.shadow = None;
+        assert_eq!(place(&anim, 0.5), None, "a window of another app");
+
+        for went in [HoldOutcome::Minimized, HoldOutcome::Closed] {
+            assert_eq!(once_shadow_went(went, true), HoldOutcome::Wait);
+            assert_eq!(once_shadow_went(went, false), went);
+        }
+        assert_eq!(once_shadow_went(HoldOutcome::Drop, true), HoldOutcome::Drop);
+    }
+
     #[test]
     fn a_screen_copy_is_left_out_under_the_docks_glass() {
         let Some(dcomp) = DCompAlone::new() else {
@@ -3279,6 +3756,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         // The Docks' glass, in screen pixels: the main one's on another display, and the one
@@ -3347,6 +3825,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         pipeline.shell_glass = vec![ScreenRect::new(130, 270, 40, 16)];
@@ -3420,6 +3899,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         for kind in [AnimKind::GenieRestore, AnimKind::GenieMinimize] {
@@ -3498,6 +3978,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
 
@@ -3584,6 +4065,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         // Even with a Dock glass rect present, a Dock-free GPU backdrop (same SRV over backdrop_rect)
@@ -3658,6 +4140,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 1.0, now);
@@ -3705,6 +4188,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: Some(Hold {
                 watch: HoldWatch::Launch,
                 bounds,
@@ -3808,6 +4292,7 @@ mod tests {
             provisional_close_until: None,
             glide: None,
             needs_close_cleanup: false,
+            shadow: None,
             hold: None,
         };
         let pixels = draw_offscreen(&device, &context, &pipeline, overlay, &anim, 0.5, now);

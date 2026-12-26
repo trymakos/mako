@@ -1319,19 +1319,21 @@ pub(crate) fn copy_window_frame_to_gpu(
 
 /// Copies `rect` from the running DWM shared-visual capture (`CaptureSource`) purely on the GPU:
 /// zero GDI `BitBlt`, zero `GetDIBits`, zero CPU pixel loop, and already excludes the Dock, menu
-/// bar, and animation overlay. Returns `None` when no DWM capture covers `rect`.
+/// bar, and animation overlay. Returns `None` when no DWM capture covers `rect`, or, for one asked
+/// for `as_shown`, when a window that shows there is not in it yet.
 pub(crate) fn capture_screen_crop_gpu(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     sources: &[CaptureSource],
     rect: ScreenRect,
+    as_shown: bool,
     wait: Duration,
 ) -> Option<GpuTexture> {
     if rect.is_empty() {
         return None;
     }
     for source in sources.iter().filter(|s| s.uses_dwm_visual()) {
-        let Some((crop, captured)) = source.snapshot_rect(rect, wait) else {
+        let Some((crop, captured)) = source.snapshot_rect(rect, as_shown, wait) else {
             continue;
         };
         if captured != rect {
@@ -1691,7 +1693,10 @@ fn display_rects() -> Vec<ScreenRect> {
 /// nearest `hwnd`.
 pub(crate) fn work_area_for_hwnd(hwnd: HWND) -> ScreenRect {
     // SAFETY: Read-only monitor lookup for `hwnd`.
-    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    work_area_from_hmonitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn work_area_from_hmonitor(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> ScreenRect {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -1705,15 +1710,23 @@ pub(crate) fn work_area_for_hwnd(hwnd: HWND) -> ScreenRect {
 }
 
 pub(crate) fn monitor_bounds_for_rect(rect: ScreenRect) -> ScreenRect {
+    monitor_bounds_from_hmonitor(monitor_of_rect(rect))
+}
+
+/// The work area ([`work_area_for_hwnd`]) of the monitor `rect` is on.
+pub(crate) fn work_area_for_rect(rect: ScreenRect) -> ScreenRect {
+    work_area_from_hmonitor(monitor_of_rect(rect))
+}
+
+fn monitor_of_rect(rect: ScreenRect) -> windows::Win32::Graphics::Gdi::HMONITOR {
     let rc = RECT {
         left: rect.x,
         top: rect.y,
         right: rect.right(),
         bottom: rect.bottom(),
     };
-    // SAFETY: Read-only monitor bounds lookup for `rc`.
-    let hmon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
-    monitor_bounds_from_hmonitor(hmon)
+    // SAFETY: Read-only monitor lookup for `rc`.
+    unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) }
 }
 
 fn monitor_bounds_from_hmonitor(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> ScreenRect {

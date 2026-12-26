@@ -31,7 +31,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe { DefWindowProcW(h, m, w, l) }
 }
 
-fn colour_window(class: PCWSTR, rgb: u32, r: ScreenRect) -> HWND {
+pub(super) fn colour_window(class: PCWSTR, rgb: u32, r: ScreenRect) -> HWND {
     let bgr = ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | (rgb >> 16);
     // SAFETY: A test-owned popup that never takes the focus.
     unsafe {
@@ -68,13 +68,13 @@ fn colour_window(class: PCWSTR, rgb: u32, r: ScreenRect) -> HWND {
     }
 }
 
-fn show(h: HWND, on: bool) {
+pub(super) fn show(h: HWND, on: bool) {
     // SAFETY: Test-owned window.
     let _ = unsafe { ShowWindow(h, if on { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
     pump();
 }
 
-fn pump() {
+pub(super) fn pump() {
     let mut m = MSG::default();
     // SAFETY: This thread's own messages.
     unsafe {
@@ -85,7 +85,7 @@ fn pump() {
 }
 
 /// The second display, the only one these tests may draw on.
-fn second_display() -> Option<(IDXGIAdapter, IDXGIOutput1, ScreenRect)> {
+pub(super) fn second_display() -> Option<(IDXGIAdapter, IDXGIOutput1, ScreenRect)> {
     // SAFETY: Plain enumeration.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -176,7 +176,7 @@ fn picture(r: &OverlayRenderer, rgb: u32) -> GpuTexture {
     GpuTexture { _texture: tex, srv: wp.srv, bytes: (w * h * 4) as usize }
 }
 
-fn anim(kind: AnimKind, hwnd: isize, tex: GpuTexture, display: ScreenRect, src: ScreenRect) -> ActiveAnimation {
+pub(super) fn anim(kind: AnimKind, hwnd: isize, tex: GpuTexture, display: ScreenRect, src: ScreenRect) -> ActiveAnimation {
     ActiveAnimation {
         hwnd,
         kind,
@@ -206,11 +206,12 @@ fn anim(kind: AnimKind, hwnd: isize, tex: GpuTexture, display: ScreenRect, src: 
         provisional_close_until: None,
         glide: None,
         needs_close_cleanup: false,
+        shadow: None,
         hold: None,
     }
 }
 
-fn play(r: &mut OverlayRenderer, at_most: Duration) {
+pub(super) fn play(r: &mut OverlayRenderer, at_most: Duration) {
     let until = Instant::now() + at_most;
     while r.has_active() && Instant::now() < until {
         let _ = r.render_frame(Instant::now());

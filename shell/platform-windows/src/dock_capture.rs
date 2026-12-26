@@ -711,6 +711,8 @@ impl SnapshotReply {
 
 pub(crate) struct SnapshotRequest {
     pub(crate) rect: ScreenRect,
+    /// Not of a visual from before a window opened, moved or came forward there.
+    pub(crate) as_shown: bool,
     pub(crate) reply: Arc<SnapshotReply>,
 }
 
@@ -1067,9 +1069,11 @@ impl CaptureSource {
     /// Takes a one-shot GPU snapshot of `rect` from the capture's latest complete desktop frame
     /// (DWM shared visual backend only: excludes the Dock, menu bar, and animation overlay).
     /// Allocates a single transient `SharedCrop` without growing any `CropLane` or `CropComparison`.
+    /// `as_shown`: only with every window that shows there in it, at its place.
     pub(crate) fn snapshot_rect(
         &self,
         rect: ScreenRect,
+        as_shown: bool,
         wait: Duration,
     ) -> Option<(Arc<SharedCrop>, ScreenRect)> {
         if self.0.backend != CaptureBackend::DwmVisual || rect.is_empty() {
@@ -1086,6 +1090,7 @@ impl CaptureSource {
             }
             if let Some(prev) = state.pending_snapshot.replace(SnapshotRequest {
                 rect,
+                as_shown,
                 reply: Arc::clone(&reply),
             }) {
                 prev.reply.complete(None);
