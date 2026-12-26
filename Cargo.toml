@@ -20,6 +20,7 @@ members = [
     "shell/desktop-bin",
     "shell/desktop-ui",
     "shell/space-core",
+    "shell/calc-core",
     "shell/notes-core",
     "shell/notes-bin",
     "shell/media-core",
@@ -62,6 +63,7 @@ desktop-ui = { path = "shell/desktop-ui" }
 space-core = { path = "shell/space-core" }
 store-core = { path = "shell/store-core" }
 store-winget = { path = "shell/store-winget" }
+calc-core = { path = "shell/calc-core" }
 notes-core = { path = "shell/notes-core" }
 media-core = { path = "shell/media-core" }
 finder-core = { path = "shell/finder-core" }

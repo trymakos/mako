@@ -47,6 +47,6 @@ pub use motion::{
 };
 pub use scroll::{SmoothScroller, Travel, WheelPace};
 pub use sdf::GlyphCache;
-pub use text::{FontFace, TextEngine, letter_curve};
+pub use text::{FontFace, TextCacheBudget, TextEngine, letter_curve};
 pub use tokens::{CornerRadius, ThemeTokens, ToolbarTokens, Typography};
 pub use typeface::ipanema;
