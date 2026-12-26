@@ -48,7 +48,6 @@ use formats::{Board, Format};
 pub use paste::{ClipAim, clip_aim, clipboard_panel_open};
 pub(crate) use paste::{panel_on_screen, put_back, reveal};
 pub(crate) use picture::png_of_icon;
-pub(crate) use source::name_of;
 pub(crate) use store::unix_now;
 use store::{ClipStore, Told};
 use vault::Vault;
