@@ -53,6 +53,7 @@ Source: "{#StageDir}\mako-store.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\Microsoft.Management.Deployment.winmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\store\*"; DestDir: "{app}\store"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\mako-notes.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\mako-calculator.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-media.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -80,6 +81,7 @@ Name: "{group}\Mako Activity Monitor"; Filename: "{app}\mako-activity.exe"
 Name: "{group}\Mako Space"; Filename: "{app}\mako-space.exe"
 Name: "{group}\Mako Store"; Filename: "{app}\mako-store.exe"
 Name: "{group}\Mako Notes"; Filename: "{app}\mako-notes.exe"
+Name: "{group}\Mako Calculator"; Filename: "{app}\mako-calculator.exe"
 Name: "{group}\Mako Media"; Filename: "{app}\mako-media.exe"
 Name: "{group}\Mako Emergency Recovery"; Filename: "{app}\shell-recovery.exe"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
