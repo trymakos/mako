@@ -62,7 +62,7 @@ impl Cast {
 
     fn unpacked(value: u64) -> Option<Self> {
         let dpi = value >> 4 & 0xFFF;
-        (value & 1 != 0 && dpi != 0).then(|| Self {
+        (value & 1 != 0 && dpi != 0).then_some(Self {
             window: (value >> 32) as u32 as i32 as isize,
             radius: (value >> 16 & 0xFFFF) as f32,
             dpi: dpi as f32 / 96.0,
