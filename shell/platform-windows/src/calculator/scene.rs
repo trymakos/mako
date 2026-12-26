@@ -11,16 +11,20 @@ use calc_core::{
     ProgrammerState,
 };
 use shell_core::converter::UnitCategory;
-use mako_chrome::{
-    ChromeClipRect, ChromeThemeMode, TrafficLightPalette, TrafficLightRasterCache,
-    WindowChromeState, render_traffic_lights,
-};
+use mako_chrome::{ChromeAnimSnapshot, TrafficLightRasterCache, WindowChromeState};
 use mako_ui::color::{adaptive_veil, mix_argb, with_alpha};
 use mako_ui::geom::RectF;
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::card::{draw_card, draw_divider};
+use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::tooltip::{draw_tooltip_with_alpha, measure_tooltip};
-use mako_ui::{Canvas, ClipRect, GlassKeep, ThemeTokens};
+use mako_ui::{
+    Canvas, ClipRect, GlassKeep, ThemeTokens, ToolbarIconAtlas, ToolbarIconKind, Typography,
+    blit_toolbar_icon,
+};
 use shell_core::i18n::{calculator_strings_in, ui_strings};
 use shell_core::{GlassProfile, Language, ScreenRect};
 
@@ -79,88 +83,84 @@ pub(crate) struct CalcPalette {
 }
 
 impl CalcPalette {
-    pub(crate) const fn for_theme(dark: bool, accent_blue: u32) -> Self {
-        if dark {
-            Self {
-                dark: true,
-                body: 0xFF_1C1C1E,
-                spec_top: 0x42_FFFFFF,
-                spec_bottom: 0x16_FFFFFF,
-                sidebar_tint: 0xAC_222226,
-                sidebar_hover: 0x18_FFFFFF,
-                sidebar_selected: 0x24_FFFFFF,
-                sidebar_border: 0x2A_FFFFFF,
-                divider: 0x1E_FFFFFF,
-                header_btn_rest: 0x1A_FFFFFF,
-                header_btn_hover: 0x2C_FFFFFF,
-                header_btn_pressed: 0x3E_FFFFFF,
-                header_btn_border: 0x22_FFFFFF,
-                digit_rest: 0xFF_3A3A3C,
-                digit_hover: 0xFF_4C4C50,
-                digit_pressed: 0xFF_66666B,
-                digit_border: 0x00_000000,
-                utility_rest: 0xFF_5C5C60,
-                utility_hover: 0xFF_707075,
-                utility_pressed: 0xFF_8C8C92,
-                sci_rest: 0xFF_2A2A2D,
-                sci_hover: 0xFF_3A3A3F,
-                sci_pressed: 0xFF_505056,
-                sci_toggled: 0xFF_636368,
-                sci_toggled_rim: 0x40_FFFFFF,
-                op_rest: 0xFF_FF9F0A,
-                op_hover: 0xFF_FFB340,
-                op_pressed: 0xFF_FFD180,
-                op_unfocused: 0xFF_C27A14,
-                op_selected_bg: 0xFF_FFFFFF,
-                op_selected_fg: 0xFF_FF9F0A,
-                text_primary: 0xFF_FFFFFF,
-                text_secondary: 0xFF_9898A0,
-                text_disabled: 0x42_FFFFFF,
-                text_on_op: 0xFF_FFFFFF,
-                focus_ring: accent_blue,
-                alert_accent: (0xFF, 0x9F, 0x0A),
-            }
-        } else {
-            Self {
-                dark: false,
-                body: 0xFF_F5F5F7,
-                spec_top: 0xC8_FFFFFF,
-                spec_bottom: 0x1A_000000,
-                sidebar_tint: 0xBC_EFEFF4,
-                sidebar_hover: 0x0E_000000,
-                sidebar_selected: 0x18_000000,
-                sidebar_border: 0x18_000000,
-                divider: 0x14_000000,
-                header_btn_rest: 0x0E_000000,
-                header_btn_hover: 0x1A_000000,
-                header_btn_pressed: 0x28_000000,
-                header_btn_border: 0x14_000000,
-                digit_rest: 0xFF_FFFFFF,
-                digit_hover: 0xFF_EFEFF4,
-                digit_pressed: 0xFF_DCDCE3,
-                digit_border: 0x16_000000,
-                utility_rest: 0xFF_D6D6DC,
-                utility_hover: 0xFF_C8C8D0,
-                utility_pressed: 0xFF_B4B4BE,
-                sci_rest: 0xFF_E6E6EC,
-                sci_hover: 0xFF_D8D8E0,
-                sci_pressed: 0xFF_C4C4CE,
-                sci_toggled: 0xFF_B8B8C2,
-                sci_toggled_rim: 0x30_000000,
-                op_rest: 0xFF_FF9500,
-                op_hover: 0xFF_FFA726,
-                op_pressed: 0xFF_D97E00,
-                op_unfocused: 0xFF_E08A14,
-                op_selected_bg: 0xFF_1D1D22,
-                op_selected_fg: 0xFF_FF9500,
-                text_primary: 0xFF_1D1D22,
-                text_secondary: 0xFF_686872,
-                text_disabled: 0x42_1D1D22,
-                text_on_op: 0xFF_FFFFFF,
-                focus_ring: accent_blue,
-                alert_accent: (0xFF, 0x95, 0x00),
-            }
+    /// Derives the complete Calculator palette directly from Mako UI [`ThemeTokens`] so
+    /// surfaces, borders, text, hover/pressed states, focus rings, and accents stay unified.
+    pub(crate) fn from_tokens(tokens: &ThemeTokens) -> Self {
+        let dark = tokens.dark;
+        let op = tokens.warning;
+        let op_rgb = (((op >> 16) & 0xFF) as u8, ((op >> 8) & 0xFF) as u8, (op & 0xFF) as u8);
+        let (digit_rest, digit_hover, digit_pressed, utility_rest, utility_hover, utility_pressed, sci_rest, sci_hover, sci_pressed, sci_toggled) =
+            if dark {
+                (
+                    mix_argb(tokens.background, tokens.control, 0.85),
+                    tokens.control_hover,
+                    mix_argb(tokens.control_pressed, tokens.primary, 0.14),
+                    mix_argb(tokens.control, tokens.primary, 0.14),
+                    mix_argb(tokens.control_hover, tokens.primary, 0.18),
+                    mix_argb(tokens.control_pressed, tokens.primary, 0.24),
+                    tokens.card,
+                    mix_argb(tokens.card, tokens.control_hover, 0.72),
+                    tokens.control_pressed,
+                    tokens.segment,
+                )
+            } else {
+                (
+                    tokens.control,
+                    tokens.control_hover,
+                    tokens.control_pressed,
+                    mix_argb(tokens.track, tokens.card, 0.12),
+                    mix_argb(tokens.track, tokens.primary, 0.08),
+                    mix_argb(tokens.track, tokens.primary, 0.16),
+                    mix_argb(tokens.card, tokens.track, 0.35),
+                    mix_argb(tokens.track, tokens.control_hover, 0.4),
+                    mix_argb(tokens.track, tokens.primary, 0.14),
+                    mix_argb(tokens.track, tokens.primary, 0.2),
+                )
+            };
+        Self {
+            dark,
+            body: tokens.background,
+            spec_top: tokens.panel_rim,
+            spec_bottom: tokens.panel_rim_low,
+            sidebar_tint: with_alpha(tokens.sidebar, if dark { 0.72 } else { 0.78 }),
+            sidebar_hover: tokens.row_hover,
+            sidebar_selected: with_alpha(tokens.primary, if dark { 0.14 } else { 0.09 }),
+            sidebar_border: tokens.panel_rim,
+            divider: tokens.separator,
+            header_btn_rest: tokens.control,
+            header_btn_hover: tokens.control_hover,
+            header_btn_pressed: tokens.control_pressed,
+            header_btn_border: tokens.button_rim,
+            digit_rest,
+            digit_hover,
+            digit_pressed,
+            digit_border: tokens.button_rim,
+            utility_rest,
+            utility_hover,
+            utility_pressed,
+            sci_rest,
+            sci_hover,
+            sci_pressed,
+            sci_toggled,
+            sci_toggled_rim: tokens.panel_rim,
+            op_rest: op,
+            op_hover: mix_argb(op, 0xFF_FFFFFF, if dark { 0.22 } else { 0.14 }),
+            op_pressed: mix_argb(op, if dark { 0xFF_FFFFFF } else { 0xFF_000000 }, if dark { 0.42 } else { 0.16 }),
+            op_unfocused: mix_argb(op, tokens.background, 0.28),
+            op_selected_bg: if dark { 0xFF_FFFFFF } else { tokens.primary },
+            op_selected_fg: op,
+            text_primary: if dark { 0xFF_FFFFFF } else { tokens.primary },
+            text_secondary: tokens.secondary,
+            text_disabled: with_alpha(tokens.primary, 0.30),
+            text_on_op: 0xFF_FFFFFF,
+            focus_ring: tokens.blue,
+            alert_accent: op_rgb,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_theme(dark: bool, accent_blue: u32) -> Self {
+        Self::from_tokens(&ThemeTokens::new(dark).with_accent(accent_blue))
     }
 }
 
@@ -200,19 +200,26 @@ pub(crate) struct CalcView<'a> {
     pub(crate) history_scroll_px: f32,
 }
 
-/// Retained minimal rendering state (glass pane cache + traffic-light raster cache).
+/// Retained minimal rendering state (glass pane cache + toolbar/traffic-light raster caches).
 #[derive(Default)]
 pub(crate) struct CalcScene {
     pub(crate) sidebar_glass: GlassKeep,
     chrome_cache: TrafficLightRasterCache,
+    toolbar_icons: ToolbarIconAtlas,
     /// Cached key glyph label string reused when needed (zero allocs per frame).
     decimal_buf: [u8; 4],
 }
 
 impl CalcScene {
-    /// Releases all optional glass caches (called when sidebar closes or window minimizes).
+    /// Forgets cached sidebar glass without flushing reusable toolbar icon masks.
+    pub(crate) fn forget_sidebar_glass(&mut self) {
+        self.sidebar_glass.forget();
+    }
+
+    /// Releases all optional glass & icon caches (called when sidebar closes or window minimizes).
     pub(crate) fn release_glass(&mut self) {
         self.sidebar_glass.forget();
+        self.toolbar_icons.clear();
     }
 
     /// Computes the largest quantized display size (`48..=26 DIP`) that fits `available_w`.
@@ -246,7 +253,7 @@ impl CalcScene {
     ) {
         let layout = view.layout;
         let s = layout.scale;
-        let palette = CalcPalette::for_theme(view.tokens.dark, view.tokens.blue);
+        let palette = CalcPalette::from_tokens(view.tokens);
         let (ox, oy) = frame_origin;
         let body = RectF::new(ox, oy, layout.body_rect.width, layout.body_rect.height);
         let body_r = (WINDOW_RADIUS_DIP * s).round();
@@ -275,7 +282,7 @@ impl CalcScene {
             if layout.sidebar_card.is_some() {
                 self.draw_sidebar(&mut sub, text, view, palette, ox, oy);
             }
-            self.draw_header_controls(&mut sub, view, palette, ox, oy);
+            self.draw_header_controls(&mut sub, text, view, palette, ox, oy);
             // Outer specular hairline wrapping the squircle body.
             sub.stroke_rounded_rect_specular(body, body_r, palette.spec_top, palette.spec_bottom);
             if let Some((anchor_local, tip_label)) = view.tooltip {
@@ -350,7 +357,7 @@ impl CalcScene {
     }
 
     fn draw_display(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         text: &mut TextEngine,
         view: &CalcView<'_>,
@@ -438,31 +445,25 @@ impl CalcScene {
             );
         }
 
-        // Compact RPN pills (`x↔y`, `R↓`, `Drop`).
+        // Compact RPN pills (`x↔y`, `R↓`, `Drop`) rendered with Mako UI `draw_button`.
         for &(pill, pill_local) in &layout.rpn_pills {
             let pr = shift_rect(pill_local, ox, oy);
             let hit = CalcHit::RpnPill(pill);
-            let bg = if view.pressed == Some(hit) {
-                palette.header_btn_pressed
-            } else if view.hovered == Some(hit) {
-                palette.header_btn_hover
-            } else {
-                palette.header_btn_rest
-            };
-            canvas.fill_rounded_rect(pr, pr.height * 0.5, bg);
-            canvas.stroke_rounded_rect_specular(
-                pr,
-                pr.height * 0.5,
-                palette.header_btn_border,
-                with_alpha(palette.header_btn_border, 0.35),
-            );
-            text.draw_text_centered(
+            draw_button(
                 canvas,
-                pill.label(view.lang),
+                text,
                 pr,
-                FontFace::Semibold,
-                (10.5 * s).round(),
-                palette.text_primary,
+                pill.label(view.lang),
+                ButtonVariant::Secondary,
+                ButtonLook {
+                    hovered: view.hovered == Some(hit),
+                    pressed: view.pressed == Some(hit),
+                    focused: view.kb_focus == Some(hit),
+                    disabled: false,
+                },
+                view.glass,
+                view.tokens,
+                s,
             );
         }
 
@@ -544,7 +545,7 @@ impl CalcScene {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_convert_display(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         text: &mut TextEngine,
         view: &CalcView<'_>,
@@ -559,20 +560,26 @@ impl CalcScene {
         let labels = FnLabels::for_language(view.lang);
         let is_currency = conv.category == UnitCategory::Currency;
         let offline = is_currency && conv.rates_updated_unix_s.is_none();
+        let chevron_sz = (9.0 * s).round().max(10.0) as u32;
 
-        // Category picker pill (`Moeda ▾`, etc.).
+        // Category picker pill (`Moeda ▾`, etc.) using Mako UI `draw_button` + `ToolbarIconKind::ChevronDown`.
         let cat_r = shift_rect(cl.category_btn, ox, oy);
-        let cat_bg = if view.pressed == Some(CalcHit::ConvertCategory) {
-            palette.header_btn_pressed
-        } else if view.hovered == Some(CalcHit::ConvertCategory) {
-            palette.header_btn_hover
-        } else {
-            palette.header_btn_rest
-        };
-        canvas.fill_rounded_rect(cat_r, cat_r.height * 0.5, cat_bg);
-        if view.kb_focus == Some(CalcHit::ConvertCategory) {
-            canvas.focus_ring(cat_r, cat_r.height * 0.5, with_alpha(palette.focus_ring, 0.85), s);
-        }
+        draw_button(
+            canvas,
+            text,
+            cat_r,
+            "",
+            ButtonVariant::Secondary,
+            ButtonLook {
+                hovered: view.hovered == Some(CalcHit::ConvertCategory),
+                pressed: view.pressed == Some(CalcHit::ConvertCategory),
+                focused: view.kb_focus == Some(CalcHit::ConvertCategory),
+                disabled: false,
+            },
+            view.glass,
+            view.tokens,
+            s,
+        );
         let cat_lbl = category_label(conv.category, view.lang);
         let cat_text_r = RectF::new(cat_r.x + 8.0 * s, cat_r.y, (cat_r.width - 22.0 * s).max(1.0), cat_r.height);
         text.draw_text_in_rect(
@@ -580,10 +587,18 @@ impl CalcScene {
             cat_lbl,
             cat_text_r,
             FontFace::Semibold,
-            (10.0 * s).round(),
+            (Typography::MICRO * s).round(),
             palette.text_primary,
         );
-        draw_chevron_down_icon(canvas, cat_r.right() - 9.0 * s, cat_r.center_y(), s, palette.text_secondary);
+        blit_toolbar_icon(
+            canvas,
+            &mut self.toolbar_icons,
+            ToolbarIconKind::ChevronDown,
+            chevron_sz,
+            cat_r.right() - 9.0 * s,
+            cat_r.center_y(),
+            palette.text_secondary,
+        );
 
         // Status indicator (`≈`, offline, or date on wide Scientific window).
         if is_currency {
@@ -635,58 +650,64 @@ impl CalcScene {
         };
 
         let units = conv.category.units();
-        let draw_field = |c: &mut Canvas<'_>,
-                          text: &mut TextEngine,
-                          card_local: RectF,
-                          unit_local: RectF,
-                          val_local: RectF,
-                          unit_idx: usize,
-                          active: bool,
-                          field_hit: CalcHit,
-                          unit_hit: CalcHit,
-                          value_str: &str| {
+        let mut draw_field = |c: &mut Canvas<'_>,
+                              text: &mut TextEngine,
+                              card_local: RectF,
+                              unit_local: RectF,
+                              val_local: RectF,
+                              unit_idx: usize,
+                              active: bool,
+                              field_hit: CalcHit,
+                              unit_hit: CalcHit,
+                              value_str: &str| {
             let cr = shift_rect(card_local, ox, oy);
             let ur = shift_rect(unit_local, ox, oy);
             let vr = shift_rect(val_local, ox, oy);
-            let bg = if active { palette.sci_toggled } else { palette.sci_rest };
-            c.fill_rounded_rect(cr, 10.0 * s, bg);
-            c.stroke_rounded_rect_specular(
-                cr,
-                10.0 * s,
-                if active { palette.sci_toggled_rim } else { palette.header_btn_border },
-                with_alpha(palette.header_btn_border, 0.35),
-            );
+            draw_card(c, cr, view.tokens, s);
             if active {
-                let bar = RectF::new(cr.x + 2.0 * s, cr.y + 8.0 * s, 2.5 * s, cr.height - 16.0 * s);
+                let bar = RectF::new(cr.x + 2.5 * s, cr.y + 8.0 * s, 2.5 * s, cr.height - 16.0 * s);
                 c.fill_rounded_rect(bar, 1.25 * s, palette.op_rest);
             }
             if view.kb_focus == Some(field_hit) {
-                c.focus_ring(cr, 10.0 * s, with_alpha(palette.focus_ring, 0.85), s);
+                c.focus_ring(cr, 12.0 * s, with_alpha(palette.focus_ring, 0.85), s);
             }
 
-            let ubg = if view.pressed == Some(unit_hit) {
-                palette.header_btn_pressed
-            } else if view.hovered == Some(unit_hit) {
-                palette.header_btn_hover
-            } else {
-                palette.header_btn_rest
-            };
-            c.fill_rounded_rect(ur, 6.0 * s, ubg);
-            if view.kb_focus == Some(unit_hit) {
-                c.focus_ring(ur, 6.0 * s, with_alpha(palette.focus_ring, 0.85), s);
-            }
+            draw_button(
+                c,
+                text,
+                ur,
+                "",
+                ButtonVariant::Secondary,
+                ButtonLook {
+                    hovered: view.hovered == Some(unit_hit),
+                    pressed: view.pressed == Some(unit_hit),
+                    focused: view.kb_focus == Some(unit_hit),
+                    disabled: false,
+                },
+                view.glass,
+                view.tokens,
+                s,
+            );
             let spec = units.get(unit_idx).copied().unwrap_or(units[0]);
             let ulbl = if is_currency { spec.code } else { spec.symbol };
-            let utext_r = RectF::new(ur.x + 6.0 * s, ur.y, (ur.width - 19.0 * s).max(1.0), ur.height);
+            let utext_r = RectF::new(ur.x + 8.0 * s, ur.y, (ur.width - 21.0 * s).max(1.0), ur.height);
             text.draw_text_in_rect(
                 c,
                 ulbl,
                 utext_r,
                 FontFace::Semibold,
-                (11.0 * s).round(),
+                (Typography::FOOTNOTE * s).round(),
                 palette.text_primary,
             );
-            draw_chevron_down_icon(c, ur.right() - 8.0 * s, ur.center_y(), s, palette.text_secondary);
+            blit_toolbar_icon(
+                c,
+                &mut self.toolbar_icons,
+                ToolbarIconKind::ChevronDown,
+                chevron_sz,
+                ur.right() - 8.5 * s,
+                ur.center_y(),
+                palette.text_secondary,
+            );
 
             let vclip = ClipRect::from_rect_f(vr).intersect(c.clip);
             if !vclip.is_empty() {
@@ -752,23 +773,22 @@ impl CalcScene {
         let sr = shift_rect(cl.swap_btn, ox, oy);
         let halo = RectF::new(sr.x - 1.5 * s, sr.y - 1.5 * s, sr.width + 3.0 * s, sr.height + 3.0 * s);
         canvas.fill_rounded_rect(halo, halo.height * 0.5, palette.body);
-        let sbg = if view.pressed == Some(CalcHit::ConvertSwap) {
-            palette.op_pressed
-        } else if view.hovered == Some(CalcHit::ConvertSwap) {
-            palette.op_hover
-        } else {
-            palette.header_btn_rest
-        };
-        canvas.fill_rounded_rect(sr, sr.height * 0.5, sbg);
-        canvas.stroke_rounded_rect_specular(
+        draw_button(
+            canvas,
+            text,
             sr,
-            sr.height * 0.5,
-            palette.header_btn_border,
-            with_alpha(palette.header_btn_border, 0.4),
+            "",
+            ButtonVariant::Secondary,
+            ButtonLook {
+                hovered: view.hovered == Some(CalcHit::ConvertSwap),
+                pressed: view.pressed == Some(CalcHit::ConvertSwap),
+                focused: view.kb_focus == Some(CalcHit::ConvertSwap),
+                disabled: false,
+            },
+            view.glass,
+            view.tokens,
+            s,
         );
-        if view.kb_focus == Some(CalcHit::ConvertSwap) {
-            canvas.focus_ring(sr, sr.height * 0.5, with_alpha(palette.focus_ring, 0.85), s);
-        }
         draw_swap_icon(canvas, sr.center_x(), sr.center_y(), s, palette.text_primary);
     }
 
@@ -803,13 +823,7 @@ impl CalcScene {
         let mut prim_rect = shift_rect(view.layout.primary_display, ox, oy);
         if let Some(preview) = prog.char_preview() {
             let badge = shift_rect(pl.char_badge_rect, ox, oy);
-            canvas.fill_rounded_rect(badge, 8.0 * s, palette.sci_rest);
-            canvas.stroke_rounded_rect_specular(
-                badge,
-                8.0 * s,
-                palette.header_btn_border,
-                with_alpha(palette.header_btn_border, 0.35),
-            );
+            draw_card(canvas, badge, view.tokens, s);
             let label = if prog.char_view == CharView::Unicode {
                 format!("{} U+{:04X}", preview.text, preview.codepoint)
             } else {
@@ -890,44 +904,44 @@ impl CalcScene {
             }
         }
 
-        // 2×2 Base readout pills (`HEX`, `DEC`, `OCT`, `BIN`).
+        // 2×2 Base readout cards (`HEX`, `DEC`, `OCT`, `BIN`) using Mako UI `draw_card`.
         for &(base, row_local) in &pl.base_rows {
             let rr = shift_rect(row_local, ox, oy);
             let hit = CalcHit::ProgBase(base);
             let active = prog.base == base;
-            let bg = if active {
-                palette.sci_toggled
-            } else if view.pressed == Some(hit) {
-                palette.sci_pressed
-            } else if view.hovered == Some(hit) {
-                palette.sci_hover
-            } else {
-                palette.sci_rest
-            };
-            canvas.fill_rounded_rect(rr, 7.0 * s, bg);
+            let card_r = (mako_ui::CornerRadius::CARD * s).round().min(rr.height * 0.5);
+            draw_card(canvas, rr, view.tokens, s);
             if active {
-                canvas.stroke_rounded_rect_specular(
+                canvas.fill_rounded_rect(
                     rr,
-                    7.0 * s,
-                    palette.sci_toggled_rim,
-                    with_alpha(palette.sci_toggled_rim, 0.5),
+                    card_r,
+                    with_alpha(palette.op_rest, if palette.dark { 0.14 } else { 0.10 }),
                 );
                 let accent = RectF::new(
-                    rr.x + 2.0 * s,
+                    rr.x + 2.5 * s,
                     rr.y + 5.0 * s,
                     2.5 * s,
                     rr.height - 10.0 * s,
                 );
                 canvas.fill_rounded_rect(accent, 1.25 * s, palette.op_rest);
+            } else if view.pressed == Some(hit) {
+                canvas.fill_rounded_rect(rr, card_r, with_alpha(view.tokens.primary, if palette.dark { 0.14 } else { 0.09 }));
+            } else if view.hovered == Some(hit) {
+                canvas.fill_rounded_rect(rr, card_r, view.tokens.row_hover);
             }
             if view.kb_focus == Some(hit) {
-                canvas.focus_ring(rr, 7.0 * s, with_alpha(palette.focus_ring, 0.85), s);
+                canvas.focus_ring(rr, card_r, with_alpha(palette.focus_ring, 0.85), s);
             }
             let base_lbl = match base {
                 ProgBase::Hex => t.prog_base_hex,
                 ProgBase::Dec => t.prog_base_dec,
                 ProgBase::Oct => t.prog_base_oct,
                 ProgBase::Bin => t.prog_base_bin,
+            };
+            let active_lbl_fg = if palette.dark {
+                palette.op_rest
+            } else {
+                mix_argb(palette.op_rest, 0xFF_000000, 0.25)
             };
             let lbl_rect = RectF::new(rr.x + 8.0 * s, rr.y, 32.0 * s, rr.height);
             text.draw_text_in_rect(
@@ -936,7 +950,7 @@ impl CalcScene {
                 lbl_rect,
                 FontFace::Semibold,
                 (10.0 * s).round(),
-                if active { palette.op_rest } else { palette.text_secondary },
+                if active { active_lbl_fg } else { palette.text_secondary },
             );
             let val_text = prog.format_in_base(base, view.lang, view.use_thousands);
             let val_rect = RectF::new(rr.x + 40.0 * s, rr.y, (rr.width - 48.0 * s).max(1.0), rr.height);
@@ -972,29 +986,27 @@ impl CalcScene {
             let disabled = tog == ProgToggle::Negate && !prog.signed;
             let toggled = (tog == ProgToggle::CharView && prog.char_view != CharView::Off)
                 || (tog == ProgToggle::BinaryPanel && prog.show_binary);
-            let bg = if disabled {
-                mix_argb(palette.body, palette.sci_rest, 0.45)
-            } else if toggled {
-                palette.sci_toggled
-            } else if view.pressed == Some(hit) {
-                palette.sci_pressed
-            } else if view.hovered == Some(hit) {
-                palette.sci_hover
+            let variant = if toggled && !disabled {
+                ButtonVariant::Primary
             } else {
-                palette.sci_rest
+                ButtonVariant::Secondary
             };
-            canvas.fill_rounded_rect(tr, tr.height * 0.5, bg);
-            if toggled && !disabled {
-                canvas.stroke_rounded_rect_specular(
-                    tr,
-                    tr.height * 0.5,
-                    palette.sci_toggled_rim,
-                    with_alpha(palette.sci_toggled_rim, 0.5),
-                );
-            }
-            if view.kb_focus == Some(hit) {
-                canvas.focus_ring(tr, tr.height * 0.5, with_alpha(palette.focus_ring, 0.85), s);
-            }
+            draw_button(
+                canvas,
+                text,
+                tr,
+                "",
+                variant,
+                ButtonLook {
+                    hovered: view.hovered == Some(hit),
+                    pressed: view.pressed == Some(hit),
+                    focused: view.kb_focus == Some(hit),
+                    disabled,
+                },
+                view.glass,
+                view.tokens,
+                s,
+            );
             let lbl = match tog {
                 ProgToggle::Not => "NOT",
                 ProgToggle::Negate => "+/−",
@@ -1020,34 +1032,24 @@ impl CalcScene {
                 }
             };
             let max_w = (tr.width - 8.0 * s).max(1.0);
-            let mut fsz = (10.0 * s).round();
+            let mut fsz = (Typography::MICRO * s).round();
             if text.measure_width(lbl, FontFace::Semibold, fsz) > max_w {
                 fsz = (8.5 * s).round();
             }
-            text.draw_text_centered(
-                canvas,
-                lbl,
-                tr,
-                FontFace::Semibold,
-                fsz,
-                if disabled {
-                    palette.text_disabled
-                } else {
-                    palette.text_primary
-                },
-            );
+            let fg = if disabled {
+                palette.text_disabled
+            } else if toggled {
+                0xFF_FFFFFF
+            } else {
+                palette.text_primary
+            };
+            text.draw_text_centered(canvas, lbl, tr, FontFace::Semibold, fsz, fg);
         }
 
         // Optional 64-bit interactive binary panel (2 rows × 32 clickable bits).
         if let Some(panel_local) = pl.binary_panel {
             let panel = shift_rect(panel_local, ox, oy);
-            canvas.fill_rounded_rect(panel, 10.0 * s, palette.sci_rest);
-            canvas.stroke_rounded_rect_specular(
-                panel,
-                10.0 * s,
-                palette.header_btn_border,
-                with_alpha(palette.header_btn_border, 0.35),
-            );
+            draw_card(canvas, panel, view.tokens, s);
             let word_bits = prog.word_size.bits();
             for &(bit, bit_local) in &pl.bits {
                 let br = shift_rect(bit_local, ox, oy);
@@ -1502,10 +1504,7 @@ impl CalcScene {
                     let r = shift_rect(rect, ox, oy);
                     if divider_before {
                         let dy = (r.y - 3.0 * s).round();
-                        sub.fill_rect(
-                            RectF::new(r.x + 8.0 * s, dy, r.width - 16.0 * s, 1.0),
-                            palette.divider,
-                        );
+                        draw_divider(&mut sub, r.x + 8.0 * s, dy, r.width - 16.0 * s, view.tokens, s);
                     }
                     let owned_label;
                     let label = match bucket {
@@ -1577,41 +1576,31 @@ impl CalcScene {
             }
         }
 
-        // Thin overlay scrollbar when list overflows (`pasted-image-1.png`).
+        // Thin overlay scrollbar matching all Mako apps (`mako_ui::widgets::scrollbar`).
         if view.layout.history_max_scroll > 1.0 {
-            let ratio = (list_rect.height / view.layout.history_content_h.max(1.0)).clamp(0.12, 1.0);
-            let thumb_h = (list_rect.height * ratio).max(24.0 * s);
-            let t = (view.history_scroll_px / view.layout.history_max_scroll).clamp(0.0, 1.0);
-            let thumb_y = list_rect.y + (list_rect.height - thumb_h) * t;
-            let bar = RectF::new(
-                list_rect.right() - 4.0 * s,
-                thumb_y,
-                3.0 * s,
-                thumb_h,
+            draw_overlay_scrollbar(
+                &mut sub,
+                list_rect,
+                view.history_scroll_px,
+                view.layout.history_max_scroll,
+                0.85,
+                false,
+                view.tokens,
+                s,
             );
-            let bar_color = if palette.dark {
-                0x60_FFFFFF
-            } else {
-                0x50_000000
-            };
-            sub.fill_rounded_rect(bar, 1.5 * s, bar_color);
         }
     }
 
     fn draw_header_controls(
         &mut self,
         canvas: &mut Canvas<'_>,
+        text: &mut TextEngine,
         view: &CalcView<'_>,
         palette: CalcPalette,
         ox: f32,
         oy: f32,
     ) {
         let s = view.layout.scale;
-        let tl_palette = TrafficLightPalette::for_mode(if palette.dark {
-            ChromeThemeMode::Dark
-        } else {
-            ChromeThemeMode::Light
-        });
         let mut shifted_tl = view.layout.traffic_lights;
         shifted_tl.group_rect.x += ox;
         shifted_tl.group_rect.y += oy;
@@ -1622,51 +1611,35 @@ impl CalcScene {
         shifted_tl.maximize.x += ox;
         shifted_tl.maximize.y += oy;
 
-        let cw = canvas.width;
-        let ch = canvas.height;
-        let clip = ChromeClipRect {
-            x0: canvas.clip.x0,
-            y0: canvas.clip.y0,
-            x1: canvas.clip.x1,
-            y1: canvas.clip.y1,
+        let lights = Lights {
+            state: *view.chrome,
+            anim: ChromeAnimSnapshot::from_state(view.chrome),
         };
-        render_traffic_lights(
-            canvas.pixels,
-            cw,
-            ch,
-            clip,
-            &shifted_tl,
-            view.chrome,
-            &tl_palette,
-            &mut self.chrome_cache,
-        );
+        draw_traffic_lights(canvas, &shifted_tl, &lights, view.tokens, &mut self.chrome_cache);
 
         let draw_btn = |canvas: &mut Canvas<'_>,
+                        text: &mut TextEngine,
                         rect: RectF,
                         hit: CalcHit,
                         disabled: bool,
                         icon: fn(&mut Canvas<'_>, f32, f32, f32, u32)| {
             let r = shift_rect(rect, ox, oy);
-            let bg = if disabled {
-                palette.header_btn_rest
-            } else if view.pressed == Some(hit) {
-                palette.header_btn_pressed
-            } else if view.hovered == Some(hit) {
-                palette.header_btn_hover
-            } else {
-                palette.header_btn_rest
-            };
-            let radius = r.width * 0.5;
-            canvas.fill_rounded_rect(r, radius, bg);
-            canvas.stroke_rounded_rect_specular(
+            draw_button(
+                canvas,
+                text,
                 r,
-                radius,
-                palette.header_btn_border,
-                with_alpha(palette.header_btn_border, 0.35),
+                "",
+                ButtonVariant::Secondary,
+                ButtonLook {
+                    hovered: view.hovered == Some(hit),
+                    pressed: view.pressed == Some(hit),
+                    focused: view.kb_focus == Some(hit),
+                    disabled,
+                },
+                view.glass,
+                view.tokens,
+                s,
             );
-            if view.kb_focus == Some(hit) && !disabled {
-                canvas.focus_ring(r, radius, with_alpha(palette.focus_ring, 0.85), s);
-            }
             let fg = if disabled {
                 palette.text_disabled
             } else {
@@ -1677,6 +1650,7 @@ impl CalcScene {
 
         draw_btn(
             canvas,
+            text,
             view.layout.sidebar_btn,
             CalcHit::SidebarToggle,
             view.modal_open,
@@ -1685,6 +1659,7 @@ impl CalcScene {
         if let Some(trash_rect) = view.layout.trash_btn {
             draw_btn(
                 canvas,
+                text,
                 trash_rect,
                 CalcHit::Trash,
                 view.entries.is_empty() || view.modal_open,
@@ -1694,6 +1669,7 @@ impl CalcScene {
         if let Some(ov_rect) = view.layout.overflow_btn {
             draw_btn(
                 canvas,
+                text,
                 ov_rect,
                 CalcHit::Overflow,
                 view.modal_open,
@@ -1702,6 +1678,7 @@ impl CalcScene {
         }
         draw_btn(
             canvas,
+            text,
             view.layout.mode_btn,
             CalcHit::ModeButton,
             view.modal_open,
@@ -1965,16 +1942,6 @@ fn draw_mode_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, s: f32, color: u32) {
             }
         }
         frame.min(screen).min(dots)
-    });
-}
-
-fn draw_chevron_down_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, s: f32, color: u32) {
-    let t = (0.7 * s).max(0.65);
-    let b = RectF::new(cx - 5.0 * s, cy - 4.0 * s, 10.0 * s, 8.0 * s);
-    c.fill_sdf(b, color, |x, y| {
-        seg_dist(x, y, cx - 3.0 * s, cy - 1.3 * s, cx, cy + 1.8 * s)
-            .min(seg_dist(x, y, cx, cy + 1.8 * s, cx + 3.0 * s, cy - 1.3 * s))
-            - t
     });
 }
 

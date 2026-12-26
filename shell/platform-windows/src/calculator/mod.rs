@@ -964,7 +964,7 @@ impl CalculatorApp {
         let mon = monitor_metrics_at(self.window_rect).screen_rect;
         let theme = self.dock_theme();
         let t = calculator_strings_in(self.lang);
-        let palette = CalcPalette::for_theme(self.tokens().dark, self.tokens().blue);
+        let palette = CalcPalette::from_tokens(&self.tokens());
         self.modal_open = true;
         ctx.request_full_redraw();
 
@@ -2040,7 +2040,7 @@ impl CalcHostHandler for CalculatorApp {
             false
         };
         if sb_width_moving || mode_moving {
-            self.scene.release_glass();
+            self.scene.forget_sidebar_glass();
             self.recompute_layout();
         }
         let still = sb_width_moving || mode_moving || btn_moving || row_moving;
