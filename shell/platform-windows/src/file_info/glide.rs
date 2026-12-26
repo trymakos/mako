@@ -1,156 +1,120 @@
-//! How a section opens and closes: its height and its chevron, and the window along with them.
-//!
-//! A window of the Mac's takes a fifth of a second for each 150 points it grows or shrinks, eased
-//! at both ends (`animationResizeTime`, which Apple documents); a section's height is that of the
-//! window, so the two never part.
+//! How things go from one place to another: the window's height, one tab's page to the next's, a
+//! picture that was still being read.
 
 use std::time::Instant;
 
-use mako_ui::motion::bezier;
+/// How quick it is: a spring's `sqrt(stiffness / mass)`. It is there in some 0.3 s.
+const PULL: f32 = 21.0;
+/// So near, and so slow, that what is left of the way shows on no display.
+const REST: f32 = 0.4;
 
-use super::layout::Section;
-
-const SECONDS_FOR_150: f32 = 0.20;
-/// A short section would blink, and a long one keep the person waiting.
-const LEAST: f32 = 0.16;
-const MOST: f32 = 0.34;
-
-/// A number on its way to another. At rest it asks for nothing.
+/// A number on its way to another, on a spring that never goes past it. Where it is depends on the
+/// time alone, not on how many frames were shown, and a new place to go to changes nothing of how
+/// fast it is. At rest it asks for nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Glide {
-    from: f32,
     to: f32,
+    /// How far from there it set out.
+    off: f32,
+    /// What its speed then adds to that.
+    drift: f32,
     started: Option<Instant>,
-    seconds: f32,
 }
 
 impl Glide {
+    pub(super) fn at_rest(to: f32) -> Self {
+        Self { to, ..Self::default() }
+    }
+
+    fn since(&self, now: Instant) -> Option<f32> {
+        self.started.map(|started| now.saturating_duration_since(started).as_secs_f32())
+    }
+
     pub(super) fn at(&self, now: Instant) -> f32 {
-        let Some(started) = self.started else { return self.to };
-        let part = now.saturating_duration_since(started).as_secs_f32() / self.seconds;
-        self.from + (self.to - self.from) * bezier(0.42, 0.0, 0.58, 1.0, part)
+        self.since(now).map_or(self.to, |t| self.to + (self.off + self.drift * t) * (-PULL * t).exp())
+    }
+
+    fn speed(&self, now: Instant) -> f32 {
+        self.since(now).map_or(0.0, |t| (self.drift - PULL * (self.off + self.drift * t)) * (-PULL * t).exp())
     }
 
     pub(super) fn jump(&mut self, to: f32) {
-        *self = Self { from: to, to, ..Self::default() };
+        *self = Self::at_rest(to);
     }
 
-    /// Goes on from where it is in the time a window takes for that many pixels.
-    pub(super) fn move_to(&mut self, to: f32, scale: f32, now: Instant) {
-        self.go(to, now, seconds((to - self.at(now)) / scale));
-    }
-
-    /// Goes on from where it is, in `seconds`.
-    fn go(&mut self, to: f32, now: Instant, seconds: f32) {
+    pub(super) fn aim(&mut self, to: f32, now: Instant) {
         if to != self.to {
-            *self = Self { from: self.at(now), to, started: Some(now), seconds };
+            let (off, speed) = (self.at(now) - to, self.speed(now));
+            *self = Self { to, off, drift: speed + PULL * off, started: Some(now) };
         }
+    }
+
+    pub(super) fn goes_to(&self) -> f32 {
+        self.to
+    }
+
+    pub(super) fn moves(&self) -> bool {
+        self.started.is_some()
     }
 
     /// Whether it still moves; it rests once it is there.
     pub(super) fn step(&mut self, now: Instant) -> bool {
-        if self.started.is_some_and(|started| now.saturating_duration_since(started).as_secs_f32() >= self.seconds) {
+        if (self.at(now) - self.to).abs() < REST && self.speed(now).abs() < REST * PULL {
             self.started = None;
         }
-        self.started.is_some()
-    }
-}
-
-/// How long `points` of a window take.
-fn seconds(points: f32) -> f32 {
-    (points.abs() / 150.0 * SECONDS_FOR_150).clamp(LEAST, MOST)
-}
-
-/// Each section's height under its title, in pixels, and how far its chevron has turned: 0 to the
-/// side, 1 down.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Folds {
-    height: [Glide; Section::ALL.len()],
-    turn: [Glide; Section::ALL.len()],
-    pub(super) reduced: bool,
-}
-
-impl Folds {
-    /// Sends each section to the height it now has. `at_once` when it is not a section that
-    /// opened or something that was found, but the window that changed.
-    pub(super) fn aim(&mut self, targets: &[(Section, bool, f32)], scale: f32, now: Instant, at_once: bool) {
-        for section in Section::ALL {
-            let target = targets.iter().find(|(one, ..)| *one == section);
-            let (open, height) = target.map_or((false, 0.0), |&(_, open, height)| (open, if open { height } else { 0.0 }));
-            let n = section as usize;
-            if at_once || self.reduced || target.is_none() {
-                self.height[n].jump(height);
-                self.turn[n].jump(f32::from(u8::from(open)));
-                continue;
-            }
-            let time = seconds((height - self.height[n].at(now)) / scale);
-            self.height[n].go(height, now, time);
-            self.turn[n].go(f32::from(u8::from(open)), now, time);
-        }
-    }
-
-    pub(super) fn step(&mut self, now: Instant) -> bool {
-        self.height.iter_mut().chain(&mut self.turn).fold(false, |moves, glide| glide.step(now) | moves)
-    }
-
-    pub(super) fn height(&self, section: Section, now: Instant) -> f32 {
-        self.height[section as usize].at(now)
-    }
-
-    pub(super) fn turn(&self, section: Section, now: Instant) -> f32 {
-        self.turn[section as usize].at(now)
+        self.moves()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
 
+    use super::*;
+
+    const FRAME: Duration = Duration::from_micros(8333);
+
     #[test]
-    fn a_section_opens_without_a_jump_and_then_rests() {
-        let start = Instant::now();
-        let mut folds = Folds::default();
-        folds.aim(&[(Section::General, false, 150.0)], 1.0, start, true);
-        assert!(!folds.step(start));
-        folds.aim(&[(Section::General, true, 150.0)], 1.0, start, false);
-        let (mut last, mut largest) = (0.0f32, 0.0f32);
-        for ms in (0..=200).step_by(5) {
-            let now = start + Duration::from_millis(ms);
-            let height = folds.height(Section::General, now);
-            assert!(height >= last, "it only opens: {height} after {last}");
-            largest = largest.max(height - last);
-            last = height;
+    fn it_gets_there_and_never_past_it() {
+        let mut now = Instant::now();
+        let mut glide = Glide::at_rest(100.0);
+        assert!(!glide.step(now));
+        glide.aim(500.0, now);
+        let (mut last, mut frames) = (100.0, 0);
+        while glide.step(now) {
+            let at = glide.at(now);
+            assert!(at >= last && at <= 500.0, "{last} to {at}");
+            last = at;
+            now += FRAME;
+            frames += 1;
         }
-        assert_eq!(last, 150.0);
-        assert!(largest < 8.0, "no frame of 5 ms goes further than this: {largest}");
-        assert_eq!(folds.turn(Section::General, start + Duration::from_millis(100)), folds.height(Section::General, start + Duration::from_millis(100)) / 150.0);
-        assert!(!folds.step(start + Duration::from_millis(200)), "at rest it asks for no more frames");
+        assert_eq!(glide.at(now), 500.0);
+        assert!((30..70).contains(&frames), "{frames} frames");
     }
 
     #[test]
-    fn a_section_turned_back_goes_from_where_it_is() {
-        let start = Instant::now();
-        let mut folds = Folds::default();
-        folds.aim(&[(Section::Preview, true, 100.0)], 1.0, start, false);
-        let half = start + Duration::from_millis(80);
-        let there = folds.height(Section::Preview, half);
-        folds.aim(&[(Section::Preview, false, 100.0)], 1.0, half, false);
-        assert_eq!(folds.height(Section::Preview, half), there);
-        assert_eq!(folds.height(Section::Preview, half + Duration::from_secs(1)), 0.0);
-    }
-
-    #[test]
-    fn with_reduced_motion_nothing_moves() {
+    fn a_new_place_to_go_to_changes_neither_where_it_is_nor_how_fast() {
         let now = Instant::now();
-        let mut folds = Folds { reduced: true, ..Folds::default() };
-        folds.aim(&[(Section::General, true, 90.0)], 2.0, now, false);
-        assert_eq!((folds.height(Section::General, now), folds.step(now)), (90.0, false));
+        let mut glide = Glide::at_rest(0.0);
+        glide.aim(400.0, now);
+        let halfway = now + FRAME * 8;
+        let (at, speed) = (glide.at(halfway), glide.speed(halfway));
+        assert!(at > 20.0 && speed > 100.0);
+        glide.aim(50.0, halfway);
+        assert!((glide.at(halfway) - at).abs() < 0.01 && (glide.speed(halfway) - speed).abs() < 0.5);
+        let much_later = halfway + Duration::from_secs(1);
+        assert!(!glide.step(much_later) && glide.at(much_later) == 50.0);
     }
 
     #[test]
-    fn a_long_section_takes_longer_within_reason() {
-        assert_eq!(seconds(150.0), 0.20);
-        assert_eq!((seconds(10.0), seconds(-2000.0)), (LEAST, MOST));
+    fn a_slow_display_sees_it_at_the_same_places() {
+        let now = Instant::now();
+        let (mut fine, mut coarse) = (Glide::at_rest(0.0), Glide::at_rest(0.0));
+        fine.aim(300.0, now);
+        coarse.aim(300.0, now);
+        for frame in 1..=12 {
+            fine.step(now + FRAME * frame);
+        }
+        assert_eq!(fine.at(now + FRAME * 12), coarse.at(now + FRAME * 12));
     }
 }

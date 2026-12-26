@@ -107,7 +107,7 @@ fn byte(v: f32) -> u32 {
 }
 
 /// How far the glass blurs what is under it, in pixels.
-fn frost_radius(s: f32, glass: GlassProfile) -> i32 {
+pub(crate) fn frost_radius(s: f32, glass: GlassProfile) -> i32 {
     (glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) * 2.5 * s)
         .round()
         .max(1.0) as i32
@@ -115,7 +115,7 @@ fn frost_radius(s: f32, glass: GlassProfile) -> i32 {
 
 /// `tint` at the tone the glass is set to: all of it at the theme's own, less below it, down to a
 /// little under a half (the text on it keeps its colour, and has to read), and more above it.
-fn toned(tint: u32, glass: GlassProfile) -> u32 {
+pub(crate) fn toned(tint: u32, glass: GlassProfile) -> u32 {
     let Some(tone) = glass.tint_level else {
         return tint;
     };
@@ -137,7 +137,7 @@ fn toned(tint: u32, glass: GlassProfile) -> u32 {
 }
 
 /// How wide the glass's bevel is, along which it bends what is under it.
-fn bevel_of(radius: f32, s: f32, glass: GlassProfile) -> f32 {
+pub(crate) fn bevel_of(radius: f32, s: f32, glass: GlassProfile) -> f32 {
     (glass.bevel_width.clamp(4.0, 40.0) * 0.32 * s).min(radius)
 }
 
@@ -559,14 +559,9 @@ pub fn liquid_lens(
             for channel in &mut c[1..] {
                 *channel = channel.min(alpha);
             }
-            let out = c
-                .iter()
-                .zip([24u32, 16, 8, 0])
-                .fold(0u32, |acc, (v, shift)| {
-                    acc | ((v.round().clamp(0.0, 255.0) as u32) << shift)
-                });
+            let out = byte(c[0]) << 24 | byte(c[1]) << 16 | byte(c[2]) << 8 | byte(c[3]);
             let index = y as usize * canvas.width + x as usize;
-            canvas.pixels[index] = lerp_premul(canvas.pixels[index], out, coverage);
+            canvas.pixels[index] = if coverage < 1.0 { lerp_premul(canvas.pixels[index], out, coverage) } else { out };
         }
     }
 }

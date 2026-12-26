@@ -19,6 +19,7 @@ pub mod canvas;
 pub mod color;
 pub mod cupertino;
 pub mod geom;
+pub mod glass_pane;
 pub mod glass_surface;
 pub mod icons;
 pub mod line_icons;

@@ -9,10 +9,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use finder_core::{FileEntry, FileKind, TagColor, TagStore, format_macos_date, unix_secs_to_local_datetime};
+use finder_core::{FileEntry, FileKind, LocalDateTime, TagColor, TagStore, unix_secs_to_local_datetime};
 use shell_core::IconBitmap;
-use shell_core::i18n::format::format_bytes_compact;
-use shell_core::i18n::{Language, active_language, desktop_strings, fill, finder_strings};
+use shell_core::i18n::format::{format_bytes_compact, format_day_month, format_percent, month_in_a_sentence};
+use shell_core::i18n::{Language, active_language, fill, finder_strings, space_strings, ui_strings};
 use shell_ports::{DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw};
 use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
 use windows::Win32::Storage::FileSystem::{
@@ -31,7 +31,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use super::layout::Section;
+use super::layout::MOST_PROGRAMS;
 use super::permissions::{self, Access};
 use crate::app_window::AppWakeHandle;
 use crate::desktop::shell_open;
@@ -41,6 +41,23 @@ use crate::tracker::ComStaGuard;
 /// One thing told: what it is called, and what it is.
 pub(super) type Fact = (&'static str, String);
 
+/// One thing told in a card of its own: what it is called, what it is, and a little more of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Tile {
+    pub(super) label: &'static str,
+    pub(super) value: String,
+    pub(super) note: String,
+    /// What is copied of it.
+    pub(super) whole: String,
+}
+
+impl Tile {
+    fn new(label: &'static str, value: String, note: String) -> Self {
+        let whole = if note.is_empty() { value.clone() } else { format!("{value}, {note}") };
+        Self { label, value, note, whole }
+    }
+}
+
 /// How much is in a file, a folder or several of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Size {
@@ -48,6 +65,8 @@ pub(super) struct Size {
     /// What it takes of the disk, which goes by whole pieces and may be compressed.
     pub(super) on_disk: u64,
     pub(super) items: u64,
+    /// How many of those are folders.
+    pub(super) folders: u64,
     /// Whether that is all of it.
     pub(super) done: bool,
 }
@@ -68,8 +87,8 @@ pub(super) enum Found {
     Access(Option<Access>),
     /// Who can be added to the list of who may do what with it.
     People(Vec<permissions::Rule>),
-    /// What of a section could not be changed, and why.
-    Trouble(Section, String),
+    /// What could not be done, and why.
+    Trouble(String),
     /// Something changed in the folder it is in, or in what is kept of it.
     Around,
     /// How Mako looks was changed.
@@ -95,9 +114,11 @@ pub(super) struct Info {
     pub(super) programs: Vec<String>,
     /// The one chosen for it alone.
     pub(super) program: Option<String>,
-    pub(super) program_icon: Option<(String, IconBitmap)>,
+    pub(super) program_icons: Vec<(String, IconBitmap)>,
     pub(super) size: Option<Size>,
     pub(super) access: Option<Access>,
+    /// What takes time is still being read.
+    pub(super) reading: bool,
 }
 
 impl Info {
@@ -116,9 +137,10 @@ impl Info {
             version: Vec::new(),
             programs: Vec::new(),
             program: None,
-            program_icon: None,
+            program_icons: Vec::new(),
             size: None,
             access: None,
+            reading: false,
         }
     }
 
@@ -155,78 +177,148 @@ impl Info {
         chosen.or(self.programs.first())
     }
 
-    /// Whether what opens it is not what opens all of its kind.
-    pub(super) fn opens_apart(&self) -> bool {
-        self.opens_with() != self.programs.first()
+    /// Those of the programs that are told, by their place among all, the one that opens it among them.
+    pub(super) fn programs_shown(&self) -> Vec<usize> {
+        let mut shown: Vec<usize> = (0..self.programs.len().min(MOST_PROGRAMS)).collect();
+        let now = self.opens_with().and_then(|name| self.programs.iter().position(|one| one == name));
+        if let (Some(now), Some(last)) = (now, shown.last_mut())
+            && now > *last
+        {
+            *last = now;
+        }
+        shown
     }
 
-    /// In short, as beside its name.
-    pub(super) fn short_size(&self) -> String {
-        match (&self.disk, self.size) {
-            (Some(disk), _) => format_bytes_compact(disk.total_bytes),
-            (None, Some(size)) if size.done => format_bytes_compact(size.bytes),
-            (None, _) => "--".to_owned(),
+    /// The folder all of them are in. Several things are in the same one, unless a search found them.
+    pub(super) fn home(&self) -> Option<&Path> {
+        let mut homes = self.entries.iter().map(|entry| entry.path.parent());
+        let home = homes.next().flatten()?;
+        homes.all(|other| other == Some(home)).then_some(home)
+    }
+
+    fn has_folders(&self) -> bool {
+        self.entries.iter().any(|entry| entry.is_dir)
+    }
+
+    fn kinds(&self) -> String {
+        let mut kinds: Vec<&str> = self.entries.iter().map(|entry| entry.kind_label.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds.join(", ")
+    }
+
+    /// How much there is, in short. Of what is still being measured, what was found by now.
+    fn short_size(&self) -> String {
+        match self.size {
+            Some(size) => still(format_bytes_compact(size.bytes), size),
+            None => finder_strings().info_measuring.to_owned(),
         }
     }
 
-    /// As it is told among the rest: to the byte, and what it takes of the disk.
+    /// The same to the byte, and what it takes of the disk.
     fn long_size(&self) -> String {
-        let t = finder_strings();
-        let Some(size) = self.size else {
-            return t.info_measuring.to_owned();
-        };
-        let mut text = fill(t.info_on_disk, &[&grouped(size.bytes), &format_bytes_compact(size.on_disk)]);
-        if self.entries.iter().any(|entry| entry.is_dir) {
-            text = fill(t.info_for_items, &[&text, &items_told(size.items)]);
-        }
-        if size.done { text } else { format!("{text}\u{2026}") }
+        let Some(size) = self.size else { return String::new() };
+        let told = [&grouped(size.bytes) as &dyn std::fmt::Display, &format_bytes_compact(size.on_disk)];
+        still(fill(finder_strings().info_on_disk, &told), size)
     }
 
-    pub(super) fn general(&self) -> Vec<Fact> {
+    /// What is told under its name.
+    pub(super) fn under_name(&self) -> String {
+        let t = finder_strings();
+        let (kind, much) = match (&self.disk, self.size) {
+            (Some(disk), _) => (disk.format.clone(), fill(t.info_free, &[&format_bytes_compact(disk.free_bytes)])),
+            (None, Some(size)) if self.only().is_some_and(|entry| entry.is_dir) => (self.kinds(), items_told(size.items)),
+            (None, _) => (self.kinds(), self.short_size()),
+        };
+        match self.only() {
+            _ if kind.is_empty() => much,
+            // The kinds of several may not all fit: how much they are comes before.
+            None if self.disk.is_none() => format!("{much} \u{B7} {kind}"),
+            _ => format!("{kind} \u{B7} {much}"),
+        }
+    }
+
+    /// Of a disk, how much is used in words, and as a part of all.
+    pub(super) fn space(&self) -> Option<(String, f32)> {
+        let disk = self.disk.as_ref().filter(|disk| disk.total_bytes > 0)?;
+        let used = disk.total_bytes.saturating_sub(disk.free_bytes);
+        let told = [&format_bytes_compact(used) as &dyn std::fmt::Display, &format_bytes_compact(disk.total_bytes)];
+        Some((fill(finder_strings().info_used_of, &told), used as f32 / disk.total_bytes as f32))
+    }
+
+    /// What the kind of a file has to say of itself first: how large a picture is, how long a film.
+    fn of_its_kind(&self) -> Option<Tile> {
+        let (t, entry) = (finder_strings(), self.only()?);
+        let told = |label: &str| self.more.iter().find(|(one, _)| *one == label).map(|(_, value)| value.clone());
+        if FileKind::is_previewable_image(&entry.extension) {
+            let size = self.dimensions().or_else(|| self.reading.then(|| "\u{2026}".to_owned()))?;
+            return Some(Tile::new(t.preview_dimensions, size, told(t.info_resolution).unwrap_or_default()));
+        }
+        if let Some(duration) = told(t.info_duration) {
+            return Some(Tile::new(t.info_duration, duration, self.dimensions().unwrap_or_default()));
+        }
+        told(t.info_pages).map(|pages| Tile::new(t.info_pages, pages, String::new()))
+    }
+
+    fn dimensions(&self) -> Option<String> {
+        // Thin spaces, which a line is not broken at.
+        self.natural.map(|(w, h)| format!("{w}\u{202F}\u{D7}\u{202F}{h}"))
+    }
+
+    /// What is told first, each in a card.
+    pub(super) fn tiles(&self) -> Vec<Tile> {
+        let t = finder_strings();
+        let mut tiles = Vec::new();
+        if let Some(disk) = &self.disk {
+            let part = if disk.total_bytes == 0 { 0.0 } else { disk.free_bytes as f64 / disk.total_bytes as f64 };
+            let part = format_percent(&format!("{:.0}", part * 100.0), active_language());
+            tiles.push(Tile::new(t.capacity, format_bytes_compact(disk.total_bytes), disk.format.clone()));
+            let free = fill(t.info_free_part, &[&part]);
+            tiles.push(Tile::new(t.disk_available, format_bytes_compact(disk.free_bytes), free));
+        } else {
+            let bytes = self.size.map(|size| fill(t.info_bytes, &[&grouped(size.bytes)])).unwrap_or_default();
+            tiles.push(Tile::new(t.size, self.short_size(), bytes));
+            if self.has_folders() || self.entries.len() > 1 {
+                let (count, inside) = self.size.map_or_else(Default::default, |size| {
+                    let folders = match size.folders {
+                        0 => String::new(),
+                        1 => t.info_in_folder.to_owned(),
+                        some => fill(t.info_in_folders, &[&grouped(some)]),
+                    };
+                    (still(grouped(size.items), size), folders)
+                });
+                let count = if count.is_empty() { "\u{2026}".to_owned() } else { count };
+                tiles.push(Tile::new(t.info_items, count, inside));
+            }
+            tiles.extend(self.of_its_kind());
+        }
+        if let Some(entry) = self.only() {
+            for (label, at) in [(t.created, entry.created_unix_secs), (t.modified, entry.modified_unix_secs)] {
+                if let Some((day, hour)) = date_near(at) {
+                    tiles.push(Tile { whole: date(at), ..Tile::new(label, day, hour) });
+                }
+            }
+        }
+        tiles
+    }
+
+    /// The rest of what is known.
+    pub(super) fn details(&self) -> Vec<Fact> {
         let t = finder_strings();
         if let Some(disk) = &self.disk {
             let used = disk.total_bytes.saturating_sub(disk.free_bytes);
-            let kind = self.only().map(|entry| entry.kind_label.clone()).unwrap_or_default();
-            let created = self.only().map(|entry| date(entry.created_unix_secs)).unwrap_or_default();
-            return known(vec![
-                (t.kind, kind),
-                (t.created, created),
-                (t.disk_format, disk.format.clone()),
-                (t.capacity, format_bytes_compact(disk.total_bytes)),
-                (t.disk_available, format_bytes_compact(disk.free_bytes)),
-                (t.disk_used, fill(t.info_bytes, &[&format_bytes_compact(used), &grouped(used)])),
-            ]);
+            return known(vec![(t.kind, self.kinds()), (t.disk_used, fill(t.info_bytes, &[&grouped(used)]))]);
         }
-        let kinds = || {
-            let mut kinds: Vec<&str> = self.entries.iter().map(|entry| entry.kind_label.as_str()).collect();
-            kinds.sort_unstable();
-            kinds.dedup();
-            kinds.join(", ")
+        let mut facts = vec![(t.size, self.long_size())];
+        let Some(entry) = self.only() else {
+            facts.insert(0, (t.kind, self.kinds()));
+            return known(facts);
         };
-        // Several things are in the same folder, unless they were found by a search.
-        let mut homes = self.entries.iter().map(|entry| entry.path.parent());
-        let home = homes.next().flatten().filter(|home| homes.all(|other| other == Some(home)));
-        let mut facts = vec![
-            (t.kind, kinds()),
-            (t.size, self.long_size()),
-            (t.preview_where, home.map(|_| self.place.join(" \u{25B8} ")).unwrap_or_default()),
-        ];
-        if let Some(entry) = self.only() {
-            facts.push((t.created, date(entry.created_unix_secs)));
-            facts.push((t.modified, date(entry.modified_unix_secs)));
-            facts.extend(self.version.iter().cloned());
-        }
-        known(facts)
-    }
-
-    pub(super) fn details(&self) -> Vec<Fact> {
-        let Some(entry) = self.only().filter(|_| self.disk.is_none()) else {
-            return Vec::new();
-        };
-        let t = finder_strings();
-        let size = self.natural.map(|(w, h)| fill(desktop_strings().picture_size, &[&w, &h]));
-        let mut facts = vec![(t.preview_dimensions, size.unwrap_or_default())];
-        facts.extend(self.more.iter().cloned());
+        // What a card tells is not told twice.
+        let first = self.of_its_kind().map(|tile| tile.label);
+        let picture = first == Some(t.preview_dimensions);
+        let there = |label: &str| Some(label) == first || picture && label == t.info_resolution;
+        facts.extend(self.version.iter().chain(&self.more).filter(|(label, _)| !there(label)).cloned());
         facts.push((t.info_opened, date(entry.accessed_unix_secs)));
         known(facts)
     }
@@ -258,6 +350,11 @@ impl Info {
         let first = chosen.next().flatten();
         self.program = first.filter(|_| chosen.all(|other| other == first)).map(str::to_owned);
     }
+}
+
+/// `told`, with a sign that there is more to come where `size` is not all of it yet.
+fn still(told: String, size: Size) -> String {
+    if size.done { told } else { format!("{told}\u{2026}") }
 }
 
 fn known(mut facts: Vec<Fact>) -> Vec<Fact> {
@@ -293,14 +390,37 @@ pub(super) fn grouped(number: u64) -> String {
     text
 }
 
-/// Empty when it is not known.
-pub(super) fn date(at: i64) -> String {
+/// In full. Empty when it is not known.
+fn date(at: i64) -> String {
     if at <= 0 {
         return String::new();
     }
+    let at = unix_secs_to_local_datetime(at, local_utc_offset_secs());
+    let language = active_language();
+    let month = ui_strings(language).months_short[usize::from(at.month.clamp(1, 12)) - 1];
+    let time = format!("{:02}:{:02}", at.hour, at.minute);
+    fill(finder_strings().info_date, &[&month_in_a_sentence(month, language), &at.day, &at.year, &time])
+}
+
+/// The day, by its name when it was so little ago, and the time. Nothing when it is not known.
+fn date_near(at: i64) -> Option<(String, String)> {
     let offset = local_utc_offset_secs();
     let now = unix_secs_to_local_datetime(unix_secs(Some(SystemTime::now())), offset);
-    format_macos_date(at, offset, now)
+    (at > 0).then(|| day_told(unix_secs_to_local_datetime(at, offset), now))
+}
+
+fn day_told(at: LocalDateTime, now: LocalDateTime) -> (String, String) {
+    let (t, language) = (finder_strings(), active_language());
+    let time = format!("{:02}:{:02}", at.hour, at.minute);
+    match now.days_since_epoch() - at.days_since_epoch() {
+        0 => (t.group_today.to_owned(), time),
+        1 => (t.group_yesterday.to_owned(), time),
+        _ => {
+            let month = ui_strings(language).months_short[usize::from(at.month.clamp(1, 12)) - 1];
+            let day = format_day_month(at.day, &month_in_a_sentence(month, language), language);
+            (day, if at.year == now.year { time } else { format!("{}, {time}", at.year) })
+        }
+    }
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -355,6 +475,16 @@ pub(crate) fn entry_of(path: &Path) -> FileEntry {
         extension: extension.map(|ext| ext.to_string_lossy().to_ascii_lowercase()).unwrap_or_default(),
     };
     FileEntry::from_raw(raw, Vec::new())
+}
+
+/// A disk, with when it was made and changed, which the list of them does not have.
+pub(super) fn entry_of_disk(disk: &DriveVolume) -> FileEntry {
+    let there = entry_of(&disk.root_path);
+    FileEntry {
+        created_unix_secs: there.created_unix_secs,
+        modified_unix_secs: there.modified_unix_secs,
+        ..FileEntry::from_drive(disk)
+    }
 }
 
 /// The folders `path` is in, with its disk by the name Mako gives it.
@@ -494,6 +624,7 @@ pub(super) fn measure(roots: &[PathBuf], mut tell: impl FnMut(Size) -> bool) {
         look_into(&folder, &mut room, |name, is_folder, length, takes| {
             size.items += 1;
             if is_folder {
+                size.folders += 1;
                 folders.push(folder.join(std::ffi::OsString::from_wide(name)));
             } else {
                 size.bytes += length;
@@ -579,6 +710,11 @@ fn read_more(entry: &FileEntry) -> Vec<Fact> {
             asked
         };
         facts.extend(asked.iter().map(|(label, name)| (*label, told.read(name))));
+        if picture && let Some((colours, clear)) = shell_open::picture_colours(&entry.path) {
+            let yes = space_strings(active_language());
+            facts.push((t.info_color_space, colours.told().to_owned()));
+            facts.push((t.info_alpha, if clear { yes.yes } else { yes.no }.to_owned()));
+        }
     }
     facts.push((t.info_from, came_from(&entry.path).unwrap_or_default()));
     known(facts)
@@ -600,6 +736,11 @@ fn read_version(entry: &FileEntry) -> Vec<Fact> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The pixels of a program's icon at `scale`.
+pub(super) fn program_side(scale: f32) -> u32 {
+    super::layout::whole(super::layout::SIGN, scale) as u32
 }
 
 /// Tells the window of what was found, and wakes it.
@@ -640,20 +781,29 @@ impl Teller {
         });
     }
 
-    pub(super) fn read_programs(&self, path: PathBuf) {
+    /// The programs that open `path`, and then the icon of each, `side` pixels large.
+    pub(super) fn read_programs(&self, path: PathBuf, side: u32) {
         self.aside("mako-info-programs", move |teller| {
-            teller.say(Found::Programs(shell_open::programs(&path)));
+            let names = shell_open::programs(&path);
+            teller.say(Found::Programs(names.clone()));
+            for name in names {
+                let icon = shell_open::program_icon(&path, &name, side);
+                if !teller.say(Found::Program(name, icon)) {
+                    break;
+                }
+            }
         });
     }
 
-    /// Reads on the side what takes time, with pictures no larger than `most`.
-    pub(super) fn look(&self, info: &Info, most: u32) {
+    /// Reads on the side what takes time, with pictures as large as a window at `scale` has them.
+    pub(super) fn look(&self, info: &Info, scale: f32) {
+        let most = (super::layout::WIDTH * 2.0 * scale) as u32;
         if info.disk.is_none() {
             self.measure(&info.entries);
         }
         self.read_access(info.paths());
         if info.one_kind() {
-            self.read_programs(info.entries[0].path.clone());
+            self.read_programs(info.entries[0].path.clone(), program_side(scale));
         }
         self.aside("mako-info-people", |teller| {
             teller.say(Found::People(permissions::people()));
@@ -707,6 +857,74 @@ mod tests {
     }
 
     #[test]
+    fn what_is_recent_goes_by_the_name_of_its_day() {
+        let at = |year, month, day, hour, minute| LocalDateTime { year, month, day, hour, minute, second: 0 };
+        let now = at(2026, 12, 26, 11, 5);
+        let told = |at| {
+            let (day, hour) = day_told(at, now);
+            format!("{day} | {hour}")
+        };
+        with_language(Language::PtBr, || {
+            assert_eq!(told(at(2026, 12, 26, 10, 54)), "Hoje | 10:54");
+            assert_eq!(told(at(2026, 12, 25, 15, 30)), "Ontem | 15:30");
+            assert_eq!(told(at(2026, 9, 7, 2, 57)), "7 set | 02:57");
+            assert_eq!(told(at(2024, 9, 7, 2, 57)), "7 set | 2024, 02:57");
+        });
+        assert_eq!(told(at(2026, 12, 26, 10, 54)), "Today | 10:54");
+        assert_eq!((date(0), date_near(0)), (String::new(), None));
+    }
+
+    #[test]
+    fn a_disk_says_how_much_of_it_is_used() {
+        let disk = DriveVolume {
+            root_path: PathBuf::from(r"D:\"),
+            total_bytes: 1000 << 30,
+            free_bytes: 130 << 30,
+            format: "NTFS".into(),
+            ..DriveVolume::default()
+        };
+        let info = Info::new(vec![FileEntry::from_drive(&disk)], Some(disk));
+        let (told, used) = info.space().unwrap();
+        assert!(told.contains("870 GB") && told.contains("1000 GB"), "{told}");
+        assert!((used - 0.87).abs() < 0.001);
+        let tiles = info.tiles();
+        assert_eq!((tiles[0].note.as_str(), tiles[1].note.as_str()), ("NTFS", "13% free"));
+        assert!(info.under_name().starts_with("NTFS \u{B7} 130 GB"), "{}", info.under_name());
+    }
+
+    #[test]
+    fn what_a_card_tells_is_not_among_the_details() {
+        let mut info = Info::new(vec![entry_of(Path::new(r"C:\x\film.mp4"))], None);
+        let t = finder_strings();
+        info.natural = Some((1920, 1080));
+        info.more = vec![(t.info_duration, "00:12:30".into()), (t.info_channels, "2".into())];
+        let tile = info.tiles().into_iter().find(|tile| tile.label == t.info_duration).unwrap();
+        assert_eq!((tile.value.as_str(), tile.note.contains("1920")), ("00:12:30", true));
+        let labels: Vec<_> = info.details().into_iter().map(|(label, _)| label).collect();
+        assert!(labels.contains(&t.info_channels) && !labels.contains(&t.info_duration));
+    }
+
+    #[test]
+    fn a_picture_says_what_its_colours_are_made_of() {
+        use shell_open::Colours;
+        // One dot each: in colours, in colours that can be seen through, and in greys.
+        let pictures = [
+            ("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415478da636064620600000e0007e99237d40000000049454e44ae426082", (Colours::Rgb, false)),
+            ("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da636064626601000019000b380454b40000000049454e44ae426082", (Colours::Rgb, true)),
+            ("89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a4944415478da63600700000900088dabb9010000000049454e44ae426082", (Colours::Gray, false)),
+        ];
+        let _com = ComStaGuard::init();
+        for (n, (hex, told)) in pictures.into_iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("mako-info-colours-{}-{n}.png", std::process::id()));
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect();
+            std::fs::write(&path, bytes).unwrap();
+            let read = shell_open::picture_colours(&path);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(read, Some(told), "{n}");
+        }
+    }
+
+    #[test]
     fn a_file_is_locked_and_hidden_and_let_go_again() {
         let path = std::env::temp_dir().join(format!("mako-info-{}.txt", std::process::id()));
         std::fs::write(&path, "x").unwrap();
@@ -734,7 +952,7 @@ mod tests {
             last = size;
             true
         });
-        assert_eq!((last.bytes, last.items, last.done), (9710, 704, true));
+        assert_eq!((last.bytes, last.items, last.folders, last.done), (9710, 704, 2, true));
         assert!(last.on_disk >= 9000, "it takes whole pieces of the disk: {}", last.on_disk);
         assert!(on_disk(&root.join("a/b/two.txt")).unwrap() >= 9000);
         std::fs::remove_dir_all(&root).unwrap();
@@ -783,13 +1001,17 @@ mod tests {
     #[test]
     fn what_opens_it_is_the_usual_program_until_another_is_chosen() {
         let mut info = Info::new(vec![entry_of(Path::new(r"C:\x\photo.png"))], None);
-        assert!(info.opens_with().is_none() && !info.opens_apart());
+        assert!(info.opens_with().is_none() && info.programs_shown().is_empty());
         info.programs = vec!["Photos".into(), "Paint".into()];
         assert_eq!(info.opens_with().map(String::as_str), Some("Photos"));
         info.program = Some("Paint".into());
-        assert!(info.opens_apart());
+        assert_eq!(info.opens_with().map(String::as_str), Some("Paint"));
         // One that is no longer there opens nothing.
         info.program = Some("Gone".into());
-        assert!(!info.opens_apart());
+        assert_eq!(info.opens_with().map(String::as_str), Some("Photos"));
+        // Of many, only some are told, and always the one that opens it.
+        info.programs = (0..20).map(|n| n.to_string()).collect();
+        info.program = Some("15".into());
+        assert_eq!(info.programs_shown(), [0, 1, 2, 3, 4, 5, 15]);
     }
 }

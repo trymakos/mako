@@ -6,8 +6,9 @@ use std::time::Instant;
 use shell_core::GlassProfile;
 
 use crate::canvas::{Canvas, ClipRect as RenderClip};
-use crate::color::with_alpha;
-use crate::geom::RectF;
+use crate::color::{mix_rgb, with_alpha};
+use crate::geom::{RectF, inset_rect};
+use crate::glass_pane::{GlassPane, PaneLook};
 use crate::glass_surface::{LensSource, glass_capsule, glass_rim, liquid_lens};
 use crate::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use crate::motion::spring_step;
@@ -49,6 +50,18 @@ pub struct GlassIconSegment {
     pub hover: f32,
     pub focused: bool,
     pub dimmed: bool,
+}
+
+/// One tab of a Liquid Glass tab bar: an icon over its name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassTab<'a> {
+    pub rect: RectF,
+    pub label: &'a str,
+    /// A square alpha mask, as [`crate::line_icons::mask`] makes it.
+    pub icon: &'a [u8],
+    /// `0..=1`: how lit the tab is under the pointer.
+    pub hover: f32,
+    pub focused: bool,
 }
 
 /// Position and liquid-lens morph state of the gliding selection pill this frame, in pixels.
@@ -363,9 +376,24 @@ fn draw_glass_segments_core(
     s: f32,
     count: usize,
     meta: impl Fn(usize) -> (RectF, f32, bool, bool),
-    mut draw_item: impl FnMut(&mut Canvas<'_>, usize, bool, f32),
+    draw_item: impl FnMut(&mut Canvas<'_>, usize, bool, f32),
 ) {
     draw_glass_track(canvas, track, glass, tokens, s);
+    draw_segments_on_track(canvas, pill, glass, tokens, s, count, meta, draw_item);
+}
+
+/// What is on the glass: the segments, the pill gliding over them, and the ring of the keyboard.
+#[allow(clippy::too_many_arguments)]
+fn draw_segments_on_track(
+    canvas: &mut Canvas<'_>,
+    pill: Option<PillMotion>,
+    glass: GlassProfile,
+    tokens: &ThemeTokens,
+    s: f32,
+    count: usize,
+    meta: impl Fn(usize) -> (RectF, f32, bool, bool),
+    mut draw_item: impl FnMut(&mut Canvas<'_>, usize, bool, f32),
+) {
     let well = if tokens.dark {
         0xFF_FFFFFF
     } else {
@@ -483,6 +511,77 @@ pub fn draw_glass_icon_segmented(
                 seg.rect.center_y(),
                 with_alpha(tokens.primary, fg),
             );
+        },
+    );
+}
+
+/// The part of a tab bar on `track` that changes while only its pill or a light under the pointer
+/// moves. Repainting no more than this costs no blur: the glass is the one kept.
+pub fn glass_tabs_inside(track: RectF) -> RectF {
+    inset_rect(track, 1.0)
+}
+
+/// Draws a Liquid Glass tab bar over what goes by under it: icons over names, with a lens that glides
+/// to the one chosen. `pane` keeps the glass, which is made again only when the whole bar is repainted.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glass_tabs(
+    canvas: &mut Canvas<'_>,
+    pane: &mut GlassPane,
+    text: &mut TextEngine,
+    track: RectF,
+    tabs: &[GlassTab<'_>],
+    pill: Option<PillMotion>,
+    glass: GlassProfile,
+    tokens: &ThemeTokens,
+    s: f32,
+) {
+    // Words go by under it, which have to be no more than colours there.
+    let under = GlassProfile { blur_radius: Some(glass.blur_radius.unwrap_or(1.2).max(2.6)), ..glass };
+    let look = PaneLook {
+        radius: track.height * 0.5,
+        scale: s,
+        glass: under,
+        tint: tokens.glass_tint,
+        shadows: (with_alpha(0xFF_000000, if tokens.dark { 0.34 } else { 0.15 }), tokens.panel_shadow),
+        rim: (tokens.panel_rim, tokens.panel_rim_low),
+    };
+    pane.draw(canvas, track, look);
+    let mut inside = canvas.with_clip(RenderClip::from_rect_f(glass_tabs_inside(track)));
+    if inside.clip.is_empty() {
+        return;
+    }
+    // On dark glass the pill is a light on it: a solid grey would leave the accent unread.
+    let mut on_glass = *tokens;
+    if tokens.dark {
+        on_glass.segment = 0x26_FFFFFF;
+    }
+    let chosen = if tokens.dark { mix_rgb(tokens.blue, 0xFF_FFFFFF, 0.36) } else { mix_rgb(tokens.blue, 0xFF_000000, 0.12) };
+    let size = (Typography::CAPTION * s * 2.0).round() * 0.5;
+    draw_segments_on_track(
+        &mut inside,
+        pill,
+        glass,
+        &on_glass,
+        s,
+        tabs.len(),
+        |i| (tabs[i].rect, tabs[i].hover, tabs[i].focused, false),
+        |dst, i, on_pill, alpha| {
+            let GlassTab { rect, label, icon, .. } = tabs[i];
+            let ink = if on_pill {
+                with_alpha(chosen, alpha)
+            } else {
+                // What the pill shows in its own colour is not under it too.
+                let hidden = pill.map_or(0.0, |pill| {
+                    let (from, to) = (pill.center - pill.width * 0.5, pill.center + pill.width * 0.5);
+                    let shared = (rect.right().min(to) - rect.x.max(from)).max(0.0) / rect.width.max(1.0);
+                    shared * (1.0 - pill.morph.clamp(0.0, 1.0)).powf(3.2)
+                });
+                with_alpha(tokens.primary, 0.82 * (1.0 - hidden))
+            };
+            let middle = rect.center_y();
+            dst.blit_centered_mask(icon, rect.center_x(), middle - 8.0 * s, ink);
+            let under = RectF::new(rect.x, middle + 5.0 * s, rect.width, 15.0 * s);
+            text.draw_text_centered(dst, label, under, FontFace::Semibold, size, ink);
         },
     );
 }
@@ -617,6 +716,44 @@ mod tests {
         assert_eq!(rest.center, segment_rect(2).center_x());
         assert_eq!(rest.morph, 0.0);
         assert!(!glide.step(Instant::now()));
+    }
+
+    #[test]
+    fn a_tab_bar_repainted_inside_is_as_it_was_painted_whole() {
+        let mut text = TextEngine::from_system_fonts(&shell_ports::SystemFonts::default());
+        let icon = crate::line_icons::mask(&[crate::line_icons::Shape::Circle(12.0, 12.0, 8.0)], 20);
+        let track = RectF::new(12.0, 20.0, 296.0, 62.0);
+        let tab = |i: usize, hover: f32| GlassTab {
+            rect: RectF::new(17.0 + 143.0 * i as f32, 25.0, 143.0, 52.0),
+            label: "",
+            icon: &icon,
+            hover,
+            focused: false,
+        };
+        // Something under it that a blur would change: stripes.
+        let page: Vec<u32> = (0..320 * 100).map(|i| if i / 320 % 8 < 4 { 0xFF_203040 } else { 0xFF_E0C080 }).collect();
+        for tokens in [ThemeTokens::dark(), ThemeTokens::light()] {
+            let mut pane = GlassPane::default();
+            let mut paint = |pixels: &mut Vec<u32>, clip: RectF, center: f32, hover: f32| {
+                let clip = RenderClip::from_rect_f(clip);
+                let mut canvas = Canvas::new(pixels, 320, 100);
+                let mut canvas = canvas.with_clip(clip);
+                for y in clip.y0..clip.y1 {
+                    let row = (y * 320 + clip.x0) as usize..(y * 320 + clip.x1) as usize;
+                    canvas.pixels[row.clone()].copy_from_slice(&page[row]);
+                }
+                let pill = Some(PillMotion { center, width: 143.0, morph: 0.0, stretch: 0.0 });
+                let tabs = [tab(0, hover), tab(1, 0.0)];
+                draw_glass_tabs(&mut canvas, &mut pane, &mut text, track, &tabs, pill, GlassProfile::default(), &tokens, 1.0);
+            };
+            let all = RectF::new(0.0, 0.0, 320.0, 100.0);
+            let (mut parts, mut whole) = (page.clone(), page.clone());
+            paint(&mut parts, all, 88.5, 0.0);
+            assert_ne!(parts, page);
+            paint(&mut parts, glass_tabs_inside(track), 160.0, 1.0);
+            paint(&mut whole, all, 160.0, 1.0);
+            assert!(parts == whole);
+        }
     }
 
     #[test]

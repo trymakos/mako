@@ -2,6 +2,10 @@
 //! what can be changed right there: its name, its tags, a comment, whether it is locked or hidden,
 //! what opens it, who may do what with it.
 //!
+//! At its top is the picture, whose colours the rest of the window takes a little of, and at its end
+//! the tabs, on glass. All of it stands still but for what the person moves, and then only what
+//! changed is painted again.
+//!
 //! It runs in a process of its own, as Quick Look does, so it stays when the Finder is closed and a
 //! file that cannot be read takes nothing else with it.
 
@@ -11,7 +15,9 @@ mod icon;
 mod layout;
 mod paint;
 mod permissions;
+mod signs;
 mod view;
+mod wash;
 
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -21,24 +27,24 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use finder_core::FileEntry;
 use mako_chrome::{
-    ChromeAction, ChromeAnimation, ChromeHitTarget, ChromeLayout, ChromeStyle, TrafficLightMetrics,
+    ChromeAction, ChromeAnimation, ChromeHitTarget, ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics,
     TrafficLightSide, WindowCapabilities, WindowChromeState,
 };
-use mako_ui::{TextEngine, ThemeTokens};
+use mako_ui::{RectF, TextEngine, ThemeTokens, inflate};
 use shell_core::{Appearance, DockConfig, DockTheme, ScreenRect, set_active_language};
 use shell_ports::{FilesystemPort, FontSourcePort};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, HTCAPTION, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN,
 };
 
 pub(crate) use facts::entry_of;
 pub use icon::of_folder as folder_icon;
-use facts::{Found, Info, Teller, place_of};
-use layout::{BAR, CORNER, Deed, WIDTH};
-use paint::{Frame, Painter};
-use view::{Answer, Ask, Shelf, Step, View, picture_side};
+use facts::{Found, Info, Teller, entry_of_disk, place_of};
+use layout::{BAR, CORNER, Deed, NARROW, WIDTH, whole};
+use paint::Painter;
+use view::{Answer, Ask, Shelf, Step, View};
 
 use crate::app_window::{
     AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, ModalTask, WinCursor,
@@ -58,7 +64,7 @@ const NEAR: &str = "--near=";
 /// The most windows one press opens; more items than that are told of together.
 const MOST_WINDOWS: usize = 8;
 /// The least the window can be made, in DIPs.
-const LEAST: (i32, i32) = (WIDTH as i32, 150);
+const LEAST: (i32, i32) = (NARROW as i32, 320);
 /// How long the window waits to open with what is read on the side already in it.
 const PATIENCE: Duration = Duration::from_millis(120);
 
@@ -97,7 +103,6 @@ struct InfoWindow {
     os_dark: bool,
     last_tick: Instant,
     found: Receiver<Found>,
-    focused: bool,
     title: String,
     /// Its height is on its way: its shadow is not made anew for each frame.
     grows: bool,
@@ -117,18 +122,28 @@ pub(crate) fn chrome_layout(
     bar: f32,
     capabilities: WindowCapabilities,
 ) -> ChromeLayout {
+    chrome_layout_from(size, scale, (14.0, bar), capabilities)
+}
+
+/// The same, `from.0` from the window's side.
+fn chrome_layout_from(
+    size: (usize, usize),
+    scale: f32,
+    from: (f32, f32),
+    capabilities: WindowCapabilities,
+) -> ChromeLayout {
     let style = ChromeStyle::UnifiedTitlebar {
-        height_dip: bar,
+        height_dip: from.1,
         side: TrafficLightSide::Left,
-        margin_x_dip: 14.0,
+        margin_x_dip: from.0,
     };
     let metrics = TrafficLightMetrics::MACOS_STANDARD;
     ChromeLayout::compute(size.0 as f32, size.1 as f32, scale, style, capabilities, false, metrics)
 }
 
-/// Those of this window, which are as in Mako's others.
+/// Those of this window, further in than others': its corners are rounder.
 fn marbles(size: (usize, usize), scale: f32) -> ChromeLayout {
-    chrome_layout(size, scale, BAR, CAPABILITIES)
+    chrome_layout_from(size, scale, (18.0, BAR), CAPABILITIES)
 }
 
 impl InfoWindow {
@@ -180,29 +195,25 @@ impl InfoWindow {
         window.set_animating(moves);
     }
 
+    /// Paints what changed since the last frame, and has the window show no more than that again.
     fn paint(&mut self, window: &mut MakoAppWindow) {
-        let view = &mut self.view;
-        view.mark_words();
-        let (w, h) = view.size;
-        self.frame.resize(w * h, 0);
-        let scroll = (view.scroller.offset(), view.content(), view.scroller.scrollbar_alpha * 0.6);
-        let frame = Frame {
-            info: &view.info,
-            sheet: &view.sheet,
-            folds: &view.folds,
-            now: view.now,
-            scroll,
-            marks: &view.marks,
-            buttons: &view.buttons,
-            name: &view.name,
-            comment: &view.comment,
-            rules: &view.rules,
-            unlocked: crate::elevation::is_elevated(),
-            focused: self.focused,
-            chrome: (&self.chrome_layout, &self.chrome_state, &self.chrome_anim),
-        };
-        view.painter.paint(&mut self.frame, view.size, &frame);
-        let _ = window.present_rects(w as u32, h as u32, &self.frame, &[ScreenRect::new(0, 0, w as i32, h as i32)]);
+        let (w, h) = self.view.size;
+        let parts = self.view.paint(&mut self.frame, (&self.chrome_layout, &self.chrome_state, &self.chrome_anim));
+        let parts: Vec<ScreenRect> =
+            parts.iter().map(|part| ScreenRect::new(part.x0, part.y0, part.x1 - part.x0, part.y1 - part.y0)).collect();
+        let _ = window.present_rects(w as u32, h as u32, &self.frame, &parts);
+    }
+
+    /// The Marbles go where they are to be from how they are.
+    fn marbles_change(&mut self) {
+        self.chrome_anim.sync_targets(&self.chrome_state);
+        self.touch_marbles();
+    }
+
+    fn touch_marbles(&mut self) {
+        let at = self.chrome_layout.traffic_lights.group_rect;
+        let at = RectF::new(at.x, at.y, at.width, at.height);
+        self.view.touch_rect(inflate(at, 6.0 * self.view.painter.scale));
     }
 
     /// Keeps what was being written, and closes unless there is something to ask first.
@@ -239,6 +250,7 @@ impl InfoWindow {
         let appearance = take_appearance();
         self.view.painter.appearance = appearance;
         self.view.painter.tokens = ThemeTokens::from_appearance(&appearance, self.os_dark);
+        self.view.dress_anew();
         window.set_dark_mode(appearance.interface.dark(self.os_dark));
         self.reduce_motion();
         if shell_core::i18n::active_language() != language {
@@ -255,12 +267,16 @@ impl InfoWindow {
 
 impl AppWindowHandler for InfoWindow {
     fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
-        self.chrome_layout.hit_test(x, y, &[], &[])
+        let rect = |rect: RectF| ChromeRect::new(rect.x, rect.y, rect.width, rect.height);
+        // The window is moved by its picture too.
+        let (hero, ours) = self.view.handle();
+        let ours: Vec<ChromeRect> = ours.into_iter().map(rect).collect();
+        self.chrome_layout.hit_test(x, y, &ours, &[rect(hero)])
     }
 
     fn cursor_shape(&self) -> WinCursor {
         match self.view.hovered {
-            Some(Deed::Name | Deed::Comments | Deed::Value(_)) => WinCursor::Text,
+            Some(Deed::Name | Deed::Comments) => WinCursor::Text,
             _ => WinCursor::Arrow,
         }
     }
@@ -280,13 +296,13 @@ impl AppWindowHandler for InfoWindow {
                     return;
                 }
             }
-            AppWindowEvent::Wheel { delta_y, .. } => {
-                self.view.scroller.scroll_by(-delta_y * 54.0 * self.view.painter.scale);
+            AppWindowEvent::Wheel { delta_y, travel, .. } if delta_y != 0.0 => {
+                self.view.wheel(travel);
             }
             AppWindowEvent::MouseMove { x, y, .. } => {
                 let lights = self.chrome_state.on_pointer_move(&self.chrome_layout.traffic_lights, x, y);
                 if lights {
-                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.marbles_change();
                 }
                 if !(self.view.point(Some((x, y))) | lights) {
                     return;
@@ -294,13 +310,13 @@ impl AppWindowHandler for InfoWindow {
             }
             AppWindowEvent::MouseLeave => {
                 if self.chrome_state.on_pointer_leave() {
-                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.marbles_change();
                 }
                 self.view.point(None);
             }
             AppWindowEvent::MouseDown { x, y, button: 0, mods } => {
                 if self.chrome_state.on_pointer_down(&self.chrome_layout.traffic_lights, x, y) {
-                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.marbles_change();
                 } else {
                     self.view.press(x, y, mods.shift);
                 }
@@ -308,32 +324,31 @@ impl AppWindowHandler for InfoWindow {
             AppWindowEvent::MouseDown { x, y, button: 1, .. } => self.view.press_for_menu(x, y),
             AppWindowEvent::DoubleClick { x, y, .. } => {
                 if self.chrome_state.on_pointer_down(&self.chrome_layout.traffic_lights, x, y) {
-                    self.chrome_anim.sync_targets(&self.chrome_state);
+                    self.marbles_change();
                 } else {
                     self.view.press_twice(x, y);
                 }
             }
-            AppWindowEvent::MouseUp { x, y, button: 0, mods } => {
+            AppWindowEvent::MouseUp { x, y, button: 0, .. } => {
                 let update = self.chrome_state.on_pointer_up(&self.chrome_layout.traffic_lights, x, y);
-                self.chrome_anim.sync_targets(&self.chrome_state);
+                self.marbles_change();
                 match update.action {
                     Some(ChromeAction::Close) => return self.close(window),
                     Some(ChromeAction::Minimize) => window.minimize(),
                     Some(ChromeAction::ToggleMaximize) => self.view.zoom_window(),
                     None => {}
                 }
-                self.view.let_go(x, y, mods.alt);
+                self.view.let_go(x, y);
                 self.view.point(Some((x, y)));
             }
             AppWindowEvent::FocusChanged(focused) => {
-                self.focused = focused;
                 if focused {
                     self.view.came_back();
                 } else {
                     self.view.keep_comment();
                 }
                 self.chrome_state.on_focus_changed(focused);
-                self.chrome_anim.sync_targets(&self.chrome_state);
+                self.marbles_change();
             }
             AppWindowEvent::AnimationTick => {
                 let now = Instant::now();
@@ -341,8 +356,10 @@ impl AppWindowHandler for InfoWindow {
                 self.last_tick = now;
                 // A little ago, but never before what was already shown.
                 self.view.now = window.refreshed_at().max(before);
-                self.view.scroller.step(dt);
-                self.view.buttons.step(now);
+                self.view.tick(now, dt);
+                if self.chrome_anim.is_animating() {
+                    self.touch_marbles();
+                }
                 self.chrome_anim.step(dt);
             }
             AppWindowEvent::FilesOver(at) => self.view.files_over(at),
@@ -368,17 +385,19 @@ impl AppWindowHandler for InfoWindow {
                 }
                 self.view.size = size;
                 self.chrome_layout = marbles(size, dpi_scale);
+                if scale != dpi_scale {
+                    // There it goes back to being as tall as what it says.
+                    self.view.scale_changed();
+                }
                 self.view.lay_out(true);
                 if scale == dpi_scale {
                     self.view.held_at(size.1 as f32);
-                } else {
-                    // On another display it goes back to being as tall as what it says.
-                    self.view.held = view::Held::Free;
                 }
             }
             AppWindowEvent::SystemThemeChanged(dark) => {
                 self.os_dark = dark;
                 self.view.painter.tokens = ThemeTokens::from_appearance(&self.view.painter.appearance, dark);
+                self.view.dress_anew();
                 window.set_dark_mode(self.view.painter.appearance.interface.dark(dark));
             }
             AppWindowEvent::SystemMotionChanged(reduced) => {
@@ -389,7 +408,7 @@ impl AppWindowHandler for InfoWindow {
             AppWindowEvent::CloseRequested => return self.close(window),
             // Windows asks for it at each new height, and the next frame is on its way.
             AppWindowEvent::PaintRequested if self.grows => return,
-            AppWindowEvent::PaintRequested => {}
+            AppWindowEvent::PaintRequested => self.view.touch_all(),
             _ => return,
         }
         if !ticks {
@@ -399,12 +418,21 @@ impl AppWindowHandler for InfoWindow {
     }
 
     /// Two presses on the title bar are the green Marble, as on the Mac. Windows does nothing with
-    /// them where a window cannot be maximized.
+    /// them where a window cannot be maximized. One is outside of whatever is being written.
     fn raw_message(&mut self, window: &mut MakoAppWindow, msg: u32, on: usize, _at: isize) -> Option<isize> {
-        if msg != WM_NCLBUTTONDBLCLK || on != HTCAPTION as usize {
+        if on != HTCAPTION as usize || !matches!(msg, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK) {
             return None;
         }
-        self.view.now = Instant::now();
+        self.view.now = Instant::now().max(self.view.now);
+        if msg == WM_NCLBUTTONDOWN {
+            if self.view.marks.focused.is_some() {
+                self.view.focus(None, false);
+                self.view.lay_out(false);
+                self.draw(window);
+            }
+            // Windows goes on to move the window.
+            return None;
+        }
         self.view.zoom_window();
         self.draw(window);
         Some(0)
@@ -414,19 +442,23 @@ impl AppWindowHandler for InfoWindow {
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
         let ask = self.view.ask.take()?;
         window.release_pointer();
-        let deed = match ask {
-            Ask::Tags => Deed::Tags,
-            Ask::Programs => Deed::Programs,
-            Ask::Privilege(n) => Deed::Choose(n),
-            Ask::People => Deed::Add,
-            Ask::Rights | Ask::Extension(_) | Ask::Apply => Deed::Rights,
-            Ask::Words { of, .. } => of,
-        };
-        let at = self.view.rect_of(deed).unwrap_or_default();
-        // A text's menu is where the pointer is, as the Finder's own are.
+        let rect = |deed: Deed| self.view.rect_of(deed).unwrap_or_default();
+        let end = whole(12.0, self.view.painter.scale);
+        // Under what opens it, and that of a text where the pointer is, as the Finder's own are.
         let (at, placement) = match ask {
-            Ask::Words { at: (x, y), .. } => ((x, y), AnchorPlacement::Above),
-            _ => ((at.x, at.bottom()), AnchorPlacement::Below),
+            Ask::Words { at, .. } | Ask::Told { at, .. } => (at, AnchorPlacement::Above),
+            Ask::Privilege(n) => {
+                let row = rect(Deed::Person(n));
+                ((row.right() - end, row.bottom() - end * 0.5), AnchorPlacement::BelowRight)
+            }
+            Ask::People => {
+                let row = rect(Deed::Add);
+                ((row.x + end, row.bottom() - end * 0.5), AnchorPlacement::BelowLeft)
+            }
+            Ask::Rights | Ask::Extension(_) | Ask::Apply => {
+                let more = rect(Deed::Rights);
+                ((more.right(), more.bottom()), AnchorPlacement::BelowRight)
+            }
         };
         let (entries, question) = (self.view.menu(&ask), self.view.question(&ask));
         let anchor = window.client_to_screen(at.0, at.1);
@@ -532,7 +564,7 @@ pub fn run(args: &[OsString]) -> bool {
     let disk = paths.first().filter(|path| paths.len() == 1 && path.parent().is_none());
     let disk = disk.and_then(|path| drives.into_iter().find(|drive| drive.root_path == **path));
     let entries = match &disk {
-        Some(disk) => vec![FileEntry::from_drive(disk)],
+        Some(disk) => vec![entry_of_disk(disk)],
         None => paths.iter().map(|path| entry_of(path)).collect(),
     };
     let config = crate::settings::dock_config_path();
@@ -546,12 +578,13 @@ pub fn run(args: &[OsString]) -> bool {
     info.place = place;
     info.refresh(&tags);
     View::measure_files(&mut info);
+    info.reading = info.only().is_some() && info.disk.is_none();
 
     let monitor = monitor_metrics_near(near);
     let (work, scale) = (monitor.work_area, monitor.dpi_scale);
     let (tell, found) = channel();
     let teller = Teller { tell, window: Arc::default() };
-    teller.look(&info, picture_side(scale));
+    teller.look(&info, scale);
     let width = (WIDTH * scale).round() as i32;
     let step = (std::process::id() % 8) as i32 * (22.0 * scale) as i32;
     let window = MakoAppWindow::create(&AppWindowConfig {
@@ -587,7 +620,6 @@ pub fn run(args: &[OsString]) -> bool {
         os_dark,
         last_tick: Instant::now(),
         found,
-        focused: true,
         title,
         grows: false,
         closing: false,

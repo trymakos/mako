@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use shell_core::IconBitmap;
+use shell_ports::FileIconPort;
 use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, IWICImagingFactory,
@@ -39,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Result as WinResult, w};
 
 use super::keep_alive::ShellHold;
+use crate::finder_fs::Win32FileIconProvider;
 use crate::ole_drag::{OleInitGuard, build_shell_data_object};
 
 fn wide(path: &Path) -> HSTRING {
@@ -106,7 +108,7 @@ pub(crate) fn open_asked(path: &Path) {
 /// Opens a folder in Mako's Finder when `use_finder` is enabled, otherwise directly in Windows
 /// File Explorer (and falls back to Explorer if `mako-finder.exe` cannot be launched). It waits for
 /// the Finder: not for the thread of a window, unless that window goes with it.
-pub(super) fn open_folder(path: &Path, use_finder: bool) {
+pub(crate) fn open_folder(path: &Path, use_finder: bool) {
     if !use_finder {
         crate::default_apps::open_folder_in_explorer(path);
         return;
@@ -238,7 +240,9 @@ pub(crate) fn program_icon(path: &Path, name: &str, size: u32) -> Option<IconBit
         text.filter(|text| !text.is_empty())?
     };
     if !place.starts_with('@') {
-        return crate::icons::icon_in_file(&place, index, size);
+        // One that has none of its own looks as it does in a folder.
+        let shown = || Win32FileIconProvider::new().get_path_icon(Path::new(&place), size);
+        return crate::icons::icon_in_file(&place, index, size).or_else(shown);
     }
     // An app of the Store's names a picture among its resources.
     let mut file = [0u16; 512];
@@ -332,6 +336,60 @@ pub(super) fn picture_size(path: &Path) -> Option<(u32, u32)> {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&raw mut width, &raw mut height).ok()?;
         Some((width, height))
+    }
+}
+
+/// What the colours of a picture are made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Colours {
+    Rgb,
+    Gray,
+    Cmyk,
+}
+
+impl Colours {
+    pub(crate) fn told(self) -> &'static str {
+        match self {
+            Self::Rgb => "RGB",
+            Self::Gray => shell_core::i18n::finder_strings().info_gray,
+            Self::Cmyk => "CMYK",
+        }
+    }
+}
+
+/// What the colours of the picture `path` are made of, and whether it may be seen through.
+pub(crate) fn picture_colours(path: &Path) -> Option<(Colours, bool)> {
+    use windows::Win32::Graphics::Imaging::{
+        GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat40bppCMYKAlpha, GUID_WICPixelFormat64bppCMYK,
+        GUID_WICPixelFormat80bppCMYKAlpha, IWICPixelFormatInfo2, WICPixelFormatNumericRepresentationIndexed,
+    };
+    // SAFETY: The imaging objects are used on this COM thread only.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromFilename(&wide(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let format = frame.GetPixelFormat().ok()?;
+        let of: IWICPixelFormatInfo2 = factory.CreateComponentInfo(&raw const format).ok()?.cast().ok()?;
+        if of.GetNumericRepresentation().ok()? == WICPixelFormatNumericRepresentationIndexed {
+            let palette = factory.CreatePalette().ok()?;
+            frame.CopyPalette(&palette).ok()?;
+            return Some((Colours::Rgb, palette.HasAlpha().ok()?.as_bool()));
+        }
+        let inks = [
+            GUID_WICPixelFormat32bppCMYK,
+            GUID_WICPixelFormat40bppCMYKAlpha,
+            GUID_WICPixelFormat64bppCMYK,
+            GUID_WICPixelFormat80bppCMYKAlpha,
+        ];
+        let colours = match of.GetChannelCount().ok()? {
+            _ if inks.contains(&format) => Colours::Cmyk,
+            1 => Colours::Gray,
+            _ => Colours::Rgb,
+        };
+        Some((colours, of.SupportsTransparency().ok()?.as_bool()))
     }
 }
 

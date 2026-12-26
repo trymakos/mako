@@ -41,6 +41,11 @@ calendar::tests::an_editors_buttons_repaint_only_their_card_and_match_a_whole_fr
 calendar::tests::an_editors_card_fades_in_growing_a_touch_fades_out_and_stops
 calendar::tests::every_card_is_carried_over_the_window_with_live_glass_and_stays_where_it_is_put
 
+[shell/platform-windows/src/file_info shell/platform-windows/src/file_info.rs shell/platform-windows/src/ui_text.rs crates/mako-ui]
+file_info::tests::a_page_on_its_way_is_the_one_that_is_there_at_the_end
+file_info::tests::another_tab_takes_the_window_to_its_height_and_then_nothing_moves
+file_info::tests::only_what_changes_is_painted_and_it_is_as_if_all_of_it_was
+
 [shell/platform-windows/src/dwm_capture.rs shell/platform-windows/src/dock_capture.rs shell/platform-windows/src/dock_glass shell/platform-windows/src/menu_glass shell/platform-windows/src/glass_ shell/platform-windows/src/gpu.rs shell/platform-windows/src/window.rs]
 dwm_capture::tests::a_change_that_finds_its_crop_taken_reaches_the_glass_once_it_is_free
 dwm_capture::tests::an_app_that_comes_up_late_never_leaves_the_one_before_in_the_glass
