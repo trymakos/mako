@@ -20,6 +20,8 @@ mod capture;
 pub(crate) mod gaps;
 mod glass_feed;
 mod hooks;
+#[cfg(test)]
+pub(crate) use hooks::is_eligible_anim_window;
 mod launch;
 pub(crate) mod opening;
 mod renderer;

@@ -558,7 +558,7 @@ impl KnownWindowRegistry {
 /// Eligibility check matching Mako Dock rules while ALSO allowing UWP `ApplicationFrameWindow`
 /// apps (Calculator, Windows Settings, Photos) to receive Genie & Scale transitions.
 pub(crate) fn is_eligible_anim_window(hwnd: HWND, shell_pid: u32) -> bool {
-    if hwnd.is_invalid() {
+    if hwnd.is_invalid() || crate::file_dialogs::is_answered(hwnd) {
         return false;
     }
     // SAFETY: Standard read-only window property queries.

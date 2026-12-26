@@ -48,6 +48,7 @@ pub mod disks;
 pub mod trash;
 #[cfg(windows)]
 pub mod file_dialogs;
+#[cfg(windows)]
 pub mod file_info;
 #[cfg(windows)]
 pub mod quick_actions;
@@ -327,7 +328,7 @@ pub use menu_bar_window::{
 #[cfg(windows)]
 pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
-pub use msg_wait::{end_process_after, join_answering_messages, wait_answering_messages};
+pub use msg_wait::{end_process, end_process_after, join_answering_messages, wait_answering_messages};
 #[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]

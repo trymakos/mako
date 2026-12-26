@@ -1933,7 +1933,7 @@ pub(crate) fn open_apps() -> Vec<AppExe> {
         .collect()
 }
 
-fn top_level_windows() -> Vec<HWND> {
+pub(crate) fn top_level_windows() -> Vec<HWND> {
     unsafe extern "system" fn add(hwnd: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the vector below, alive for the whole enumeration.
         unsafe { (*(found.0 as *mut Vec<HWND>)).push(hwnd) };

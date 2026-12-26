@@ -1490,7 +1490,7 @@ fn inspect_window_cached(
 ) -> Option<WindowInfo> {
     // SAFETY: Read-only queries against a live enumerated top-level HWND.
     let is_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    if !is_visible {
+    if !is_visible || crate::file_dialogs::is_answered(hwnd) {
         return None;
     }
 

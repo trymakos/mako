@@ -80,7 +80,7 @@ pub(crate) fn run_verb(path: &Path, verb: PCWSTR) -> bool {
 }
 
 /// Opens a file with the program it is opened with.
-pub(super) fn open(path: &Path) {
+pub(crate) fn open(path: &Path) {
     run_verb(path, PCWSTR::null());
 }
 

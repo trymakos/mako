@@ -31,13 +31,15 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, TerminateProcess, WaitForSingleObject,
 };
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Accessibility::{
+    HWINEVENTHOOK, NotifyWinEvent, SetWinEventHook, UnhookWinEvent,
+};
 use windows::Win32::UI::Controls::TDM_CLICK_BUTTON;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_CREATE, EnumWindows, GA_ROOT, GW_OWNER, GetAncestor,
+    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EnumWindows, GA_ROOT, GW_OWNER, GetAncestor,
     GetForegroundWindow, GetMessageW, GetWindow, IDYES, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW,
-    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 use windows::core::BOOL;
 
@@ -61,9 +63,12 @@ const GOES_WITHIN: Duration = Duration::from_secs(3);
 /// How often the dialog is looked at while the Finder is open: whether the app closed it, or was
 /// clicked and brought it forward.
 const LOOKS_EVERY: Duration = Duration::from_millis(100);
+/// The same until the Finder's window is there: it has its place before it is done growing in.
+const OPENS_EVERY: Duration = Duration::from_millis(15);
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
-/// The dialogs that are clear now.
+/// The dialogs that are clear now. Never held while another program is asked something: the rest of
+/// Mako looks here for every window it hears of.
 static CLEAR: Mutex<Vec<Clear>> = Mutex::new(Vec::new());
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -74,11 +79,19 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy)]
 struct Clear {
     hwnd: isize,
-    style: isize,
+    /// `None` until it is clear.
+    style: Option<isize>,
     /// The dialog it asks something over. `None` for a dialog itself.
     over: Option<isize>,
     /// The user already said, in the Finder, to save over the file that is there.
     saves_over: bool,
+}
+
+/// Whether `window` is one of Windows' dialogs that the Finder is there for. Nobody sees it, so to
+/// the rest of Mako it is no window: no Marbles go on it, nothing animates it, and no list has it.
+pub(crate) fn is_answered(window: HWND) -> bool {
+    let raw = window.0 as isize;
+    lock(&CLEAR).iter().any(|clear| clear.hwnd == raw)
 }
 
 /// From now on the Finder takes the place of Windows' dialogs, or no longer does. One that is open
@@ -95,8 +108,23 @@ pub fn follow(on: bool) {
 /// Mako goes: whatever it has clear is seen again.
 pub fn end() {
     follow(false);
-    for clear in lock(&CLEAR).drain(..) {
-        show_clear(HWND(clear.hwnd as *mut c_void), clear.style);
+    let clear = std::mem::take(&mut *lock(&CLEAR));
+    clear.into_iter().for_each(show_again);
+}
+
+/// The window is seen again, and those who follow windows hear of it as of one that just showed.
+fn show_again(clear: Clear) {
+    let hwnd = HWND(clear.hwnd as *mut c_void);
+    // SAFETY: A plain query, where a stale HWND is no window, and an event with no pointer in it.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            if let Some(style) = clear.style {
+                show_clear(hwnd, style);
+            }
+            if IsWindowVisible(hwnd).as_bool() {
+                NotifyWinEvent(EVENT_OBJECT_SHOW, hwnd, OBJID_WINDOW.0, CHILDID_SELF as i32);
+            }
+        }
     }
 }
 
@@ -200,10 +228,9 @@ fn take(dialog: HWND) {
         return;
     }
     // One that already is see-through, or of a program with more rights than Mako has.
-    let Some(style) = hide_clear(dialog) else {
+    if !take_away(dialog, None) {
         return;
-    };
-    lock(&CLEAR).push(Clear { hwnd: raw, style, over: None, saves_over: false });
+    }
     let unseen = Unseen(raw);
     let _ = std::thread::Builder::new()
         .name("mako-file-dialog".into())
@@ -214,13 +241,29 @@ fn take(dialog: HWND) {
 fn hide_question(question: HWND) {
     // SAFETY: A plain query of a window.
     let owner = unsafe { GetWindow(question, GW_OWNER) }.map_or(0, |owner| owner.0 as isize);
-    let mut clear = lock(&CLEAR);
-    if clear.iter().any(|dialog| dialog.hwnd == owner && dialog.saves_over)
-        && let Some(style) = hide_clear(question)
-    {
-        let hwnd = question.0 as isize;
-        clear.push(Clear { hwnd, style, over: Some(owner), saves_over: false });
+    let was_asked = lock(&CLEAR).iter().any(|dialog| dialog.hwnd == owner && dialog.saves_over);
+    if was_asked {
+        take_away(question, Some(owner));
     }
+}
+
+/// Makes `window` clear. It is in the list before it is clear: the program it is of goes on
+/// meanwhile, and could show it to the rest of Mako in between.
+fn take_away(window: HWND, over: Option<isize>) -> bool {
+    let hwnd = window.0 as isize;
+    lock(&CLEAR).push(Clear { hwnd, style: None, over, saves_over: false });
+    let style = hide_clear(window);
+    let mut clear = lock(&CLEAR);
+    if style.is_some() {
+        if let Some(taken) = clear.iter_mut().find(|clear| clear.hwnd == hwnd) {
+            taken.style = style;
+        }
+        return true;
+    }
+    let refused: Vec<Clear> = clear.extract_if(.., |clear| clear.hwnd == hwnd).collect();
+    drop(clear);
+    refused.into_iter().for_each(show_again);
+    false
 }
 
 /// A dialog nobody sees, and what it asks over itself: they show again when this goes, unless they
@@ -229,15 +272,9 @@ struct Unseen(isize);
 
 impl Drop for Unseen {
     fn drop(&mut self) {
-        lock(&CLEAR).retain(|clear| {
-            let mine = clear.hwnd == self.0 || clear.over == Some(self.0);
-            let hwnd = HWND(clear.hwnd as *mut c_void);
-            // SAFETY: A plain query; a stale HWND is no window.
-            if mine && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-                show_clear(hwnd, clear.style);
-            }
-            !mine
-        });
+        let is_mine = |clear: &Clear| clear.hwnd == self.0 || clear.over == Some(self.0);
+        let mine: Vec<Clear> = lock(&CLEAR).extract_if(.., |clear| is_mine(clear)).collect();
+        mine.into_iter().for_each(show_again);
     }
 }
 
@@ -306,6 +343,31 @@ fn understood(window: HWND) -> Option<Dialog> {
     }
 }
 
+/// Where the Finder's window goes among the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Before all, with the focus: Windows' dialog has it, or was about to.
+    Front,
+    /// Where Windows' dialog is, just over the app that asked. Windows puts the window of a program
+    /// that may not take the focus under that app, so it would open and be seen no more.
+    OverTheApp,
+    AsItIs,
+}
+
+/// Where the Finder goes as it opens (`is_new`), and each time the app is clicked: Windows then
+/// brings its dialog forward, which nobody sees.
+fn place_of(finder: HWND, front: HWND, dialog: HWND, owner: HWND, is_new: bool) -> Place {
+    if finder == front {
+        Place::AsItIs
+    } else if front == dialog || (is_new && (front == owner || front.is_invalid())) {
+        Place::Front
+    } else if is_new {
+        Place::OverTheApp
+    } else {
+        Place::AsItIs
+    }
+}
+
 /// Opens the Finder over the window that asked, and waits for what is chosen in it.
 fn ask_the_finder(window: HWND, dialog: &Dialog) -> Option<Outcome> {
     let exe = crate::default_apps::finder_exe_path()?;
@@ -319,8 +381,9 @@ fn ask_the_finder(window: HWND, dialog: &Dialog) -> Option<Outcome> {
     let picker = Picker::start(&exe, &exchange.args())?;
     let mut shown: Option<HWND> = None;
     loop {
+        let every = if shown.is_none() { OPENS_EVERY } else { LOOKS_EVERY };
         // SAFETY: The handle is owned by `picker`, which outlives the wait.
-        let ended = unsafe { WaitForSingleObject(picker.handle(), LOOKS_EVERY.as_millis() as u32) };
+        let ended = unsafe { WaitForSingleObject(picker.handle(), every.as_millis() as u32) };
         if ended == WAIT_OBJECT_0 {
             break;
         }
@@ -332,15 +395,30 @@ fn ask_the_finder(window: HWND, dialog: &Dialog) -> Option<Outcome> {
         }
         // SAFETY: A plain query.
         let front = unsafe { GetForegroundWindow() };
-        // As it opens, and each time the app is clicked: Windows then brings its dialog forward,
-        // which nobody sees.
+        // Its window goes a moment after it answered, and what is left of it may take seconds to end:
+        // the app does not wait for that.
+        // SAFETY: A plain query.
+        if shown.is_some_and(|finder| !unsafe { IsWindow(Some(finder)) }.as_bool()) {
+            if exchange.answer().is_some() {
+                break;
+            }
+            continue;
+        }
         let is_new = shown.is_none();
         shown = shown.or_else(|| window_of(picker.id()));
-        if let Some(finder) = shown
-            && finder != front
-            && (front == window || (is_new && (front == owner || front.is_invalid())))
-        {
-            bring_window_forward(WindowId(finder.0 as u64));
+        let Some(finder) = shown else {
+            continue;
+        };
+        match place_of(finder, front, window, owner, is_new) {
+            Place::Front => {
+                bring_window_forward(WindowId(finder.0 as u64));
+            }
+            Place::OverTheApp => {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                // SAFETY: Moves a window among the others, and leaves the focus where it is.
+                let _ = unsafe { SetWindowPos(finder, Some(window), 0, 0, 0, 0, flags) };
+            }
+            Place::AsItIs => {}
         }
     }
     let result = exchange.answer()?;

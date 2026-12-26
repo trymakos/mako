@@ -376,6 +376,7 @@ fn windows_on(hmon: HMONITOR, except: HWND) -> Vec<ScreenRect> {
         };
         if wanted
             && !is_cloaked(hwnd)
+            && !crate::file_dialogs::is_answered(hwnd)
             && let Some((_, seen)) = window_rects(hwnd)
         {
             search.found.push(seen);

@@ -138,7 +138,7 @@ pub(crate) fn floats_over_apps(raw: isize) -> bool {
 pub(crate) fn is_app_window(hwnd: HWND) -> bool {
     // SAFETY: Plain reads.
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || crate::file_dialogs::is_answered(hwnd) {
             return false;
         }
         if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {

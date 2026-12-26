@@ -28,7 +28,7 @@ mod windows_finder {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
     use finder_core::{
@@ -55,7 +55,7 @@ mod windows_finder {
         FinderBarMenu, FinderIpcServer, FinderMenuFrom, FinderMenuSpec, FinderQuestion, FinderShellWindow,
         FinderWakeHandle, FinderWindow, FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
-        allow_foreground_handoff, chosen_dock_config, dialog_rect,
+        allow_foreground_handoff, chosen_dock_config, dialog_rect, end_process, join_answering_messages,
         Win32Filesystem, Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2,
         finder_vk, local_utc_offset_secs, primary_monitor_metrics, system_ui_language,
         windows_apps_use_dark_theme,
@@ -800,6 +800,8 @@ mod windows_finder {
         Ok(done)
     }
 
+    /// How long a Finder that was closed stays for what Windows asks about the last thing it opened.
+    const OPENS_WITHIN: Duration = Duration::from_secs(600);
     const FS_WORKER_COUNT: usize = 3;
     const STREAM_CHUNK_SIZE: usize = 256;
     /// The pixels across of the pictures of files, whatever the view: 128 stays crisp in all.
@@ -1824,6 +1826,8 @@ mod windows_finder {
         wallpaper: WallpaperProbe,
         /// Where the answer of a picker goes, until it is there.
         picker_result: Option<PathBuf>,
+        /// What Windows was asked to open and has not yet.
+        opening: Vec<std::thread::JoinHandle<()>>,
         player: FilmPlayer,
         /// The film that plays, and where.
         film: Option<PlayingFilm>,
@@ -1960,6 +1964,17 @@ mod windows_finder {
                         );
                     });
             }
+        }
+
+        /// Has Windows open something, on a thread of its own: while it asks whether to run a
+        /// program, this window goes on answering.
+        fn launch(&mut self, deed: impl FnOnce() + Send + 'static) {
+            allow_foreground_handoff();
+            self.opening.retain(|open| !open.is_finished());
+            let open = std::thread::Builder::new()
+                .name("mako-finder-open".to_string())
+                .spawn(deed);
+            self.opening.extend(open);
         }
 
         /// Has a thread ask Windows for something that may take its time, and hears from it.
@@ -2393,9 +2408,7 @@ mod windows_finder {
                             Err(why) => WorkerMsg::Failed(why),
                         })
                     }),
-                    FinderEffect::OpenPath(path) => {
-                        let _ = self.fs.open_item(&path);
-                    }
+                    FinderEffect::OpenPath(path) => self.launch(move || shell_files::open(&path)),
                     FinderEffect::CreateFolder { parent } => {
                         let _ = self.fs_tx.send(FsJob::CreateFolder { parent });
                     }
@@ -2656,10 +2669,10 @@ mod windows_finder {
                         self.queue_context_menu(window, kind, window_x, window_y);
                     }
                     FinderEffect::OpenInTerminal(dir) => {
-                        let _ = self.fs.open_in_terminal(&dir);
+                        self.launch(move || drop(Win32Filesystem.open_in_terminal(&dir)));
                     }
                     FinderEffect::RevealInExplorer(path) => {
-                        let _ = self.fs.reveal_in_os_explorer(&path);
+                        self.launch(move || drop(Win32Filesystem.reveal_in_os_explorer(&path)));
                     }
                     FinderEffect::GetInfo { paths, together } => file_info::show(&paths, together, Some(window.window_rect())),
                     FinderEffect::StartExternalDrag { paths, copy_mode } => {
@@ -3976,7 +3989,7 @@ mod windows_finder {
         } else {
             "Local\\MakoFinder_SingleInstance_v1".to_string()
         };
-        let _instance_guard = match SingleInstanceGuard::acquire_named(&instance) {
+        let instance_guard = match SingleInstanceGuard::acquire_named(&instance) {
             Ok(guard) => guard,
             Err(PortError::AlreadyRunning) => {
                 allow_foreground_handoff();
@@ -4109,7 +4122,7 @@ mod windows_finder {
         let shell_window = (!is_alone)
             .then(|| window.register_shell_window(initial_location.as_dir_path(), ipc_tx.clone()))
             .flatten();
-        let _ipc_server = (!is_alone).then(|| FinderIpcServer::start(ipc_tx, wake)).flatten();
+        let ipc_server = (!is_alone).then(|| FinderIpcServer::start(ipc_tx, wake)).flatten();
         let (fs_tx, fs_rx) = mpsc::channel();
         let icon_queue = IconJobQueue::new();
         let active_load_gen = Arc::new(AtomicU64::new(1));
@@ -4192,6 +4205,7 @@ mod windows_finder {
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
             picker_result: cli.picker_result,
+            opening: Vec::new(),
             player: {
                 let wake = coalesced_wake.clone();
                 FilmPlayer::new(move || wake.wake())
@@ -4212,7 +4226,21 @@ mod windows_finder {
         window.run_event_loop(&mut app);
         app.flush_layout_perf();
         perf::flush();
-        Ok(())
+        let opening = std::mem::take(&mut app.opening);
+        drop(app);
+        // From here on this is no longer the Finder: the next one opens a window of its own,
+        // however long this one takes to go.
+        drop(ipc_server);
+        drop(instance_guard);
+        drop(window);
+        // What was opened last still opens, and what Windows asks about it stays to be answered.
+        // Nobody waits for that when files were being chosen: the answer is written.
+        for open in opening.into_iter().filter(|_| !is_picker) {
+            join_answering_messages(open, Instant::now() + OPENS_WITHIN);
+        }
+        // All is saved and the window gone. The rest, folders still being read among it, can take
+        // seconds, and there is nothing in it to wait for.
+        end_process()
     }
 
     #[cfg(test)]

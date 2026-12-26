@@ -184,15 +184,21 @@ impl Dialog {
         .is_ok()
     }
 
-    /// Whether it is gone before `within`; `meanwhile` is called until then.
+    /// Whether it is gone before `within`; `meanwhile` is called for as long as it shows. One that
+    /// only hid is waited for too: its style is not given back while Windows still has a picture of
+    /// it to fade out.
     pub fn goes(&self, within: Duration, mut meanwhile: impl FnMut()) -> bool {
         let deadline = Instant::now() + within;
         // SAFETY: Read-only state queries; a stale HWND is neither.
-        while unsafe { IsWindow(Some(self.window)).as_bool() && IsWindowVisible(self.window).as_bool() } {
+        while unsafe { IsWindow(Some(self.window)) }.as_bool() {
+            // SAFETY: As above.
+            let shows = unsafe { IsWindowVisible(self.window) }.as_bool();
             if Instant::now() >= deadline {
-                return false;
+                return !shows;
             }
-            meanwhile();
+            if shows {
+                meanwhile();
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         true

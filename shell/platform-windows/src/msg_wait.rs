@@ -124,11 +124,18 @@ pub fn end_process_after(after: Duration) {
         .name("mako-exit-guard".to_string())
         .spawn(move || {
             std::thread::sleep(after);
-            // SAFETY: Ends this process, as a crash would.
-            unsafe {
-                let _ = TerminateProcess(GetCurrentProcess(), 0);
-            }
+            end_process();
         });
+}
+
+/// Ends the process here and now, with all that still runs in it. For when what it had to keep is
+/// kept and its windows are gone: the libraries it uses are not asked to put themselves away.
+pub fn end_process() -> ! {
+    // SAFETY: Ends this process, as a crash would.
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::abort()
 }
 
 #[cfg(test)]
