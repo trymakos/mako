@@ -1317,6 +1317,7 @@ pub const FINDER: FinderStrings = FinderStrings {
     label_right: "À droite",
     show_item_info: "Afficher les infos sur l’élément",
     calculate_all_sizes: "Calculer toutes les tailles",
+    use_as_defaults: "Utiliser comme réglages par défaut",
     recent_folders: "Dossiers récents",
     clear_menu: "Effacer le menu",
     connect_to_server: "Se connecter au serveur…",

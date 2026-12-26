@@ -1252,6 +1252,26 @@ impl FinderModel {
         }
     }
 
+    /// The view of the folder on show: each has its own.
+    pub fn view_mode(&self) -> ViewMode {
+        self.config.view_for_location(&self.active_tab().location)
+    }
+
+    /// How large the files of the folder on show are, 1 as they come.
+    pub fn zoom(&self) -> f32 {
+        self.config.zoom_for_location(&self.active_tab().location)
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        let location = self.active_tab().location.clone();
+        self.config.set_zoom_for_location(&location, zoom);
+    }
+
+    /// The columns after the name of the folder on show.
+    pub fn list_columns(&self) -> Vec<SortColumn> {
+        self.config.columns_for_location(&self.active_tab().location)
+    }
+
     /// Groups the active tab as its folder is grouped. Whether anything changed place.
     pub fn sync_grouping(&mut self) -> bool {
         let by = self.config.group_for_location(&self.active_tab().location);
@@ -1285,8 +1305,10 @@ impl FinderModel {
         true
     }
 
+    /// Shows the folder on show, and no other, in `mode`.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        self.config.view_mode = mode;
+        let location = self.active_tab().location.clone();
+        self.config.set_view_for_location(&location, mode);
         if mode == ViewMode::Columns {
             let tab = self.active_tab_mut();
             if tab.miller_columns.is_empty()

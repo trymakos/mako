@@ -18,6 +18,18 @@ pub struct FolderSortPref {
     pub order: SortOrder,
 }
 
+/// How a folder alone is shown. What was never changed in it goes as everywhere.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FolderView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ViewMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    /// The columns of the list after the name, in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<SortColumn>>,
+}
+
 /// Persistent user configuration for Mako Finder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinderConfig {
@@ -25,6 +37,8 @@ pub struct FinderConfig {
     pub version: u32,
     #[serde(default)]
     pub theme: FinderThemeMode,
+    /// How a folder is shown when nothing else was chosen for it, as are the order, the size and
+    /// the columns below.
     #[serde(default)]
     pub view_mode: ViewMode,
     #[serde(default)]
@@ -63,6 +77,9 @@ pub struct FinderConfig {
     /// What each folder is grouped by, by the key of `folder_sorts`.
     #[serde(default)]
     pub folder_groups: HashMap<String, GroupBy>,
+    /// How each folder is shown, by the key of `folder_sorts`.
+    #[serde(default)]
+    pub folder_views: HashMap<String, FolderView>,
     /// The columns of the list after the name, in order.
     #[serde(default = "default_list_columns")]
     pub list_columns: Vec<SortColumn>,
@@ -112,6 +129,8 @@ pub struct SavedSearch {
 
 /// The most folders *Recent Folders* remembers, as on the Mac.
 const RECENT_FOLDERS: usize = 10;
+/// How many folders each list of what was chosen for one alone has at most.
+const FOLDERS_KEPT: usize = 4096;
 
 pub const TEXT_SIZES: [u8; 7] = [10, 11, 12, 13, 14, 15, 16];
 
@@ -190,6 +209,7 @@ impl Default for FinderConfig {
             group_by: GroupBy::None,
             last_group_by: default_last_group_by(),
             folder_groups: HashMap::new(),
+            folder_views: HashMap::new(),
             list_columns: default_list_columns(),
             tags_column_width: default_tags_column_width(),
             show_status_bar: true,
@@ -246,12 +266,11 @@ impl FinderConfig {
         self.tags_column_width = self.tags_column_width.clamp(64.0, 360.0);
         self.text_size = self.text_size.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
         self.grid_spacing = self.grid_spacing.clamp(0.5, 2.0);
-        // Each column once, and the name is always there.
-        let mut seen = vec![SortColumn::Name];
-        self.list_columns.retain(|column| !seen.contains(column) && {
-            seen.push(*column);
-            true
-        });
+        each_column_once(&mut self.list_columns);
+        for view in self.folder_views.values_mut() {
+            view.zoom = view.zoom.map(|zoom| zoom.clamp(0.75, 2.0));
+            view.columns.iter_mut().for_each(each_column_once);
+        }
         self.recent_folders.truncate(RECENT_FOLDERS);
     }
 
@@ -283,16 +302,96 @@ impl FinderConfig {
         }
     }
 
-    /// Shows the column of the list, or takes it out. The name stays.
-    pub fn toggle_list_column(&mut self, column: SortColumn) {
+    /// What was chosen for `location` alone. A search looks as the folder it is made in until it
+    /// is changed itself.
+    fn folder_view(&self, location: &FinderLocation) -> Option<&FolderView> {
+        if self.folder_views.is_empty() {
+            return None;
+        }
+        self.folder_views.get(&Self::location_sort_key(location)).or_else(|| match location {
+            FinderLocation::Search { root, .. } => self.folder_views.get(&folder_key(root)),
+            _ => None,
+        })
+    }
+
+    fn change_folder_view(&mut self, location: &FinderLocation, change: impl FnOnce(&mut FolderView)) {
+        let mut view = self.folder_view(location).cloned().unwrap_or_default();
+        change(&mut view);
+        remember(&mut self.folder_views, Self::location_sort_key(location), view);
+    }
+
+    /// The view `location` is shown in.
+    pub fn view_for_location(&self, location: &FinderLocation) -> ViewMode {
+        self.folder_view(location).and_then(|view| view.mode).unwrap_or(self.view_mode)
+    }
+
+    /// Shows `location`, and no other folder, in `mode` from now on.
+    pub fn set_view_for_location(&mut self, location: &FinderLocation, mode: ViewMode) {
+        self.change_folder_view(location, |view| view.mode = Some(mode));
+    }
+
+    /// How large the files of `location` are, 1 as they come.
+    pub fn zoom_for_location(&self, location: &FinderLocation) -> f32 {
+        self.folder_view(location).and_then(|view| view.zoom).unwrap_or(self.user_zoom_scale)
+    }
+
+    pub fn set_zoom_for_location(&mut self, location: &FinderLocation, zoom: f32) {
+        self.change_folder_view(location, |view| view.zoom = Some(zoom));
+    }
+
+    /// The columns after the name `location` has. One with a date gives way to the date the files
+    /// are sorted by, when that has no column.
+    pub fn columns_for_location(&self, location: &FinderLocation) -> Vec<SortColumn> {
+        let own = self.folder_view(location).and_then(|view| view.columns.as_ref());
+        let mut shown = own.unwrap_or(&self.list_columns).clone();
+        show_the_date(&mut shown, self.sort_for_location(location).0);
+        shown
+    }
+
+    /// Shows the column in `location`, or takes it out. The name stays.
+    pub fn toggle_column_for_location(&mut self, location: &FinderLocation, column: SortColumn) {
         if column == SortColumn::Name {
             return;
         }
-        if let Some(at) = self.list_columns.iter().position(|&shown| shown == column) {
-            self.list_columns.remove(at);
+        let mut shown = self.columns_for_location(location);
+        if let Some(at) = shown.iter().position(|&known| known == column) {
+            shown.remove(at);
         } else {
-            self.list_columns.push(column);
+            shown.push(column);
         }
+        self.change_folder_view(location, |view| view.columns = Some(shown));
+    }
+
+    /// Shows as `location` every folder that nothing was chosen for.
+    pub fn use_as_defaults(&mut self, location: &FinderLocation) {
+        let columns = self.columns_for_location(location);
+        self.view_mode = self.view_for_location(location);
+        self.user_zoom_scale = self.zoom_for_location(location);
+        self.group_by = self.group_for_location(location);
+        (self.sort_column, self.sort_order) = self.sort_for_location(location);
+        self.list_columns = columns;
+    }
+
+    /// Whether `location` is shown as a folder that nothing was chosen for.
+    pub fn is_as_the_defaults(&self, location: &FinderLocation) -> bool {
+        self.view_for_location(location) == self.view_mode
+            && (self.zoom_for_location(location) - self.user_zoom_scale).abs() < 1e-4
+            && self.group_for_location(location) == self.group_by
+            && self.sort_for_location(location) == (self.sort_column, self.sort_order)
+            && self.columns_for_location(location) == self.list_columns
+    }
+
+    /// What was chosen for a folder, and for those in it, goes with it to its new name. Whether
+    /// anything had been.
+    pub fn folders_renamed(&mut self, renamed: &[(PathBuf, PathBuf)]) -> bool {
+        let mut any = false;
+        for (from, to) in renamed {
+            let (from, to) = (folder_key(from), folder_key(to));
+            any |= rename_folder(&mut self.folder_sorts, &from, &to);
+            any |= rename_folder(&mut self.folder_groups, &from, &to);
+            any |= rename_folder(&mut self.folder_views, &from, &to);
+        }
+        any
     }
 
     /// What `location` is grouped by.
@@ -301,14 +400,10 @@ impl FinderConfig {
     }
 
     pub fn set_group_for_location(&mut self, location: &FinderLocation, by: GroupBy) {
-        let key = Self::location_sort_key(location);
-        if self.folder_groups.len() >= 256 && !self.folder_groups.contains_key(&key) {
-            self.folder_groups.clear();
-        }
         if by != GroupBy::None {
             self.last_group_by = by;
         }
-        self.folder_groups.insert(key, by);
+        remember(&mut self.folder_groups, Self::location_sort_key(location), by);
     }
 
     /// Keeps a search in the sidebar.
@@ -332,24 +427,14 @@ impl FinderConfig {
     /// Canonical key used to remember per-folder sort order in `folder_sorts`.
     pub fn location_sort_key(location: &FinderLocation) -> String {
         match location {
-            FinderLocation::Directory(p) => p
-                .to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase(),
+            FinderLocation::Directory(p) => folder_key(p),
             FinderLocation::Recents => "virtual:recents".to_string(),
             FinderLocation::Applications => "virtual:applications".to_string(),
             FinderLocation::ThisPc => "virtual:this_pc".to_string(),
             FinderLocation::Trash => "virtual:trash".to_string(),
             FinderLocation::Nowhere => "virtual:nowhere".to_string(),
             FinderLocation::Tag(color) => format!("virtual:tag:{color:?}").to_ascii_lowercase(),
-            FinderLocation::Search { root, .. } => format!(
-                "virtual:search:{}",
-                root.to_string_lossy()
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_ascii_lowercase()
-            ),
+            FinderLocation::Search { root, .. } => format!("virtual:search:{}", folder_key(root)),
         }
     }
 
@@ -382,28 +467,84 @@ impl FinderConfig {
                 (SortColumn::DateAdded, SortOrder::Desc)
             }
             FinderLocation::Recents => (SortColumn::Modified, SortOrder::Desc),
+            FinderLocation::Search { root, .. } => {
+                self.sort_for_location(&FinderLocation::Directory(root.clone()))
+            }
             _ => (self.sort_column, self.sort_order),
         }
     }
 
-    /// Records a user-selected sort preference for `location` (and updates the global default for
-    /// standard directories while keeping special folders like Downloads/Recents independent).
+    /// Sorts `location`, and no other folder, by `column` from now on. The date it was sorted by
+    /// keeps its column.
     pub fn set_sort_for_location(
         &mut self,
         location: &FinderLocation,
         column: SortColumn,
         order: SortOrder,
     ) {
-        let key = Self::location_sort_key(location);
-        if self.folder_sorts.len() >= 256 && !self.folder_sorts.contains_key(&key) {
-            self.folder_sorts.clear();
+        let shown = self.columns_for_location(location);
+        remember(
+            &mut self.folder_sorts,
+            Self::location_sort_key(location),
+            FolderSortPref { column, order },
+        );
+        if self.columns_for_location(location) != shown {
+            self.change_folder_view(location, |view| {
+                let mut shown = shown;
+                show_the_date(&mut shown, column);
+                view.columns = Some(shown);
+            });
         }
-        self.folder_sorts
-            .insert(key, FolderSortPref { column, order });
-        if !Self::is_recent_first_location(location) {
-            self.sort_column = column;
-            self.sort_order = order;
+    }
+}
+
+/// What a folder goes by in the settings.
+fn folder_key(folder: &Path) -> String {
+    folder.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Keeps `what` for `folder`. When there is no room, one of the others is forgotten.
+fn remember<T>(kept: &mut HashMap<String, T>, folder: String, what: T) {
+    if kept.len() >= FOLDERS_KEPT
+        && !kept.contains_key(&folder)
+        && let Some(other) = kept.keys().next().cloned()
+    {
+        kept.remove(&other);
+    }
+    kept.insert(folder, what);
+}
+
+fn rename_folder<T>(kept: &mut HashMap<String, T>, from: &str, to: &str) -> bool {
+    let is_in_it = |key: &str| {
+        key.strip_prefix(from).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    };
+    let known: Vec<String> = kept.keys().filter(|key| is_in_it(key)).cloned().collect();
+    for key in &known {
+        if let Some(what) = kept.remove(key) {
+            kept.insert(format!("{to}{}", &key[from.len()..]), what);
         }
+    }
+    !known.is_empty()
+}
+
+/// Each column once, without the name, which is always there.
+fn each_column_once(columns: &mut Vec<SortColumn>) {
+    let mut seen = vec![SortColumn::Name];
+    columns.retain(|column| {
+        let is_new = !seen.contains(column);
+        seen.push(*column);
+        is_new
+    });
+}
+
+/// Puts the date the files are sorted by where another is, their own first, when it has no column.
+fn show_the_date(columns: &mut [SortColumn], sorted: SortColumn) {
+    if !sorted.is_date() || columns.contains(&sorted) {
+        return;
+    }
+    let own = columns.iter().position(|&column| column == SortColumn::Modified);
+    if let Some(at) = own.or_else(|| columns.iter().rposition(|column| column.is_date())) {
+        columns[at] = sorted;
     }
 }
 
@@ -442,5 +583,110 @@ mod tests {
         per_dir.set_sort_for_location(&dl, SortColumn::Name, SortOrder::Asc);
         assert_eq!(per_dir.sort_for_location(&dl), (SortColumn::Name, SortOrder::Asc));
         assert_eq!(per_dir.sort_column, SortColumn::Name);
+    }
+
+    fn folder(path: &str) -> FinderLocation {
+        FinderLocation::Directory(PathBuf::from(path))
+    }
+
+    #[test]
+    fn what_is_chosen_for_a_folder_is_for_it_alone() {
+        let (docs, inside, other) = (folder(r"C:\Docs"), folder(r"C:\Docs\Old"), folder(r"C:\Music"));
+        let mut cfg = FinderConfig { view_mode: ViewMode::Columns, ..FinderConfig::default() };
+        let plain = cfg.clone();
+        for mode in ViewMode::ALL {
+            cfg.set_view_for_location(&docs, mode);
+        }
+        cfg.set_view_for_location(&docs, ViewMode::Icons);
+        cfg.set_zoom_for_location(&docs, 1.5);
+        cfg.set_sort_for_location(&docs, SortColumn::Size, SortOrder::Desc);
+        cfg.toggle_column_for_location(&docs, SortColumn::Tags);
+        let kept: FinderConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(kept, cfg);
+        assert_eq!(kept.view_for_location(&folder(r"c:/docs/")), ViewMode::Icons);
+        assert!((kept.zoom_for_location(&docs) - 1.5).abs() < 1e-4);
+        assert!(kept.columns_for_location(&docs).contains(&SortColumn::Tags));
+        for place in [&inside, &other, &FinderLocation::ThisPc] {
+            assert!(kept.is_as_the_defaults(place), "{place:?}");
+            assert_eq!(kept.view_for_location(place), ViewMode::Columns);
+            assert_eq!(kept.sort_for_location(place), plain.sort_for_location(place));
+            assert_eq!(kept.columns_for_location(place), plain.columns_for_location(place));
+        }
+
+        // The others go as it when they are told to, but for one that has its own.
+        cfg.set_view_for_location(&other, ViewMode::Gallery);
+        assert!(!cfg.is_as_the_defaults(&docs));
+        cfg.use_as_defaults(&docs);
+        assert!(cfg.is_as_the_defaults(&docs) && cfg.is_as_the_defaults(&inside));
+        assert_eq!(cfg.view_for_location(&other), ViewMode::Gallery);
+    }
+
+    #[test]
+    fn the_date_a_folder_was_sorted_by_keeps_its_column() {
+        use SortColumn::{DateAdded, LastOpened, Modified, Name};
+        let (downloads, docs) = (folder(r"C:\Users\Someone\Downloads"), folder(r"C:\Docs"));
+        let mut cfg = FinderConfig::default();
+        let dates = |cfg: &FinderConfig, place: &FinderLocation| {
+            let mut shown = cfg.columns_for_location(place);
+            shown.retain(|column| column.is_date());
+            shown
+        };
+        assert_eq!(dates(&cfg, &downloads), [DateAdded]);
+        cfg.set_sort_for_location(&downloads, Name, SortOrder::Asc);
+        assert_eq!(dates(&cfg, &downloads), [DateAdded]);
+
+        for (by, shown) in [(DateAdded, DateAdded), (Name, DateAdded), (LastOpened, LastOpened), (Modified, Modified)] {
+            cfg.set_sort_for_location(&docs, by, SortOrder::Asc);
+            assert_eq!(dates(&cfg, &docs), [shown], "{by:?}");
+        }
+        // Two dates chosen by hand both stay.
+        cfg.toggle_column_for_location(&docs, DateAdded);
+        cfg.set_sort_for_location(&docs, DateAdded, SortOrder::Desc);
+        cfg.set_sort_for_location(&docs, Name, SortOrder::Asc);
+        assert_eq!(dates(&cfg, &docs), [Modified, DateAdded]);
+    }
+
+    #[test]
+    fn a_folder_takes_what_was_chosen_for_it_to_its_new_name() {
+        let mut cfg = FinderConfig::default();
+        for place in [r"C:\Docs", r"C:\Docs\Old", r"C:\Docs2"] {
+            cfg.set_view_for_location(&folder(place), ViewMode::Gallery);
+            cfg.set_sort_for_location(&folder(place), SortColumn::Kind, SortOrder::Desc);
+        }
+        assert!(cfg.folders_renamed(&[(PathBuf::from(r"C:\Docs"), PathBuf::from(r"C:\Papers"))]));
+        for place in [r"C:\Papers", r"C:\Papers\Old", r"C:\Docs2"] {
+            assert_eq!(cfg.view_for_location(&folder(place)), ViewMode::Gallery, "{place}");
+            assert_eq!(cfg.sort_for_location(&folder(place)).0, SortColumn::Kind, "{place}");
+        }
+        assert!(cfg.is_as_the_defaults(&folder(r"C:\Docs")));
+        assert!(!cfg.folders_renamed(&[(PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt"))]));
+    }
+
+    #[test]
+    fn a_search_looks_as_the_folder_it_is_made_in() {
+        let docs = folder(r"C:\Docs");
+        let search = FinderLocation::Search {
+            root: PathBuf::from(r"C:\Docs"),
+            query: "plan".to_string(),
+            filter: SearchFilter::default(),
+        };
+        let mut cfg = FinderConfig::default();
+        cfg.set_view_for_location(&docs, ViewMode::Icons);
+        cfg.set_sort_for_location(&docs, SortColumn::Size, SortOrder::Desc);
+        assert_eq!(cfg.view_for_location(&search), ViewMode::Icons);
+        assert_eq!(cfg.sort_for_location(&search), (SortColumn::Size, SortOrder::Desc));
+        cfg.set_view_for_location(&search, ViewMode::List);
+        assert_eq!(cfg.view_for_location(&search), ViewMode::List);
+        assert_eq!(cfg.view_for_location(&docs), ViewMode::Icons);
+    }
+
+    #[test]
+    fn a_full_list_of_folders_loses_one_and_not_all() {
+        let mut cfg = FinderConfig::default();
+        for at in 0..=FOLDERS_KEPT {
+            cfg.set_view_for_location(&folder(&format!(r"C:\{at}")), ViewMode::Icons);
+        }
+        assert_eq!(cfg.folder_views.len(), FOLDERS_KEPT);
+        assert_eq!(cfg.view_for_location(&folder(&format!(r"C:\{FOLDERS_KEPT}"))), ViewMode::Icons);
     }
 }

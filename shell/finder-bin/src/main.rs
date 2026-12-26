@@ -848,7 +848,7 @@ mod windows_finder {
         /// What is on the screen now, when `self` was before it.
         fn after(&self, controller: &FinderController, generation: u64) -> Self {
             let (layout, tab) = (&controller.layout, controller.model.active_tab());
-            let view = controller.model.config.view_mode;
+            let view = controller.model.view_mode();
             let span = |rows: &[ListRowLayout]| {
                 rows.first().zip(rows.last()).map_or(0..0, |(first, last)| first.visible_idx..last.visible_idx + 1)
             };
@@ -2218,8 +2218,8 @@ mod windows_finder {
             const GOOD_FOR: std::time::Duration = std::time::Duration::from_secs(300);
             let model = &self.controller.model;
             let config = &model.config;
-            let sizes = config.view_mode == finder_core::ViewMode::List && config.calculate_all_sizes;
-            let counts = config.view_mode == finder_core::ViewMode::Icons && config.show_item_info;
+            let sizes = model.view_mode() == finder_core::ViewMode::List && config.calculate_all_sizes;
+            let counts = model.view_mode() == finder_core::ViewMode::Icons && config.show_item_info;
             if !sizes && !counts {
                 if self.measured_for.take().is_some() {
                     self.measurer.stop();
@@ -2301,7 +2301,7 @@ mod windows_finder {
             let t0 = perf::is_enabled().then(Instant::now);
             self.in_view = now;
             let model = &self.controller.model;
-            let is_large = matches!(model.config.view_mode, ViewMode::Icons | ViewMode::Gallery);
+            let is_large = matches!(model.view_mode(), ViewMode::Icons | ViewMode::Gallery);
             let icon_size = if is_large { 128 } else { 48 };
             let (mut places, mut jobs) = (HashMap::new(), Vec::new());
             let (mut pictures, mut asked) = (0, 0);
@@ -3244,7 +3244,7 @@ mod windows_finder {
                             self.controller.mark_dirty(DirtyRegion::STATUS);
                         } else {
                             self.controller.reload_active_tab(&mut reload_effects);
-                            self.controller.remap_pending_selection(&renamed_pairs);
+                            self.controller.remap_pending_selection(&renamed_pairs, &mut reload_effects);
                             if let Some(msg) = status_notice {
                                 self.controller.model.active_tab_mut().status_notice = Some(msg);
                                 self.controller.mark_dirty(DirtyRegion::STATUS);

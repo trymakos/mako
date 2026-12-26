@@ -791,7 +791,7 @@ impl FinderRenderer {
                 FinderFocus::ToolbarViewGallery,
             ),
         ];
-        let selected_view = match model.config.view_mode {
+        let selected_view = match model.view_mode() {
             ViewMode::Icons => 0,
             ViewMode::List => 1,
             ViewMode::Columns => 2,
@@ -1012,7 +1012,7 @@ impl FinderRenderer {
         let model = &ctrl.model;
 
         self.render_headings(canvas, ctx);
-        match model.config.view_mode {
+        match model.view_mode() {
             ViewMode::List => self.render_list_view(canvas, ctx),
             ViewMode::Icons => self.render_icon_view(canvas, ctx),
             ViewMode::Columns => self.render_miller_view(canvas, ctx),
@@ -2720,7 +2720,7 @@ impl FinderRenderer {
         );
 
         if let Some(track) = layout.icon_size_track {
-            let at = ((model.config.user_zoom_scale - 0.75) / 1.25).clamp(0.0, 1.0);
+            let at = ((model.zoom() - 0.75) / 1.25).clamp(0.0, 1.0);
             let radius = 5.5 * s;
             canvas.fill_rounded_rect(track, track.height * 0.5, theme.divider_hairline);
             let held = ctx.controller.hovered == FinderHitTarget::IconSizeTrack;
@@ -2876,7 +2876,7 @@ impl FinderRenderer {
         // Primary Confirm button (Open / Save / Choose)
         let selected = model
             .active_tab()
-            .active_entry_for_view(model.config.view_mode);
+            .active_entry_for_view(model.view_mode());
         let can_confirm = picker.can_confirm(&model.active_tab().location, selected);
         let confirm_label = match picker.mode {
             PickerMode::OpenFile => t.open,

@@ -1060,6 +1060,7 @@ catalog! {
         label_right,
         show_item_info,
         calculate_all_sizes,
+        use_as_defaults,
         recent_folders,
         clear_menu,
         connect_to_server,

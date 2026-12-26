@@ -62,20 +62,6 @@ fn place_groups(
     top
 }
 
-/// The columns of the list after the name. The files' own date gives way to the one they are
-/// sorted by, when that has no column.
-fn list_columns_shown(model: &FinderModel) -> Vec<SortColumn> {
-    let mut shown = model.config.list_columns.clone();
-    let sorted = model.active_sort().0;
-    if sorted.is_date()
-        && !shown.contains(&sorted)
-        && let Some(date) = shown.iter_mut().find(|column| **column == SortColumn::Modified)
-    {
-        *date = sorted;
-    }
-    shown
-}
-
 /// Two lines of a name, and one more of what the file is.
 fn icon_label_height(model: &FinderModel, s: f32) -> f32 {
     let lines = if model.config.show_item_info { 34.0 + 15.0 } else { 34.0 };
@@ -504,7 +490,7 @@ impl FinderLayout {
         miller_scroll_x: f32,
     ) -> Self {
         let s = dpi_scale.clamp(0.75, 4.0);
-        let zoom = model.config.user_zoom_scale.clamp(0.75, 2.0);
+        let zoom = model.zoom().clamp(0.75, 2.0);
         let content_scale = (s * zoom).clamp(0.5, 8.0);
         let w = width.max(480.0);
         let h = height.max(320.0);
@@ -819,7 +805,7 @@ impl FinderLayout {
         };
         let has_track = picker_footer.is_none()
             && model.config.show_status_bar
-            && model.config.view_mode == ViewMode::Icons
+            && model.view_mode() == ViewMode::Icons
             && main_w >= 380.0 * s;
         let icon_size_track = has_track.then(|| {
             let (width, height) = ((92.0 * s).round(), (3.0 * s).round().max(2.0));
@@ -886,7 +872,7 @@ impl FinderLayout {
 
         // 4b. Optional Collapsible Right Preview / Inspector Pane (List & Icon Views)
         let (list_area_w, preview_inspector) =
-            if model.config.show_preview_pane && model.config.view_mode != ViewMode::Columns && main_w >= 460.0 * s {
+            if model.config.show_preview_pane && model.view_mode() != ViewMode::Columns && main_w >= 460.0 * s {
                 let insp_w = (main_w * 0.28)
                     .clamp(216.0 * s, 360.0 * s)
                     .min((main_w - 220.0 * s).max(196.0 * s))
@@ -954,7 +940,7 @@ impl FinderLayout {
         let row_inset_x = (10.0 * s).round();
         let inner_w = (list_area_w - row_inset_x * 2.0).max(200.0);
 
-        let shown = list_columns_shown(model);
+        let shown = model.list_columns();
         // However many there are, the name keeps its room.
         let most = if shown.len() > 3 { 3.0 / shown.len() as f32 } else { 1.0 };
         let widths: Vec<f32> = shown
@@ -1387,7 +1373,7 @@ impl FinderLayout {
         let mut content_total_height = 0.0_f32;
         let mut content_total_width = content_viewport.width;
 
-        match model.config.view_mode {
+        match model.view_mode() {
             ViewMode::List => {
                 let end = place_groups(active_tab, heading_h, |files| files as f32 * row_height, &mut group_places);
                 content_total_height = end + (12.0 * s).round();
@@ -1611,7 +1597,7 @@ impl FinderLayout {
             }
         }
 
-        self.scrollbar_thumb = if matches!(model.config.view_mode, ViewMode::List | ViewMode::Icons) {
+        self.scrollbar_thumb = if matches!(model.view_mode(), ViewMode::List | ViewMode::Icons) {
             overlay_scrollbar_thumb(
                 content_viewport,
                 content_scroll_y,
@@ -1645,7 +1631,7 @@ impl FinderLayout {
         self.place_content(model, content_scroll_y, miller_scroll_x);
         let (down, across) = ((y - self.placed_at.0) as i32, (x - self.placed_at.1) as i32);
         let view = self.content_viewport;
-        let mut slides = match model.config.view_mode {
+        let mut slides = match model.view_mode() {
             ViewMode::List | ViewMode::Icons => vec![Slide { area: view, dx: 0, dy: down }],
             ViewMode::Gallery => vec![Slide { area: self.gallery?.strip, dx: across, dy: 0 }],
             ViewMode::Columns => {

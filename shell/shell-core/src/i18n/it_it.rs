@@ -1310,6 +1310,7 @@ pub const FINDER: FinderStrings = FinderStrings {
     label_right: "A destra",
     show_item_info: "Mostra info elemento",
     calculate_all_sizes: "Calcola tutte le dimensioni",
+    use_as_defaults: "Usa come impostazioni predefinite",
     recent_folders: "Cartelle recenti",
     clear_menu: "Cancella menu",
     connect_to_server: "Connessione al server…",

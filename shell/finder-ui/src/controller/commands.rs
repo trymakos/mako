@@ -97,6 +97,8 @@ pub enum FinderCommand {
     LabelsOnTheRight(bool),
     ToggleItemInfo,
     ToggleAllSizes,
+    /// Every folder that nothing was chosen for goes as this one.
+    UseAsDefaults,
     ZoomIn,
     ZoomOut,
     ActualSize,
@@ -338,7 +340,7 @@ impl Rows<'_> {
     }
 
     fn grouping(&mut self) {
-        if self.ctrl.model.config.view_mode != ViewMode::Columns {
+        if self.ctrl.model.view_mode() != ViewMode::Columns {
             self.submenu(finder_strings().group_by, GlassMenuIcon::None, |rows| {
                 rows.all(GroupBy::ALL.map(FinderCommand::GroupBy));
             });
@@ -348,16 +350,13 @@ impl Rows<'_> {
     /// What *Show View Options* has on macOS.
     fn view_options(&mut self) {
         let t = finder_strings();
-        let view = self.ctrl.model.config.view_mode;
-        if matches!(view, ViewMode::Columns | ViewMode::Gallery) {
-            return;
-        }
+        let view = self.ctrl.model.view_mode();
         self.submenu(t.view_options, GlassMenuIcon::Settings, |rows| {
-            if view == ViewMode::List {
-                rows.submenu(t.list_columns, GlassMenuIcon::ViewList, |rows| {
-                    rows.all(SortColumn::ALL.into_iter().skip(1).map(FinderCommand::ToggleColumn));
-                });
-            } else {
+            // The headings are over every view.
+            rows.submenu(t.list_columns, GlassMenuIcon::ViewList, |rows| {
+                rows.all(SortColumn::ALL.into_iter().skip(1).map(FinderCommand::ToggleColumn));
+            });
+            if view == ViewMode::Icons {
                 rows.submenu(t.grid_spacing, GlassMenuIcon::ViewIcons, |rows| {
                     rows.all(Spacing::ALL.map(FinderCommand::GridSpacing));
                 });
@@ -365,12 +364,14 @@ impl Rows<'_> {
                     rows.all([false, true].map(FinderCommand::LabelsOnTheRight));
                 });
             }
-            rows.submenu(t.text_size, GlassMenuIcon::None, |rows| {
-                rows.all(finder_core::TEXT_SIZES.map(FinderCommand::TextSize));
-            });
-            rows.submenu(t.icon_size, GlassMenuIcon::None, |rows| {
-                rows.all([FinderCommand::ZoomIn, FinderCommand::ZoomOut, FinderCommand::ActualSize]);
-            });
+            if matches!(view, ViewMode::Icons | ViewMode::List) {
+                rows.submenu(t.text_size, GlassMenuIcon::None, |rows| {
+                    rows.all(finder_core::TEXT_SIZES.map(FinderCommand::TextSize));
+                });
+                rows.submenu(t.icon_size, GlassMenuIcon::None, |rows| {
+                    rows.all([FinderCommand::ZoomIn, FinderCommand::ZoomOut, FinderCommand::ActualSize]);
+                });
+            }
             rows.line();
             if view == ViewMode::Icons {
                 rows.add(FinderCommand::ToggleItemInfo);
@@ -378,6 +379,8 @@ impl Rows<'_> {
             if view == ViewMode::List {
                 rows.add(FinderCommand::ToggleAllSizes);
             }
+            rows.line();
+            rows.add(FinderCommand::UseAsDefaults);
         });
     }
 
@@ -623,7 +626,7 @@ impl FinderController {
                 (t.move_here, Icon::MoveHere, Some("Ctrl+Alt+V"))
             }
             C::SelectAll => {
-                enabled = tab.visible_len() > 0 && config.view_mode != ViewMode::Columns;
+                enabled = tab.visible_len() > 0 && self.model.view_mode() != ViewMode::Columns;
                 (u.select_all, Icon::SelectAll, Some("Ctrl+A"))
             }
             C::DeselectAll => {
@@ -631,7 +634,7 @@ impl FinderController {
                 (t.deselect_all, Icon::DeselectAll, Some("Ctrl+Alt+A"))
             }
             C::ShowAs(view) => {
-                checked = config.view_mode == view;
+                checked = self.model.view_mode() == view;
                 match view {
                     ViewMode::Icons => (u.as_icons, Icon::ViewIcons, Some("Ctrl+1")),
                     ViewMode::List => (u.as_list, Icon::ViewList, Some("Ctrl+2")),
@@ -641,7 +644,7 @@ impl FinderController {
             }
             C::UseGroups => {
                 checked = tab.grouping.by != GroupBy::None;
-                enabled = config.view_mode != ViewMode::Columns;
+                enabled = self.model.view_mode() != ViewMode::Columns;
                 (t.use_groups, Icon::Group, Some("Ctrl+Alt+0"))
             }
             C::GroupBy(by) => {
@@ -662,7 +665,7 @@ impl FinderController {
                 (column.label(), Icon::None, Some(keys))
             }
             C::ToggleColumn(column) => {
-                checked = config.list_columns.contains(&column);
+                checked = self.model.list_columns().contains(&column);
                 (column.label(), Icon::None, None)
             }
             C::ToggleFoldersFirst => {
@@ -721,16 +724,21 @@ impl FinderController {
                 checked = config.calculate_all_sizes;
                 (t.calculate_all_sizes, Icon::None, None)
             }
+            C::UseAsDefaults => {
+                // What a dialog changes is not kept.
+                enabled = self.model.picker.is_none() && !config.is_as_the_defaults(&tab.location);
+                (t.use_as_defaults, Icon::None, None)
+            }
             C::ZoomIn => {
-                enabled = config.user_zoom_scale < 2.0;
+                enabled = self.model.zoom() < 2.0;
                 (u.zoom_in, Icon::ZoomIn, Some("Ctrl++"))
             }
             C::ZoomOut => {
-                enabled = config.user_zoom_scale > 0.75;
+                enabled = self.model.zoom() > 0.75;
                 (u.zoom_out, Icon::ZoomOut, Some("Ctrl+-"))
             }
             C::ActualSize => {
-                enabled = (config.user_zoom_scale - 1.0).abs() > 0.001;
+                enabled = (self.model.zoom() - 1.0).abs() > 0.001;
                 (u.actual_size, Icon::ActualSize, Some("Ctrl+0"))
             }
             C::Refresh => (u.refresh, Icon::Refresh, Some("Ctrl+R")),
@@ -814,7 +822,6 @@ impl FinderController {
         };
         let mut rows = self.rows(Chosen { paths, is_dir }, facts);
         rows.keys = !matches!(kind, ContextMenuKind::ToolbarMore { .. });
-        let config = &self.model.config;
         match kind {
             ContextMenuKind::ToolbarTags { .. } => {
                 rows.all((0..TagColor::ALL.len() as u8).map(C::ToggleTag));
@@ -842,7 +849,7 @@ impl FinderController {
                 rows.line();
                 rows.all([C::GetInfo, C::QuickLook]);
                 rows.line();
-                if config.view_mode != ViewMode::Columns {
+                if self.model.view_mode() != ViewMode::Columns {
                     rows.add(C::UseGroups);
                 }
                 rows.sorting();
@@ -967,7 +974,7 @@ impl FinderController {
                 }
                 rows.line();
                 rows.submenu(ui_strings(active_language()).menu_view, GlassMenuIcon::None, Rows::views);
-                if config.view_mode != ViewMode::Columns {
+                if self.model.view_mode() != ViewMode::Columns {
                     rows.add(C::UseGroups);
                 }
                 rows.arrangement();
@@ -1091,7 +1098,7 @@ impl FinderController {
     fn is_chosen_a_folder(&self) -> bool {
         self.model
             .active_tab()
-            .active_entry_for_view(self.model.config.view_mode)
+            .active_entry_for_view(self.model.view_mode())
             .is_some_and(|entry| entry.is_dir)
     }
 
@@ -1172,7 +1179,7 @@ impl FinderController {
     ) {
         use FinderCommand as C;
         // What the list knows of it, for a server may take long to say.
-        let chosen = self.model.active_tab().active_entry_for_view(self.model.config.view_mode);
+        let chosen = self.model.active_tab().active_entry_for_view(self.model.view_mode());
         let is_dir = paths.len() == 1
             && match chosen.filter(|entry| entry.path == paths[0]) {
                 Some(entry) => entry.is_dir,
@@ -1244,7 +1251,7 @@ impl FinderController {
             C::Duplicate => effects.push(FinderEffect::DuplicateItems { sources: paths }),
             C::MakeAlias => effects.push(FinderEffect::MakeAliases(paths)),
             C::QuickLook => {
-                let view = self.model.config.view_mode;
+                let view = self.model.view_mode();
                 if let Some(entry) = self.model.active_tab().active_entry_for_view(view).cloned() {
                     self.open_quick_look_for(entry, effects);
                 } else if let Some(folder) = first {
@@ -1366,7 +1373,12 @@ impl FinderController {
             C::GroupBy(by) => self.group_by(by, effects),
             C::SortBy(column) => self.select_sort_column(column, effects),
             C::ToggleColumn(column) => {
-                self.change_view(effects, |config| config.toggle_list_column(column));
+                let folder = self.model.active_tab().location.clone();
+                self.change_view(effects, |config| config.toggle_column_for_location(&folder, column));
+            }
+            C::UseAsDefaults => {
+                let folder = self.model.active_tab().location.clone();
+                self.change_view(effects, |config| config.use_as_defaults(&folder));
             }
             C::ToggleFoldersFirst => {
                 self.model.config.folders_first = !self.model.config.folders_first;
@@ -1480,7 +1492,7 @@ impl FinderController {
     /// the others in tabs.
     fn open_paths(&mut self, paths: Vec<PathBuf>, effects: &mut Vec<FinderEffect>) {
         if paths.iter().any(|path| is_in_the_trash(path)) {
-            let view = self.model.config.view_mode;
+            let view = self.model.view_mode();
             if let Some(entry) = self.model.active_tab().active_entry_for_view(view).cloned() {
                 self.open_quick_look_for(entry, effects);
             }

@@ -1242,8 +1242,8 @@ impl FinderController {
 
     fn set_user_zoom_scale(&mut self, next: f32, effects: &mut Vec<FinderEffect>) {
         let clamped = (next.clamp(0.75, 2.0) * 100.0).round() / 100.0;
-        if (clamped - self.model.config.user_zoom_scale).abs() > 1e-4 {
-            self.model.config.user_zoom_scale = clamped;
+        if (clamped - self.model.zoom()).abs() > 1e-4 {
+            self.model.set_zoom(clamped);
             self.recompute_layout();
             self.mark_dirty(DirtyRegion::CONTENT);
             effects.push(FinderEffect::SaveConfig);
@@ -1257,13 +1257,13 @@ impl FinderController {
         };
         let at = ((x - track.x) / track.width.max(1.0)).clamp(0.0, 1.0);
         let zoom = ((0.75 + at * 1.25) * 100.0).round() / 100.0;
-        if (zoom - self.model.config.user_zoom_scale).abs() < 1e-4 {
+        if (zoom - self.model.zoom()).abs() < 1e-4 {
             return;
         }
         // What is in the middle stays there.
         let half = self.layout.content_viewport.height * 0.5;
         let middle = (self.content_scroll.offset() + half) / self.layout.content_total_height.max(1.0);
-        self.model.config.user_zoom_scale = zoom;
+        self.model.set_zoom(zoom);
         self.recompute_layout();
         if self.content_scroll.max_offset > 0.0 {
             self.content_scroll.jump_to(middle * self.layout.content_total_height - half);
@@ -1403,7 +1403,7 @@ impl FinderController {
         };
         let speed = depth * 900.0 * self.layout.scale;
         let can_go = |offset: f32, most: f32| if speed < 0.0 { offset > 0.5 } else { offset < most - 0.5 };
-        if self.model.config.view_mode != ViewMode::Columns {
+        if self.model.view_mode() != ViewMode::Columns {
             let scroll = &self.content_scroll;
             return can_go(scroll.offset(), scroll.max_offset).then_some((None, speed));
         }
@@ -1506,7 +1506,7 @@ impl FinderController {
 
     /// The folder on show, for `dragged` that comes from somewhere else.
     fn here(&self, dragged: &[PathBuf]) -> Option<DropTarget> {
-        if self.model.config.view_mode == ViewMode::Columns {
+        if self.model.view_mode() == ViewMode::Columns {
             return None;
         }
         let dir = self.current_writable_dir()?;
@@ -1515,7 +1515,7 @@ impl FinderController {
     }
 
     fn adjust_user_zoom(&mut self, delta: f32, effects: &mut Vec<FinderEffect>) {
-        let next = self.model.config.user_zoom_scale + delta;
+        let next = self.model.zoom() + delta;
         self.set_user_zoom_scale(next, effects);
     }
 
@@ -1581,9 +1581,9 @@ impl FinderController {
         if self.layout.placed_at != placed_at {
             self.mark_dirty(DirtyRegion::CONTENT);
         }
-        let active_view_rect = self.view_mode_rect(self.model.config.view_mode);
+        let active_view_rect = self.view_mode_rect(self.model.view_mode());
         self.view_glide
-            .aim(self.model.config.view_mode, active_view_rect);
+            .aim(self.model.view_mode(), active_view_rect);
         if let Some(start) = t0 {
             self.layout_samples_us
                 .push(start.elapsed().as_micros() as u64);
@@ -2201,7 +2201,7 @@ impl FinderController {
             FinderHitTarget::ContentEmpty | FinderHitTarget::GalleryStage if self.layout.gallery.is_some() => {}
             FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
                 self.model.active_tab_mut().selection.clear();
-                if matches!(self.model.config.view_mode, ViewMode::List | ViewMode::Icons) {
+                if matches!(self.model.view_mode(), ViewMode::List | ViewMode::Icons) {
                     self.marquee_drag = Some(MarqueeDrag {
                         origin: (x, y),
                         current: (x, y),
@@ -2379,7 +2379,7 @@ impl FinderController {
                 if let Some(entry) = self
                     .model
                     .active_tab()
-                    .active_entry_for_view(self.model.config.view_mode)
+                    .active_entry_for_view(self.model.view_mode())
                 {
                     effects.push(FinderEffect::OpenPath(entry.path.clone()));
                 }
@@ -2587,7 +2587,7 @@ impl FinderController {
     /// Has the gallery show the chosen file, the first one with none chosen. Returns the file
     /// when what is in it has to be read.
     pub fn follow_gallery(&mut self) -> Option<FileEntry> {
-        if self.model.config.view_mode != ViewMode::Gallery {
+        if self.model.view_mode() != ViewMode::Gallery {
             self.model.gallery = None;
             return None;
         }
@@ -2787,7 +2787,7 @@ impl FinderController {
             return;
         }
 
-        if self.model.config.view_mode == ViewMode::Columns {
+        if self.model.view_mode() == ViewMode::Columns {
             if mods.shift || delta_x.abs() > 0.01 {
                 self.miller_scroll_x.wheel(travel, scroll::LINE, ui_scale);
                 return;
@@ -2816,7 +2816,7 @@ impl FinderController {
         }
 
         // The files go at the next frame: for now the scrollbar shows.
-        let is_list = self.model.config.view_mode == ViewMode::List;
+        let is_list = self.model.view_mode() == ViewMode::List;
         let line = if is_list { self.layout.row_height / ui_scale } else { scroll::LINE };
         self.content_scroll.wheel(down, line, ui_scale);
         self.mark_content_part(scrollbar_strip(self.layout.content_viewport, ui_scale));
@@ -3044,7 +3044,7 @@ impl FinderController {
                     if let Some(entry) = self
                         .model
                         .active_tab()
-                        .active_entry_for_view(self.model.config.view_mode)
+                        .active_entry_for_view(self.model.view_mode())
                         .cloned()
                     {
                         self.open_quick_look_for(entry, effects);
@@ -3427,14 +3427,14 @@ impl FinderController {
                     && let Some(entry) = self
                         .model
                         .active_tab()
-                        .active_entry_for_view(self.model.config.view_mode)
+                        .active_entry_for_view(self.model.view_mode())
                         .cloned()
                 {
                     self.open_quick_look_for(entry, effects);
                 }
             }
             KeyCode::F2 => {
-                if self.model.config.view_mode != ViewMode::Columns
+                if self.model.view_mode() != ViewMode::Columns
                     && self.model.active_tab().selection.len() >= 2
                 {
                     self.start_batch_rename();
@@ -3474,7 +3474,7 @@ impl FinderController {
                 } else if let Some(entry) = self
                     .model
                     .active_tab()
-                    .active_entry_for_view(self.model.config.view_mode)
+                    .active_entry_for_view(self.model.view_mode())
                     .cloned()
                 {
                     self.activate_entry(&entry, effects);
@@ -3492,9 +3492,9 @@ impl FinderController {
             }
             KeyCode::Left => {
                 self.clear_typeahead();
-                if matches!(self.model.config.view_mode, ViewMode::Icons | ViewMode::Gallery) {
+                if matches!(self.model.view_mode(), ViewMode::Icons | ViewMode::Gallery) {
                     self.move_selection_linear(-1, mods.shift, effects);
-                } else if self.model.config.view_mode == ViewMode::Columns {
+                } else if self.model.view_mode() == ViewMode::Columns {
                     let tab = self.model.active_tab_mut();
                     tab.active_miller_col = tab.active_miller_col.saturating_sub(1);
                     self.mark_dirty(DirtyRegion::CONTENT);
@@ -3502,9 +3502,9 @@ impl FinderController {
             }
             KeyCode::Right => {
                 self.clear_typeahead();
-                if matches!(self.model.config.view_mode, ViewMode::Icons | ViewMode::Gallery) {
+                if matches!(self.model.view_mode(), ViewMode::Icons | ViewMode::Gallery) {
                     self.move_selection_linear(1, mods.shift, effects);
-                } else if self.model.config.view_mode == ViewMode::Columns {
+                } else if self.model.view_mode() == ViewMode::Columns {
                     let tab = self.model.active_tab_mut();
                     if tab.active_miller_col + 1 < tab.miller_columns.len() {
                         tab.active_miller_col += 1;
@@ -3531,7 +3531,7 @@ impl FinderController {
                 if self.layout.gallery.is_none() && !mods.shift =>
             {
                 let scale = self.layout.scale;
-                let scroll = if self.model.config.view_mode == ViewMode::Columns {
+                let scroll = if self.model.view_mode() == ViewMode::Columns {
                     let tab = self.model.active_tab_mut();
                     let col_idx = tab.active_miller_col;
                     let Some(column) = tab.miller_columns.get_mut(col_idx) else { return };
@@ -3641,7 +3641,7 @@ impl FinderController {
         let repeat_same = prev_single == Some(folded_ch);
         let single_str = folded_ch.to_string();
 
-        if self.model.config.view_mode == ViewMode::Columns {
+        if self.model.view_mode() == ViewMode::Columns {
             let col_idx = self.model.active_tab().active_miller_col;
             let cur_sel = self
                 .model
@@ -3858,7 +3858,7 @@ impl FinderController {
         }
         if let Some(saved_paths) = self.pending_selection_restore.take()
             && self.model.rename.is_none()
-            && self.model.config.view_mode != ViewMode::Columns
+            && self.model.view_mode() != ViewMode::Columns
         {
             let tab = self.model.active_tab_mut();
             let indices: Vec<usize> = tab
@@ -3885,10 +3885,18 @@ impl FinderController {
     }
 
     /// Remaps any pending selection paths after a rename/batch-rename mutation so the renamed
-    /// items remain selected once the in-place reload completes.
-    pub fn remap_pending_selection(&mut self, renamed_pairs: &[(PathBuf, PathBuf)]) {
+    /// items remain selected once the in-place reload completes, and what was chosen for a folder
+    /// alone goes with it.
+    pub fn remap_pending_selection(
+        &mut self,
+        renamed_pairs: &[(PathBuf, PathBuf)],
+        effects: &mut Vec<FinderEffect>,
+    ) {
         if renamed_pairs.is_empty() {
             return;
+        }
+        if self.model.config.folders_renamed(renamed_pairs) {
+            effects.push(FinderEffect::SaveConfig);
         }
         if let Some(ref mut saved) = self.pending_selection_restore {
             for path in saved.iter_mut() {
@@ -3916,7 +3924,7 @@ impl FinderController {
     /// Chooses one file of the folder, as a click on it does, and brings it into sight.
     pub fn choose_entry(&mut self, vis_idx: usize, effects: &mut Vec<FinderEffect>) {
         self.model.active_tab_mut().selection.select_only(vis_idx);
-        if self.model.config.view_mode != ViewMode::Columns {
+        if self.model.view_mode() != ViewMode::Columns {
             self.ensure_entry_visible(vis_idx);
             return;
         }
@@ -3934,7 +3942,7 @@ impl FinderController {
     /// Scrolls the content viewport just enough to keep `vis_idx` visible (e.g. when starting
     /// inline rename on a newly created folder), without jumping if it is already in view.
     pub fn ensure_entry_visible(&mut self, vis_idx: usize) {
-        match self.model.config.view_mode {
+        match self.model.view_mode() {
             ViewMode::List | ViewMode::Icons | ViewMode::Gallery => self.scroll_to_file(vis_idx),
             ViewMode::Columns => return,
         }
@@ -3950,7 +3958,7 @@ impl FinderController {
             self.miller_scroll_x.show_at(middle);
             return;
         }
-        let view = self.model.config.view_mode;
+        let view = self.model.view_mode();
         let (top, bottom) = self.layout.span_of(view, vis_idx);
         let room = if view == ViewMode::Icons { 12.0 } else { 4.0 };
         let is_first = !self.model.active_tab().groups.is_empty()
@@ -4044,7 +4052,7 @@ impl FinderController {
         let files = self.selected_paths_for_active_view();
         match kind {
             InspectorActionKind::QuickLook => {
-                let view = self.model.config.view_mode;
+                let view = self.model.view_mode();
                 if let Some(entry) = self.model.active_tab().active_entry_for_view(view).cloned() {
                     self.open_quick_look_for(entry, effects);
                 }
@@ -4078,7 +4086,7 @@ impl FinderController {
 
     fn trigger_inspector_action(&mut self, kind: InspectorActionKind, effects: &mut Vec<FinderEffect>) {
         let selected_count = self.model.active_tab().selection.len();
-        if selected_count >= 2 && self.model.config.view_mode != ViewMode::Columns {
+        if selected_count >= 2 && self.model.view_mode() != ViewMode::Columns {
             match kind {
                 _ if self.is_the_trash_on_show() => self.do_in_the_trash(kind, effects),
                 InspectorActionKind::QuickLook => self.start_batch_rename(),
@@ -4096,7 +4104,7 @@ impl FinderController {
         let Some(entry) = self
             .model
             .active_tab()
-            .active_entry_for_view(self.model.config.view_mode)
+            .active_entry_for_view(self.model.view_mode())
             .cloned()
         else {
             return;
@@ -4257,7 +4265,7 @@ impl FinderController {
             self.pending_scroll_restore = Some(self.content_scroll.target());
         }
         if self.pending_selection_restore.is_none()
-            && self.model.config.view_mode != ViewMode::Columns
+            && self.model.view_mode() != ViewMode::Columns
         {
             let selected = self.selected_paths_for_active_view();
             if !selected.is_empty() {
@@ -4296,7 +4304,7 @@ impl FinderController {
     }
 
     pub fn switch_view_mode(&mut self, mode: ViewMode, effects: &mut Vec<FinderEffect>) {
-        if self.model.config.view_mode != mode {
+        if self.model.view_mode() != mode {
             self.model.set_view_mode(mode);
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
@@ -4316,7 +4324,7 @@ impl FinderController {
         if has_trash(&self.selected_paths_for_active_view()) {
             return;
         }
-        let mode = self.model.config.view_mode;
+        let mode = self.model.view_mode();
         let target = match mode {
             ViewMode::Columns => {
                 let tab = self.model.active_tab();
@@ -4583,7 +4591,7 @@ impl FinderController {
         let selected = self
             .model
             .active_tab()
-            .active_entry_for_view(self.model.config.view_mode)
+            .active_entry_for_view(self.model.view_mode())
             .cloned();
         let outcome = self
             .model
@@ -4592,7 +4600,7 @@ impl FinderController {
             .map(|p| {
                 let tab = self.model.active_tab();
                 // Columns choose one at a time.
-                if p.multiple && self.model.config.view_mode != ViewMode::Columns {
+                if p.multiple && self.model.view_mode() != ViewMode::Columns {
                     p.resolve_all(&loc, &tab.selected_entries())
                 } else {
                     p.resolve_confirm(&loc, selected.as_ref()).map(|path| vec![path])
@@ -4644,7 +4652,7 @@ impl FinderController {
 
     /// How many files away the one under (or over) the selected one is.
     fn row_step(&self, down: bool) -> isize {
-        let step = match (self.model.config.view_mode, self.model.active_tab().selection.lead) {
+        let step = match (self.model.view_mode(), self.model.active_tab().selection.lead) {
             (ViewMode::Icons, Some(lead)) => self.layout.icon_row_step(lead, down),
             (ViewMode::Icons, None) => self.layout.icon_grid_cols.max(1),
             _ => 1,
@@ -4653,7 +4661,7 @@ impl FinderController {
     }
 
     fn move_selection_linear(&mut self, delta: isize, extend: bool, effects: &mut Vec<FinderEffect>) {
-        if self.model.config.view_mode == ViewMode::Columns {
+        if self.model.view_mode() == ViewMode::Columns {
             let col_idx = self.model.active_tab().active_miller_col;
             let Some(col) = self.model.active_tab().miller_columns.get(col_idx) else {
                 return;
@@ -4678,7 +4686,7 @@ impl FinderController {
         if total == 0 {
             return;
         }
-        let step = if self.model.config.view_mode == ViewMode::Icons && delta.abs() == 12 {
+        let step = if self.model.view_mode() == ViewMode::Icons && delta.abs() == 12 {
             delta.signum() * (self.layout.icon_grid_cols as isize * 3)
         } else {
             delta
@@ -4710,7 +4718,7 @@ impl FinderController {
             self.model.active_tab_mut().selection.select_only(next);
         }
         // Keep selection visible inside scroll viewport
-        match self.model.config.view_mode {
+        match self.model.view_mode() {
             ViewMode::List | ViewMode::Icons | ViewMode::Gallery => self.scroll_to_file(next),
             ViewMode::Columns => {}
         }
@@ -4732,7 +4740,7 @@ impl FinderController {
 
     fn update_marquee_selection(&mut self, marquee: RectF) {
         let mut hit_indices = Vec::new();
-        match self.model.config.view_mode {
+        match self.model.view_mode() {
             ViewMode::List => {
                 for row in &self.layout.list_rows {
                     if rects_intersect(marquee, row.pill_rect) {
@@ -4851,7 +4859,7 @@ impl FinderController {
     }
 
     pub fn selected_paths_for_active_view(&self) -> Vec<PathBuf> {
-        match self.model.config.view_mode {
+        match self.model.view_mode() {
             ViewMode::Columns => self
                 .model
                 .active_tab()
@@ -4869,7 +4877,7 @@ impl FinderController {
     }
 
     pub fn current_writable_dir(&self) -> Option<PathBuf> {
-        if self.model.config.view_mode == ViewMode::Columns {
+        if self.model.view_mode() == ViewMode::Columns {
             return self
                 .model
                 .active_tab()
@@ -5410,7 +5418,7 @@ mod tests {
     fn the_gallery_shows_the_chosen_file_and_is_told_once() {
         let mut ctrl = controller_with(3);
         press(&mut ctrl, KeyCode::Char('4'), Modifiers { ctrl: true, ..Default::default() });
-        assert_eq!(ctrl.model.config.view_mode, ViewMode::Gallery);
+        assert_eq!(ctrl.model.view_mode(), ViewMode::Gallery);
         // With none chosen it is the first one, and what is in it is asked for a single time.
         assert_eq!(ctrl.follow_gallery().map(|file| file.name).as_deref(), Some("0000.txt"));
         assert!(ctrl.follow_gallery().is_none());
@@ -5467,7 +5475,7 @@ mod tests {
     #[test]
     fn a_film_plays_under_the_pointer_and_nowhere_else() {
         let mut ctrl = controller_with_files(&[("a.mp4", false), ("b.png", false), ("c.mov", false), ("films.mkv", true)]);
-        assert_eq!(ctrl.model.config.view_mode, ViewMode::Icons);
+        assert_eq!(ctrl.model.view_mode(), ViewMode::Icons);
         let mut over = Vec::new();
         for idx in 0..4 {
             let cell = *ctrl.layout.icon_cells.iter().find(|cell| cell.visible_idx == idx).expect("a cell");
@@ -5734,10 +5742,10 @@ mod tests {
         let size = ctrl.layout.icon_size;
         let (y, button, mods) = (track.center_y(), MouseButton::Left, Modifiers::default());
         ctrl.handle_input(UiInput::PointerDown { x: track.right(), y, button, mods });
-        assert_eq!(ctrl.model.config.user_zoom_scale, 2.0);
+        assert_eq!(ctrl.model.zoom(), 2.0);
         assert!(ctrl.layout.icon_size > size);
         ctrl.handle_input(UiInput::PointerMove { x: track.x - 40.0, y, mods });
-        assert_eq!(ctrl.model.config.user_zoom_scale, 0.75);
+        assert_eq!(ctrl.model.zoom(), 0.75);
         let effects = ctrl.handle_input(UiInput::PointerUp { x: track.x - 40.0, y, button, mods });
         assert_eq!(effects, [FinderEffect::SaveConfig]);
     }
@@ -5767,7 +5775,7 @@ mod tests {
             let eff = ctrl.handle_input(UiInput::KeyDown { key, mods: ctrl_mod });
             assert!(eff.contains(&FinderEffect::SaveConfig));
         }
-        assert!((ctrl.model.config.user_zoom_scale - 1.5).abs() < 1e-4);
+        assert!((ctrl.model.zoom() - 1.5).abs() < 1e-4);
         assert!((ctrl.layout.scale - 1.0).abs() < 1e-4, "UI chrome scale stays at DPI scale");
         assert!((ctrl.layout.content_scale - 1.5).abs() < 1e-4);
         assert!((ctrl.layout.row_height - (base_row_h * 1.5).round()).abs() <= 1.0);
@@ -5817,7 +5825,7 @@ mod tests {
             mods: ctrl_mod,
         });
         assert!(wheel_eff.contains(&FinderEffect::SaveConfig));
-        assert!((ctrl.model.config.user_zoom_scale - 1.4).abs() < 1e-4);
+        assert!((ctrl.model.zoom() - 1.4).abs() < 1e-4);
         assert_eq!(ctrl.content_scroll.target(), scroll_before);
         assert!(ctrl.layout.icon_cells[0].icon_rect.width < zoomed_icon_w);
 
@@ -5826,13 +5834,13 @@ mod tests {
             key: KeyCode::Char('-'),
             mods: ctrl_mod,
         });
-        assert!((ctrl.model.config.user_zoom_scale - 1.3).abs() < 1e-4);
+        assert!((ctrl.model.zoom() - 1.3).abs() < 1e-4);
 
         let _ = ctrl.handle_input(UiInput::KeyDown {
             key: KeyCode::Char('0'),
             mods: ctrl_mod,
         });
-        assert!((ctrl.model.config.user_zoom_scale - 1.0).abs() < 1e-4);
+        assert!((ctrl.model.zoom() - 1.0).abs() < 1e-4);
         assert!((ctrl.layout.icon_cells[0].icon_rect.width - base_icon_sz).abs() <= 1.0);
 
         // Clamping lower bound (0.75) and upper bound (2.0).
@@ -5842,14 +5850,14 @@ mod tests {
                 mods: ctrl_mod,
             });
         }
-        assert!((ctrl.model.config.user_zoom_scale - 0.75).abs() < 1e-4);
+        assert!((ctrl.model.zoom() - 0.75).abs() < 1e-4);
         for _ in 0..20 {
             let _ = ctrl.handle_input(UiInput::KeyDown {
                 key: KeyCode::Char('+'),
                 mods: ctrl_mod,
             });
         }
-        assert!((ctrl.model.config.user_zoom_scale - 2.0).abs() < 1e-4);
+        assert!((ctrl.model.zoom() - 2.0).abs() < 1e-4);
     }
 
     #[test]
@@ -6492,9 +6500,44 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_keeps_the_view_it_was_left_in_and_the_others_do_not_get_it() {
+        let place = |name: &str| FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon").join(name));
+        let mut ctrl = sample_controller();
+        let mut effects = Vec::new();
+        ctrl.navigate_to(place("Pictures"), &mut effects);
+        for mode in [ViewMode::Columns, ViewMode::Gallery, ViewMode::Icons] {
+            ctrl.switch_view_mode(mode, &mut effects);
+        }
+        ctrl.set_user_zoom_scale(1.6, &mut effects);
+        assert!(effects.contains(&FinderEffect::SaveConfig));
+
+        // Another folder is as it was, in the same tab and in another, and what is laid out is too.
+        ctrl.navigate_to(place("Documents"), &mut effects);
+        assert_eq!((ctrl.model.view_mode(), ctrl.model.zoom()), (ViewMode::List, 1.0));
+        ctrl.switch_view_mode(ViewMode::Columns, &mut effects);
+        assert_eq!(ctrl.layout.miller_columns.len(), 1);
+        ctrl.navigate_back(&mut effects);
+        assert_eq!((ctrl.model.view_mode(), ctrl.model.zoom()), (ViewMode::Icons, 1.6));
+        assert!(ctrl.layout.miller_columns.is_empty());
+        ctrl.model.open_new_tab(place("Documents"));
+        ctrl.recompute_layout();
+        assert_eq!(ctrl.model.view_mode(), ViewMode::Columns);
+        ctrl.show_tab(0);
+        assert_eq!(ctrl.model.view_mode(), ViewMode::Icons);
+
+        // Under its new name it is still shown so.
+        let named = |name: &str| PathBuf::from(r"C:\Users\Deon").join(name);
+        effects.clear();
+        ctrl.remap_pending_selection(&[(named("Pictures"), named("Photos"))], &mut effects);
+        assert_eq!(effects, [FinderEffect::SaveConfig]);
+        ctrl.navigate_to(place("Photos"), &mut effects);
+        assert_eq!(ctrl.model.view_mode(), ViewMode::Icons);
+    }
+
+    #[test]
     fn the_disks_show_in_columns_and_nothing_is_put_among_them() {
         let mut ctrl = sample_controller();
-        ctrl.model.set_view_mode(ViewMode::Columns);
+        ctrl.model.config.view_mode = ViewMode::Columns;
         let disks = ctrl.model.active_tab().entries.clone();
         let tab = ctrl.model.active_tab_mut();
         tab.show_instead(FinderLocation::ThisPc);
@@ -6540,7 +6583,7 @@ mod tests {
 
             // With its new name it is still the one chosen when the folder is read again.
             let named = PathBuf::from(r"C:\Users\Deon\Papers");
-            ctrl.remap_pending_selection(&[(folder, named.clone())]);
+            ctrl.remap_pending_selection(&[(folder, named.clone())], &mut Vec::new());
             assert_eq!(ctrl.selected_paths_for_active_view(), vec![named.clone()]);
             assert_eq!(ctrl.model.active_tab().miller_columns[1].path, named);
         }
@@ -6657,7 +6700,7 @@ mod tests {
             mods: Modifiers::default(),
         });
         assert!(down.is_empty(), "mode does not change on press");
-        assert!(matches!(ctrl.model.config.view_mode, ViewMode::List));
+        assert!(matches!(ctrl.model.view_mode(), ViewMode::List));
         let _ = ctrl.handle_input(UiInput::PointerUp {
             x: 5.0,
             y: 5.0,
@@ -6681,7 +6724,7 @@ mod tests {
             button: MouseButton::Left,
             mods: Modifiers::default(),
         });
-        assert!(matches!(ctrl.model.config.view_mode, ViewMode::List));
+        assert!(matches!(ctrl.model.view_mode(), ViewMode::List));
     }
 
     #[test]
@@ -6787,7 +6830,7 @@ mod tests {
             key: KeyCode::Char('1'),
             mods: Modifiers { ctrl: true, ..Default::default() },
         });
-        assert!(matches!(ctrl.model.config.view_mode, ViewMode::Icons));
+        assert!(matches!(ctrl.model.view_mode(), ViewMode::Icons));
         let cell = ctrl.layout.icon_cells[1].rect;
         let _ = ctrl.handle_input(UiInput::PointerDown {
             x: cell.center_x(),
@@ -6816,7 +6859,7 @@ mod tests {
             key: KeyCode::Char('3'),
             mods: Modifiers { ctrl: true, ..Default::default() },
         });
-        assert!(matches!(ctrl.model.config.view_mode, ViewMode::Columns));
+        assert!(matches!(ctrl.model.view_mode(), ViewMode::Columns));
         assert!(ctrl.model.active_tab().miller_columns[0].entries.len() > 1);
         let row = ctrl.layout.miller_columns[0].rows[1].pill_rect;
         let _ = ctrl.handle_input(UiInput::PointerDown {
@@ -6913,7 +6956,7 @@ mod tests {
             key: KeyCode::Space,
             mods: Modifiers::default(),
         });
-        assert_eq!(ctrl.model.config.view_mode, ViewMode::Columns);
+        assert_eq!(ctrl.model.view_mode(), ViewMode::Columns);
 
         // Shift+Tab from Content wraps around directly into Sidebar.
         let _ = ctrl.handle_input(UiInput::KeyDown {
