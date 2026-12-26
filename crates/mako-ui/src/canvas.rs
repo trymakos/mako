@@ -2,7 +2,8 @@
 
 use shell_core::IconBitmap;
 use tidal_glass::math::{
-    ColorRgb, Vec2, continuous_corner_span, sdf_continuous_rect, sdf_continuous_rect_with_grad,
+    ColorRgb, Vec2, continuous_corner_reach, continuous_corner_span, sdf_continuous_rect,
+    sdf_continuous_rect_with_grad,
 };
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
 
@@ -44,6 +45,42 @@ fn blend_slice_constant(slice: &mut [u32], src: u32) {
             }
             *px = prev_out;
         }
+    }
+}
+
+/// One line of a rounded shape, from the left: its curve is asked of the pixels in
+/// `from..solid_from` and `solid_to..to`, those between are wholly inside it, and those past either
+/// end wholly outside.
+#[derive(Clone, Copy)]
+struct Row {
+    from: i32,
+    solid_from: i32,
+    solid_to: i32,
+    to: i32,
+}
+
+impl Row {
+    /// The line between `x0` and `x1` of a shape whose middle is at `cx`, with what
+    /// [`continuous_corner_reach`] said of it.
+    fn new(cx: f32, (all_in, all_out): (f32, f32), x0: i32, x1: i32) -> Self {
+        // The first pixel, and past the last, whose centre is no farther than `reach`.
+        let first = |reach: f32| (cx - reach - 0.5).ceil() as i32;
+        let past = |reach: f32| ((cx + reach - 0.5).floor() as i32).saturating_add(1);
+        let from = first(all_out).clamp(x0, x1);
+        let to = past(all_out).clamp(from, x1);
+        let solid_from = first(all_in).clamp(from, to);
+        let solid_to = past(all_in).clamp(solid_from, to);
+        Self {
+            from,
+            solid_from,
+            solid_to,
+            to,
+        }
+    }
+
+    /// The pixels to ask the curve of.
+    fn curve(self) -> impl Iterator<Item = i32> {
+        (self.from..self.solid_from).chain(self.solid_to..self.to)
     }
 }
 
@@ -301,11 +338,17 @@ impl<'a> Canvas<'a> {
         if area.is_empty() {
             return;
         }
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
         for y in area.y0..area.y1 {
-            for x in area.x0..area.x1 {
+            let dy = y as f32 + 0.5 - rect.center_y();
+            let reach = continuous_corner_reach(half, radius, dy, 0.5, 0.5);
+            let row = Row::new(rect.center_x(), reach, area.x0, area.x1);
+            let at = y as usize * self.width;
+            self.pixels[at + row.solid_from as usize..at + row.solid_to as usize].fill(0);
+            for x in row.curve() {
                 let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
                 let kept = ((d + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
-                let px = &mut self.pixels[y as usize * self.width + x as usize];
+                let px = &mut self.pixels[at + x as usize];
                 let pair = |two: u32| (((two & 0x00FF_00FF) * kept) >> 8) & 0x00FF_00FF;
                 *px = pair(*px) | (pair(*px >> 8) << 8);
             }
@@ -439,7 +482,22 @@ impl<'a> Canvas<'a> {
                 let line = row_off + straight_x0 as usize..row_off + straight_x1 as usize;
                 blend_slice_constant(&mut self.pixels[line], src);
             }
-            for x in (bounds.x0..straight_x0).chain(straight_x1..bounds.x1) {
+            // Past it only the edge is asked of the curve: what is well inside is painted as it is.
+            let reach = continuous_corner_reach(half, r, dy, 0.5, 0.5);
+            let row = Row::new(cx, reach, bounds.x0, bounds.x1);
+            for (x0, x1) in [
+                (row.solid_from, row.solid_to.min(straight_x0)),
+                (row.solid_from.max(straight_x1), row.solid_to),
+            ] {
+                if x0 < x1 {
+                    let run = row_off + x0 as usize..row_off + x1 as usize;
+                    blend_slice_constant(&mut self.pixels[run], full_premul);
+                }
+            }
+            for x in row
+                .curve()
+                .filter(|x| !(straight_x0..straight_x1).contains(x))
+            {
                 let fx = x as f32 + 0.5;
                 let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
@@ -551,7 +609,10 @@ impl<'a> Canvas<'a> {
             } else {
                 (bounds.x1, bounds.x1)
             };
-            for x in (bounds.x0..skip_x0).chain(skip_x1..bounds.x1) {
+            // No shadow falls well inside the shape nor past its spread.
+            let reach = continuous_corner_reach(half, r, dy, 1.0, spread);
+            let row = Row::new(cx, reach, bounds.x0, bounds.x1);
+            for x in row.curve().filter(|x| !(skip_x0..skip_x1).contains(x)) {
                 let fx = x as f32 + 0.5;
                 let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 if d > -1.0 && d < spread {
@@ -607,7 +668,6 @@ impl<'a> Canvas<'a> {
         let cy = rect.center_y();
         let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
         let r = radius.clamp(0.0, half.x.min(half.y));
-        let span = continuous_corner_span(half, r);
         let inv_h = 1.0 / rect.height.max(1.0);
 
         for y in bounds.y0..bounds.y1 {
@@ -618,15 +678,12 @@ impl<'a> Canvas<'a> {
                 continue;
             }
             let col = top_col.lerp(bot_col, vt);
-            let dy = (fy - cy).abs();
             let row_off = (y as usize) * self.width;
 
-            for x in bounds.x0..bounds.x1 {
+            // The rim lies from 1.6 within the edge to 0.4 beyond it.
+            let reach = continuous_corner_reach(half, r, fy - cy, 1.6, 0.4);
+            for x in Row::new(cx, reach, bounds.x0, bounds.x1).curve() {
                 let fx = x as f32 + 0.5;
-                let dx = (fx - cx).abs();
-                if dx < half.x - span.max(3.0) && dy < half.y - 3.0 {
-                    continue;
-                }
                 let (d, _) = sdf_continuous_rect_with_grad(Vec2::new(fx - cx, fy - cy), half, r);
                 if d > -1.6 && d < 0.4 {
                     let ring = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0);
@@ -807,7 +864,15 @@ impl<'a> Canvas<'a> {
         } else {
             0.0
         };
-        let corner_cov = |x: i32, y: i32| -> f32 {
+        // How far from its middle a line of the bitmap is wholly kept, and from where wholly cut.
+        let reach_of = |y: i32| {
+            if rad <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                continuous_corner_reach(half, rad, y as f32 + 0.5 - cy, 0.5, 0.5)
+            }
+        };
+        let corner_cov = |x: i32, y: i32, (all_in, all_out): (f32, f32)| -> f32 {
             if rad <= 0.0 {
                 return 1.0;
             }
@@ -815,6 +880,12 @@ impl<'a> Canvas<'a> {
             let fy = y as f32 + 0.5 - cy;
             if fx.abs() < half.x - corner_span && fy.abs() < half.y - corner_span {
                 return 1.0;
+            }
+            if fx.abs() <= all_in {
+                return 1.0;
+            }
+            if fx.abs() >= all_out {
+                return 0.0;
             }
             let (d, _) = sdf_continuous_rect_with_grad(Vec2::new(fx, fy), half, rad);
             (0.5 - d).clamp(0.0, 1.0)
@@ -840,8 +911,9 @@ impl<'a> Canvas<'a> {
                 let iy1 = (sy1.ceil() as usize).clamp(iy0 + 1, sh);
                 let drow = (y as usize) * self.width;
                 let cover_y = covered(y, dst_rect.y, dst_rect.bottom());
+                let reach = reach_of(y);
                 for x in bounds.x0..bounds.x1 {
-                    let cc = corner_cov(x, y);
+                    let cc = corner_cov(x, y, reach);
                     if cc <= 1e-3 {
                         continue;
                     }
@@ -902,9 +974,10 @@ impl<'a> Canvas<'a> {
             let srow1 = &bmp.bgra_premul[iy1 * sw..(iy1 + 1) * sw];
             let drow = (y as usize) * self.width;
             let cover_y = covered(y, dst_rect.y, dst_rect.bottom());
+            let reach = reach_of(y);
 
             for x in bounds.x0..bounds.x1 {
-                let cc = corner_cov(x, y);
+                let cc = corner_cov(x, y, reach);
                 if cc <= 1e-3 {
                     continue;
                 }
@@ -1134,6 +1207,338 @@ mod tests {
                 [0, 8, 16, 24].map(|at| ((a >> at) & 0xFF).abs_diff((b >> at) & 0xFF))
             });
             assert!(apart.max().unwrap_or(0) <= 1, "to {to}");
+        }
+    }
+}
+
+/// Each of the rounded drawings, held to the one that asks the curve at every pixel.
+#[cfg(test)]
+mod every_pixel {
+    use super::*;
+
+    /// `fill_rounded_rect`, a pixel at a time.
+    fn fill(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, argb: u32) {
+        let alpha = (argb >> 24) & 0xFF;
+        if alpha == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (rect.width * 0.5).min(rect.height * 0.5));
+        if r <= 0.5 {
+            canvas.fill_rect(rect, argb);
+            return;
+        }
+        let around = inflate(rect, 1.0);
+        let bounds = ClipRect::from_rect_f(around).intersect(canvas.clip);
+        let base_a = alpha as f32 / 255.0;
+        let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
+        let (cx, cy) = (rect.center_x(), rect.center_y());
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let span = continuous_corner_span(half, r);
+        let curve = |x: i32, y: i32| {
+            let p = Vec2::new(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            (0.5 - sdf_continuous_rect(p, half, r)).clamp(0.0, 1.0)
+        };
+        for y in bounds.y0..bounds.y1 {
+            // Between the corners the sides are straight, and between the sides all is inside.
+            let sides = y >= (rect.y + span + 1.0).ceil() as i32
+                && y < (rect.bottom() - span - 1.0).floor() as i32;
+            let left = ((rect.x + 1.5).ceil() as i32).clamp(bounds.x0, bounds.x1.max(bounds.x0));
+            let right = ((rect.right() - 1.5).floor() as i32).clamp(left, bounds.x1.max(left));
+            // The straight part of the top and bottom is one colour along a line.
+            let first =
+                ((rect.x + span + 1.0).ceil() as i32).clamp(bounds.x0, bounds.x1.max(bounds.x0));
+            let last =
+                ((rect.right() - span - 1.0).floor() as i32).clamp(first, bounds.x1.max(first));
+            for x in bounds.x0..bounds.x1 {
+                let cov = if sides {
+                    if x >= left && x < right {
+                        1.0
+                    } else {
+                        (0.5 - ((x as f32 + 0.5 - cx).abs() - half.x)).clamp(0.0, 1.0)
+                    }
+                } else if x >= first && x < last {
+                    if (y as f32 + 0.5 - cy).abs() <= half.y - 1.0 {
+                        1.0
+                    } else {
+                        curve(first, y)
+                    }
+                } else {
+                    curve(x, y)
+                };
+                if cov > 1e-3 {
+                    canvas.blend_pixel(x, y, pack_premul_argb(col, base_a * cov));
+                }
+            }
+        }
+    }
+
+    fn gradient(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bottom: u32) {
+        let y0 = canvas.clip.y0.max(rect.y.floor() as i32);
+        let y1 = canvas.clip.y1.min(rect.bottom().ceil() as i32);
+        for y in y0..y1 {
+            let t = ((y as f32 + 0.5 - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+            let mut line = canvas.with_clip(ClipRect::from_rect_f(RectF::new(
+                rect.x.floor(),
+                y as f32,
+                rect.width.ceil() + 1.0,
+                1.0,
+            )));
+            fill(&mut line, rect, radius, blend_straight(top, bottom, t));
+        }
+    }
+
+    fn clear(canvas: &mut Canvas<'_>, rect: RectF, radius: f32) {
+        let area = ClipRect::from_rect_f(rect).intersect(canvas.clip);
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+                let kept = ((d + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
+                let px = &mut canvas.pixels[y as usize * canvas.width + x as usize];
+                let pair = |two: u32| (((two & 0x00FF_00FF) * kept) >> 8) & 0x00FF_00FF;
+                *px = pair(*px) | (pair(*px >> 8) << 8);
+            }
+        }
+    }
+
+    fn rim(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bottom: u32) {
+        if rect.width <= 2.0 || rect.height <= 2.0 {
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(inflate(rect, 1.5)).intersect(canvas.clip);
+        let alpha = |c: u32| ((c >> 24) & 0xFF) as f32 / 255.0;
+        let (top_a, bot_a) = (alpha(top), alpha(bottom));
+        let top_col = ColorRgb::from_xrgb(top & 0x00FF_FFFF);
+        let bot_col = ColorRgb::from_xrgb(bottom & 0x00FF_FFFF);
+        let (cx, cy) = (rect.center_x(), rect.center_y());
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let r = radius.clamp(0.0, half.x.min(half.y));
+        for y in bounds.y0..bounds.y1 {
+            let vt = ((y as f32 + 0.5 - rect.y) * (1.0 / rect.height.max(1.0))).clamp(0.0, 1.0);
+            let a_line = top_a + (bot_a - top_a) * vt;
+            if a_line <= 1e-3 {
+                continue;
+            }
+            let col = top_col.lerp(bot_col, vt);
+            for x in bounds.x0..bounds.x1 {
+                let p = Vec2::new(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d = sdf_continuous_rect(p, half, r);
+                if d > -1.6 && d < 0.4 {
+                    let a = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0) * a_line;
+                    if a > 1e-3 {
+                        canvas.blend_pixel(x, y, pack_premul_argb(col, a));
+                    }
+                }
+            }
+        }
+    }
+
+    fn shadow(
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        radius: f32,
+        spread: f32,
+        offset_y: f32,
+        argb: u32,
+    ) {
+        let base_a = ((argb >> 24) & 0xFF) as f32 / 255.0;
+        if base_a <= 1e-3 || spread <= 0.5 {
+            return;
+        }
+        let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
+        let shifted = RectF::new(rect.x, rect.y + offset_y, rect.width, rect.height);
+        let bounds = ClipRect::from_rect_f(inflate(shifted, spread)).intersect(canvas.clip);
+        let (cx, cy) = (shifted.center_x(), shifted.center_y());
+        let half = Vec2::new(shifted.width * 0.5, shifted.height * 0.5);
+        let r = radius.clamp(0.0, half.x.min(half.y));
+        let span = continuous_corner_span(half, r);
+        for y in bounds.y0..bounds.y1 {
+            let dy = (y as f32 + 0.5 - cy).abs();
+            // What the shape itself covers and is left out.
+            let skip = if dy <= half.y - span {
+                (half.x - 1.5).max(0.0)
+            } else if dy < half.y - 2.0 {
+                (half.x - span).max(0.0)
+            } else {
+                0.0
+            };
+            let from = ((cx - skip - 0.5).ceil() as i32).clamp(bounds.x0, bounds.x1.max(bounds.x0));
+            let to = ((cx + skip - 0.5).floor() as i32 + 1).clamp(from, bounds.x1.max(from));
+            for x in bounds.x0..bounds.x1 {
+                if skip > 0.0 && x >= from && x < to {
+                    continue;
+                }
+                let p = Vec2::new(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d = sdf_continuous_rect(p, half, r);
+                if d > -1.0 && d < spread {
+                    let t = (1.0 - (d.max(0.0) * (1.0 / spread))).clamp(0.0, 1.0);
+                    let a = t * t * base_a;
+                    if a > 1e-3 {
+                        canvas.blend_pixel(x, y, pack_premul_argb(col, a));
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a corner covers of a pixel only dims the bitmap there: each pixel is the square one,
+    /// that much less opaque.
+    fn bitmap(canvas: &mut Canvas<'_>, bmp: &IconBitmap, rect: RectF, radius: f32, opacity: f32) {
+        if opacity <= 1e-3 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(rect).intersect(canvas.clip);
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let (cx, cy) = (rect.center_x(), rect.center_y());
+        let rad = radius.max(0.0).clamp(0.0, half.x.min(half.y));
+        let span = if rad > 0.0 {
+            continuous_corner_span(half, rad)
+        } else {
+            0.0
+        };
+        for y in bounds.y0..bounds.y1 {
+            for x in bounds.x0..bounds.x1 {
+                let p = Vec2::new(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let cov = if rad <= 0.0 || (p.x.abs() < half.x - span && p.y.abs() < half.y - span)
+                {
+                    1.0
+                } else {
+                    (0.5 - sdf_continuous_rect(p, half, rad)).clamp(0.0, 1.0)
+                };
+                if cov > 1e-3 {
+                    let one = ClipRect {
+                        x0: x,
+                        y0: y,
+                        x1: x + 1,
+                        y1: y + 1,
+                    };
+                    canvas
+                        .with_clip(one)
+                        .blit_bitmap_rounded(bmp, rect, 0.0, opacity * cov);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_rounded_drawing_is_the_same_to_the_bit_as_asking_the_curve_at_every_pixel() {
+        // Buttons, pills, rows and cards, then a few of them at each scale of a screen.
+        let mut sizes = vec![
+            (1.5, 1.5),
+            (3.0, 2.0),
+            (7.0, 7.0),
+            (16.0, 16.0),
+            (31.5, 18.25),
+            (23.0, 57.0),
+            (64.0, 28.0),
+            (78.0, 78.0),
+            (150.5, 9.0),
+        ];
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            sizes.extend([
+                (34.0 * s, 34.0 * s),
+                (52.0 * s, 22.0 * s),
+                (60.0 * s, 44.0 * s),
+            ]);
+        }
+        // Of the half of the shorter side: none, the squircle, where it turns round, and past it.
+        let ratios = [
+            0.0, 0.03, 0.12, 0.3, 0.55, 0.72, 0.8, 0.9, 0.94, 0.999, 1.0, 2.5,
+        ];
+        let places = [
+            (8.0, 8.0),
+            (8.25, 8.5),
+            (7.7, 9.123),
+            (-6.3, -2.8),
+            (8.999, 7.001),
+        ];
+        let colours = [0xFF3A_3A3C, 0x8040_70C0, 0x03FF_FFFF, 0xFFF2_F2F7];
+        let bmp = IconBitmap::new(
+            40,
+            40,
+            (0..1600u32)
+                .map(|i| straight_to_premul(i.wrapping_mul(2_654_435_761) | 0x2000_0000))
+                .collect(),
+        );
+
+        let mut case = 0;
+        for &(w, h) in &sizes {
+            for ratio in ratios {
+                for turn in 0..2 {
+                    case += 1;
+                    let (x, y) = places[(case + turn) % places.len()];
+                    let rect = RectF::new(x, y, w, h);
+                    let radius = ratio * w.min(h) * 0.5;
+                    let colour = colours[case % colours.len()];
+                    let other = colours[(case / 3 + 1) % colours.len()];
+                    let spread = [2.0, 7.5][case / 2 % 2];
+                    let drop = [0.0, 1.5][case / 5 % 2];
+                    let opacity = [1.0, 0.6][case / 7 % 2];
+                    let (cw, ch) = (w as usize + 24, h as usize + 24);
+                    let cut = (turn == 1).then(|| {
+                        ClipRect::from_rect_f(RectF::new(
+                            x + w * 0.31,
+                            y + h * 0.07,
+                            w * 0.55,
+                            h * 0.8,
+                        ))
+                    });
+                    let page: Vec<u32> = (0..(cw * ch) as u32)
+                        .map(|i| straight_to_premul(i.wrapping_mul(2_246_822_519) | 0x4000_0000))
+                        .collect();
+                    let same = |what: &str,
+                                quick: &dyn Fn(&mut Canvas<'_>),
+                                whole: &dyn Fn(&mut Canvas<'_>)| {
+                        let paint = |draw: &dyn Fn(&mut Canvas<'_>)| {
+                            let mut pixels = page.clone();
+                            let mut canvas = Canvas::new(&mut pixels, cw, ch);
+                            match cut {
+                                Some(cut) => draw(&mut canvas.with_clip(cut)),
+                                None => draw(&mut canvas),
+                            }
+                            pixels
+                        };
+                        let (quick, whole) = (paint(quick), paint(whole));
+                        if let Some(at) = (0..quick.len()).find(|&i| quick[i] != whole[i]) {
+                            panic!(
+                                "{what} of {rect:?}, radius {radius}, colour {colour:08x}, \
+                                 clip {cut:?}: pixel ({}, {}) is {:08x} and not {:08x}",
+                                at % cw,
+                                at / cw,
+                                quick[at],
+                                whole[at]
+                            );
+                        }
+                    };
+                    same(
+                        "fill",
+                        &|c| c.fill_rounded_rect(rect, radius, colour),
+                        &|c| fill(c, rect, radius, colour),
+                    );
+                    same(
+                        "gradient",
+                        &|c| c.fill_rounded_gradient(rect, radius, colour, other),
+                        &|c| gradient(c, rect, radius, colour, other),
+                    );
+                    same("clear", &|c| c.clear_rounded_rect(rect, radius), &|c| {
+                        clear(c, rect, radius)
+                    });
+                    same(
+                        "rim",
+                        &|c| c.stroke_rounded_rect_specular(rect, radius, colour, other),
+                        &|c| rim(c, rect, radius, colour, other),
+                    );
+                    same(
+                        "shadow",
+                        &|c| c.draw_rounded_shadow(rect, radius, spread, drop, colour),
+                        &|c| shadow(c, rect, radius, spread, drop, colour),
+                    );
+                    same(
+                        "bitmap",
+                        &|c| c.blit_bitmap_rounded(&bmp, rect, radius, opacity),
+                        &|c| bitmap(c, &bmp, rect, radius, opacity),
+                    );
+                }
+            }
         }
     }
 }

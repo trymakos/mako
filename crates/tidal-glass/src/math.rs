@@ -245,6 +245,117 @@ pub fn sdf_continuous_rect(p: Vec2, half_size: Vec2, corner_radius: f32) -> f32 
     sdf_continuous_rect_with_grad(p, half_size, corner_radius).0
 }
 
+/// What a line of a continuous rounded rectangle, `dy` from its middle, says without asking its
+/// curve: every point with `|x|` up to the first number is `inside` or more within the edge
+/// (`sdf_continuous_rect <= -inside`), and every point with `|x|` from the second on is `outside`
+/// or more beyond it. Between the two the curve has to be asked. The first is below zero where no
+/// point of the line is known to be inside. `inside` and `outside` are not negative.
+#[inline]
+pub fn continuous_corner_reach(
+    half_size: Vec2,
+    corner_radius: f32,
+    dy: f32,
+    inside: f32,
+    outside: f32,
+) -> (f32, f32) {
+    // To spare for rounding.
+    const SPARE: f32 = 1.0 / 64.0;
+    // The quartic's distance is divided by a slope from 2^-1/4 to 1: up to this much longer.
+    const LONGEST: f32 = 1.189_207_1;
+
+    let half = Vec2::new(half_size.x.max(0.0), half_size.y.max(0.0));
+    let mix = continuous_corner_mix(half, corner_radius);
+    // As the curve takes it near its ends.
+    let mix = if mix <= 1e-4 {
+        0.0
+    } else if mix >= 1.0 - 1e-4 {
+        1.0
+    } else {
+        mix
+    };
+    let r = continuous_corner_span(half, corner_radius);
+    // How far the line goes before the corner begins, and how far up the corner it is.
+    let (straight, up) = (half.x - r, dy.abs() - (half.y - r));
+
+    // Where the circle and the quartic of a span `of` are, this far up.
+    let circle = |of: f32| (of * of - up * up).sqrt();
+    let quartic = |of: f32| {
+        let (of, up) = (of * of, up * up);
+        (of * of - up * up).sqrt().sqrt()
+    };
+    // In a corner the curve goes `mix` of the way from the distance to the circle of the span to
+    // the one to its quartic. This is that with the quartic's `times` longer, and how fast it
+    // rises along the line. It only bends upwards.
+    let sum = |x: f32, times: f32| {
+        let by_circle = (x * x + up * up).sqrt();
+        let by_quartic = (x * x * x * x + up * up * up * up).sqrt().sqrt();
+        let (round, square) = (1.0 - mix, mix * times);
+        let lean = x / by_quartic;
+        (
+            round * (by_circle - r) + square * (by_quartic - r),
+            round * x / by_circle + square * lean * lean * lean,
+        )
+    };
+
+    // A step of Newton's from further out toward where the sum reaches `height`: as it only bends
+    // upwards, it ends there or past it. Held to `least`, known to be short of it, for where the sum
+    // is so flat that rounding would throw the step far.
+    let newton = |x: f32, height: f32, times: f32, least: f32| {
+        let (at, rise) = sum(x, times);
+        if rise > 0.0 {
+            (x - ((at - height) / rise).max(0.0)).max(least)
+        } else {
+            x
+        }
+    };
+
+    let within = r - inside - SPARE;
+    let all_in = if up > within {
+        -1.0
+    } else if up <= 0.0 {
+        straight + within
+    } else if mix == 0.0 {
+        straight + circle(within)
+    } else {
+        // Inside the quartic the sum is never under the curve. Where the straight line from the
+        // circle's answer to one just past the depth reaches it, the sum itself is still deeper.
+        let (near, depth) = (circle(within), within - r);
+        let far = newton(quartic(within), depth, 1.0, near);
+        let (at_near, at_far) = (sum(near, 1.0).0, sum(far, 1.0).0);
+        let part = if at_far > at_near {
+            ((depth - at_near) / (at_far - at_near)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        straight + near + (far - near) * part
+    };
+
+    let beyond = r + outside + SPARE;
+    let all_out = if up >= beyond {
+        0.0
+    } else if up <= 0.0 {
+        straight + beyond
+    } else if mix == 0.0 {
+        straight + circle(beyond)
+    } else {
+        // With the quartic's part at its longest inside the quartic, where it is negative, the sum
+        // is never over the curve and still rises: from its height on, all is outside.
+        let height = beyond - r;
+        let (knee, least) = if up < r {
+            (quartic(r), circle(r))
+        } else {
+            (0.0, 0.0)
+        };
+        straight
+            + if up < r && sum(knee, LONGEST).0 >= height {
+                newton(knee, height, LONGEST, least)
+            } else {
+                newton(quartic(beyond), height, 1.0, least)
+            }
+    };
+    (all_in, all_out)
+}
+
 /// Exact horizontal half-extent of a continuous rounded rectangle at vertical offset `dy >= 0`
 /// from its center. Returns `0.0` when `dy > half_y`.
 #[inline]
@@ -720,6 +831,60 @@ mod tests {
             },
         );
         assert!(v.is_finite());
+    }
+
+    #[test]
+    fn what_a_line_says_without_its_curve_is_what_the_curve_says() {
+        let halves = [
+            (40.0, 40.0),
+            (78.0, 78.0),
+            (60.0, 22.0),
+            (22.0, 60.0),
+            (100.0, 60.0),
+            (3.0, 2.0),
+            (0.5, 0.5),
+        ];
+        let ratios = [0.0, 0.05, 0.3, 0.72, 0.8, 0.85, 0.9, 0.94, 1.0, 2.0];
+        for (hx, hy) in halves {
+            let half = Vec2::new(hx, hy);
+            for ratio in ratios {
+                let r = ratio * f32::min(hx, hy);
+                for (inside, outside) in [(0.5, 0.5), (1.6, 0.4), (1.0, 8.0)] {
+                    let mut dy = -0.1;
+                    while dy <= hy + outside + 1.0 {
+                        let (all_in, all_out) =
+                            continuous_corner_reach(half, r, dy, inside, outside);
+                        let check = |x: f32| {
+                            let d = sdf_continuous_rect(Vec2::new(x, dy), half, r);
+                            assert!(
+                                (x > all_in || d <= -inside) && (x < all_out || d >= outside),
+                                "{half:?} radius {r}, ({x}, {dy}): {d}, reach {all_in}..{all_out}"
+                            );
+                        };
+                        // The very ends, and points all along the line.
+                        for end in [all_in, all_out] {
+                            if end >= 0.0 && end.is_finite() {
+                                check(end);
+                            }
+                        }
+                        let mut x = 0.0;
+                        while x <= hx + outside + 1.0 {
+                            check(x);
+                            x += 0.37;
+                        }
+                        dy += 0.29;
+                    }
+                }
+                // Away from the top only the edge itself is left to the curve, whatever the corner.
+                if f32::min(hx, hy) >= 20.0 {
+                    let (all_in, all_out) = continuous_corner_reach(half, r, hy * 0.7, 0.5, 0.5);
+                    assert!(
+                        all_out - all_in < 2.5,
+                        "{half:?} radius {r}: {all_in}..{all_out} is asked of the curve"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
