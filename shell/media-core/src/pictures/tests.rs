@@ -461,6 +461,45 @@ fn a_camera_on_its_side_still_gives_an_upright_picture() {
 }
 
 #[test]
+fn a_picture_turned_a_band_at_a_time_is_the_same() {
+    let (w, h) = (5u32, 7u32);
+    let held = of(w, h, &(0..w * h).collect::<Vec<_>>());
+    for told in 0..=8 {
+        let all = upright(held.clone(), told);
+        let mut made = Picture::new(all.width, all.height).unwrap();
+        for top in (0..h).step_by(3) {
+            let rows = 3.min(h - top);
+            let dots = &held.pixels[(top * w) as usize..((top + rows) * w) as usize];
+            let band = upright(of(w, rows, dots), told);
+            let (x, y) = upright_at(told, (top, rows), h);
+            for (i, &px) in band.pixels.iter().enumerate() {
+                let (bx, by) = (i as u32 % band.width, i as u32 / band.width);
+                made.pixels[((y + by) * all.width + x + bx) as usize] = px;
+            }
+        }
+        assert_eq!(made, all, "held as {told}");
+    }
+}
+
+#[test]
+fn a_look_at_the_bands_tells_what_one_at_the_picture_does() {
+    let dots: Vec<u32> = (0..90_000u32)
+        .map(|i| ((i % 256) << 24) | (i % 7))
+        .collect();
+    let mut bands = Glance::at(dots.len());
+    for band in dots.chunks(1_237) {
+        bands.over(band);
+    }
+    let mut all = Glance::at(dots.len());
+    all.over(&dots);
+    assert_eq!(
+        format!("{bands:?}").split("clear").last(),
+        format!("{all:?}").split("clear").last()
+    );
+    assert_eq!(bands.tells(), Through::Dark);
+}
+
+#[test]
 fn the_size_is_told_by_the_first_bytes() {
     let png = joined(&[
         b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR",

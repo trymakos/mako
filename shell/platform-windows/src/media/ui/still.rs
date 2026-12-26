@@ -14,13 +14,13 @@ use mako_ui::widgets::scrollbar::{
     overlay_scrollbar_thumb,
 };
 use media_core::kinds::Kind;
-use media_core::look::{Fit, Look, Part};
+use media_core::look::{Fit, Held, Look, Part};
 use media_core::pictures::Through;
 use shell_ui::RectF;
 
 use super::words::Words;
 use crate::media::WakeCallback;
-use crate::media::still::{Failure, Opened, Shape, StillReader, Tile, Told, Want};
+use crate::media::still::{Dots, Failure, Opened, Piece, Shape, StillReader, Tile, Told, Want};
 
 /// The zoom goes where it was sent without swinging past it.
 const ZOOM: SpringSpec = SpringSpec {
@@ -114,16 +114,21 @@ impl Sheets {
 
     /// What has to be drawn for what shows now, what shows first.
     fn wants(&self) -> Vec<Want> {
+        self.wants_as(&self.look)
+    }
+
+    /// What has to be drawn for it to show as `look` has it.
+    fn wants_as(&self, look: &Look) -> Vec<Want> {
         let mut wants = Vec::new();
         let mut later = Vec::new();
         let most = self.most();
-        let showing = self.look.showing();
-        let beside = showing.start.saturating_sub(1)..(showing.end + 1).min(self.look.len());
+        let showing = look.showing();
+        let beside = showing.start.saturating_sub(1)..(showing.end + 1).min(look.len());
         for sheet in beside {
-            let whole = self.look.size(sheet);
+            let whole = look.size(sheet);
             let drawn = self.drawn.get(&sheet);
             let fits = u64::from(whole.0) * u64::from(whole.1) <= most;
-            let shows = showing.contains(&sheet) && self.look.seen(sheet).is_some();
+            let shows = showing.contains(&sheet) && look.seen(sheet).is_some();
             let has_whole = drawn.and_then(|d| d.whole.as_ref());
             if fits {
                 if has_whole.is_none_or(|tile| tile.want.whole != whole) {
@@ -133,10 +138,7 @@ impl Sheets {
                 }
                 continue;
             }
-            if shows
-                && let (Some(part), Some(seen)) =
-                    (self.look.part(sheet, most), self.look.seen(sheet))
-            {
+            if shows && let (Some(part), Some(seen)) = (look.part(sheet, most), look.seen(sheet)) {
                 let is_there = drawn
                     .and_then(|d| d.detail.as_ref())
                     .is_some_and(|tile| tile.want.whole == whole && tile.want.part.holds(&seen));
@@ -175,7 +177,9 @@ impl Sheets {
             }
             self.through = tile.through;
             drawn.whole = Some(tile);
-            if whole == now {
+            // A sharper one stays over it on the way to another size.
+            let is_sharper = |detail: &Tile| detail.want.whole.0 > whole.0;
+            if whole == now || !drawn.detail.as_ref().is_some_and(is_sharper) {
                 drawn.detail = None;
             }
         } else {
@@ -184,12 +188,13 @@ impl Sheets {
         true
     }
 
-    /// Lets go of what is far from what shows.
+    /// Lets go of what is far from what shows, and of parts of a sheet that is there whole.
     fn drop_far(&mut self) {
         let showing = self.look.showing();
         let near = showing.start.saturating_sub(1)..showing.end + 1;
         self.drawn.retain(|sheet, drawn| {
-            if !showing.contains(sheet) {
+            let whole = drawn.whole.as_ref().map(|tile| tile.want.whole);
+            if !showing.contains(sheet) || whole == Some(self.look.size(*sheet)) {
                 drawn.detail = None;
             }
             near.contains(sheet)
@@ -202,12 +207,14 @@ impl Sheets {
         RectF::new(at.x + place.x, at.y + place.y, place.width, place.height)
     }
 
-    fn paint(&self, canvas: &mut Canvas<'_>, area: RectF, scale: f32, dark: bool) {
+    /// What shows of them in `area`, the first at the bottom.
+    fn pieces(&self, area: RectF, scale: f32, dark: bool) -> Vec<Piece<'_>> {
+        let mut pieces = Vec::new();
         for i in self.look.showing() {
-            let place = self.place(i, area);
-            if self.look.seen(i).is_none() || !canvas.is_visible(place) {
+            let Some(seen) = self.look.seen(i) else {
                 continue;
-            }
+            };
+            let place = self.place(i, area);
             if self.is_column() {
                 let edge = scale.round().max(1.0);
                 let around = RectF::new(
@@ -216,16 +223,39 @@ impl Sheets {
                     place.width + edge * 2.0,
                     place.height + edge * 2.0,
                 );
-                canvas.fill_rect(around, if dark { 0x66_000000 } else { 0x26_000000 });
-                canvas.fill_rect(place, if dark { 0xFF_D8D8DC } else { 0xFF_FFFFFF });
+                let shade = if dark { 0x66_000000 } else { 0x26_000000 };
+                pieces.push(Piece::Plain(around, shade));
+                let paper = if dark { 0xFF_D8D8DC } else { 0xFF_FFFFFF };
+                pieces.push(Piece::Plain(place, paper));
             }
             let Some(drawn) = self.drawn.get(&i) else {
                 continue;
             };
-            if !self.is_column() && self.through != Through::No {
-                squares(canvas, place, area, scale, self.through == Through::Light);
+            let is_seen_through = !self.is_column() && self.through != Through::No;
+            if is_seen_through {
+                pieces.push(Piece::Squares {
+                    at: place,
+                    side: (9.0 * scale).round(),
+                    // Dark ones behind a light picture.
+                    colours: if self.through == Through::Light {
+                        (0xFF_2A2A2E, 0xFF_35353A)
+                    } else {
+                        (0xFF_FFFFFF, 0xFF_E9E9EC)
+                    },
+                });
             }
-            for tile in [&drawn.whole, &drawn.detail].into_iter().flatten() {
+            let size = self.look.size(i);
+            // The whole does alone when it is as sharp as it shows, and so does a part of the size
+            // it shows in with all that is seen in it.
+            let is_enough = |whole: &Tile| whole.want.whole.0 >= size.0;
+            let covers = |detail: &Tile| detail.want.whole == size && detail.want.part.holds(&seen);
+            let (mut whole, mut detail) = (drawn.whole.as_ref(), drawn.detail.as_ref());
+            if whole.is_some_and(is_enough) {
+                detail = None;
+            } else if detail.is_some_and(covers) {
+                whole = None;
+            }
+            for tile in [whole, detail].into_iter().flatten() {
                 let Want { whole, part, .. } = tile.want;
                 let (by_x, by_y) = (place.width / whole.0 as f32, place.height / whole.1 as f32);
                 let at = RectF::new(
@@ -234,22 +264,36 @@ impl Sheets {
                     part.width as f32 * by_x,
                     part.height as f32 * by_y,
                 );
-                canvas.blit_bitmap(&tile.bitmap, at, 1.0);
+                pieces.push(Piece::Tile(at, tile));
+            }
+        }
+        pieces
+    }
+}
+
+/// Paints `piece` as the display's card does (`still_layer.hlsl`), where there is none to do it.
+fn paint_piece(canvas: &mut Canvas<'_>, piece: &Piece<'_>, area: RectF) {
+    match piece {
+        Piece::Plain(at, colour) => canvas.fill_rect(*at, *colour),
+        Piece::Squares { at, side, colours } => squares(canvas, *at, area, *side, *colours),
+        Piece::Tile(at, tile) => {
+            if let Dots::Here(bitmap) = &tile.dots {
+                canvas.blit_bitmap(bitmap, *at, 1.0);
             }
         }
     }
 }
 
-/// The squares behind a picture that is seen through, dark ones behind a light picture.
-fn squares(canvas: &mut Canvas<'_>, place: RectF, area: RectF, scale: f32, dark: bool) {
-    let (plain, other) = if dark {
-        (0xFF_2A2A2E, 0xFF_35353A)
-    } else {
-        (0xFF_FFFFFF, 0xFF_E9E9EC)
-    };
+/// The squares behind a picture that is seen through.
+fn squares(
+    canvas: &mut Canvas<'_>,
+    place: RectF,
+    area: RectF,
+    side: f32,
+    (plain, other): (u32, u32),
+) {
     canvas.fill_rect(place, plain);
     let mut canvas = canvas.with_clip(ClipRect::from_rect_f(place));
-    let side = (9.0 * scale).round();
     let first = |from: f32, start: f32| ((start - from) / side).floor().max(0.0) as i32;
     let last = |end: f32, start: f32| ((end - start) / side).ceil() as i32;
     let columns = first(place.x, area.x)..last(place.right().min(area.right()), place.x);
@@ -298,6 +342,8 @@ pub(crate) struct Shown {
 pub(crate) struct News {
     pub redraw: Option<RectF>,
     pub beside: Option<Vec<PathBuf>>,
+    /// It is at rest, and what it was drawn from is gone.
+    pub rests: bool,
 }
 
 pub(crate) struct StillView {
@@ -315,6 +361,8 @@ pub(crate) struct StillView {
     zoom: DampedSpring,
     /// The point of the area that stays where it is, and what the size follows at the end.
     anchor: (f32, f32),
+    /// What was under that point as the zoom began, or since something else moved it.
+    held: Option<Held>,
     fit: Fit,
     hand: Option<Hand>,
     over_bar: bool,
@@ -322,6 +370,10 @@ pub(crate) struct StillView {
     plays: bool,
     /// What the reader was last told: whether it goes on.
     goes_on: bool,
+    /// The size and the still point that were asked for while on the way there.
+    ahead: Option<(f32, (f32, f32))>,
+    /// The display's card shows it.
+    on_card: bool,
 }
 
 impl StillView {
@@ -330,10 +382,11 @@ impl StillView {
         path: PathBuf,
         kind: Kind,
         beside: bool,
+        on_card: bool,
         wake: WakeCallback,
         before: Option<Self>,
     ) -> Option<Self> {
-        let reader = StillReader::open(path.clone(), kind, beside, wake)?;
+        let reader = StillReader::open(path.clone(), kind, beside, on_card, wake)?;
         let before = before.and_then(|mut view| {
             if view.is_seen() {
                 view.before = None;
@@ -355,12 +408,15 @@ impl StillView {
             scroll: SmoothScroller::new(),
             zoom: DampedSpring::new(0.0, ZOOM),
             anchor: (0.0, 0.0),
+            held: None,
             fit: Fit::Whole,
             hand: None,
             over_bar: false,
             moves: false,
             plays: true,
             goes_on: false,
+            ahead: None,
+            on_card,
         })
     }
 
@@ -452,6 +508,10 @@ impl StillView {
                     news.redraw = Some(self.area);
                 }
                 Told::Drawn(tile) => {
+                    // From before the window drew it itself.
+                    if !self.on_card && matches!(tile.dots, Dots::OnCard(_)) {
+                        continue;
+                    }
                     let Body::Sheets(sheets) = &mut self.body else {
                         continue;
                     };
@@ -468,6 +528,7 @@ impl StillView {
                 }
                 Told::Ended => (self.plays, self.goes_on) = (false, false),
                 Told::Beside(files) => news.beside = Some(files),
+                Told::Rests => news.rests = true,
             }
         }
         news
@@ -509,6 +570,7 @@ impl StillView {
             let is_wider = area.width != self.area.width || scale != self.scale;
             let new_scale = scale != self.scale;
             (self.area, self.scale) = (area, scale);
+            self.held = None;
             match &mut self.body {
                 Body::Opening => {}
                 Body::Sheets(sheets) => {
@@ -542,18 +604,46 @@ impl StillView {
 
     /// Asks for what shows and is not drawn yet.
     fn ask(&mut self) {
-        // While the size changes, each drawing would be thrown away for the next.
-        if self.zoom.is_moving() {
+        let Body::Sheets(sheets) = &mut self.body else {
             return;
-        }
-        if let Body::Sheets(sheets) = &mut self.body {
-            sheets.drop_far();
-            let wants = sheets.wants();
-            if wants.iter().any(|want| !sheets.pending.contains(want)) {
+        };
+        if self.zoom.is_moving() {
+            // Not for each size on the way, but once for the one it goes to: it is sharp as it
+            // arrives, or soon after.
+            let there = (self.zoom.target, self.anchor);
+            if self.ahead.replace(there) != Some(there) {
+                let mut look = sheets.look.clone();
+                let held = self.held.unwrap_or_else(|| look.hold(there.1));
+                look.choose_zoom_of(there.0.exp(), held);
+                if self.fit != Fit::Free {
+                    look.set_fit(self.fit);
+                }
+                let wants = sheets.wants_as(&look);
                 sheets.pending.clone_from(&wants);
                 self.reader.draw(wants);
             }
+            return;
         }
+        self.ahead = None;
+        sheets.drop_far();
+        let wants = sheets.wants();
+        if wants.iter().any(|want| !sheets.pending.contains(want)) {
+            sheets.pending.clone_from(&wants);
+            self.reader.draw(wants);
+        }
+    }
+
+    /// The display's card does not show it: the window draws it from here on.
+    pub(crate) fn without_card(&mut self) {
+        self.on_card = false;
+        self.reader.without_card();
+        self.before = None;
+        self.ahead = None;
+        if let Body::Sheets(sheets) = &mut self.body {
+            sheets.drawn.clear();
+            sheets.pending.clear();
+        }
+        self.ask();
     }
 
     /// Nobody sees it: what was drawn goes, and comes back when somebody does.
@@ -581,15 +671,20 @@ impl StillView {
 
     pub(crate) fn step(&mut self, dt: f32, motion: MotionPreference) -> bool {
         self.scroll.set_reduced_motion(motion.is_reduced());
+        if self.zoom.is_moving() || self.scroll.is_animating() || self.hand.is_some() {
+            self.reader.stir();
+        }
         let mut moved = false;
         if self.zoom.is_moving()
             && let Body::Sheets(sheets) = &mut self.body
         {
             self.zoom.step_with_motion(dt, motion);
+            let held = self.held.unwrap_or_else(|| sheets.look.hold(self.anchor));
+            self.held = Some(held);
             if self.zoom.is_moving() {
-                sheets.look.choose_zoom(self.zoom.value.exp(), self.anchor);
+                sheets.look.choose_zoom_of(self.zoom.value.exp(), held);
             } else {
-                sheets.look.choose_zoom(self.zoom.target.exp(), self.anchor);
+                sheets.look.choose_zoom_of(self.zoom.target.exp(), held);
                 if self.fit != Fit::Free {
                     sheets.look.set_fit(self.fit);
                     self.zoom.snap(sheets.look.zoom().ln());
@@ -611,6 +706,7 @@ impl StillView {
 
     fn follow_scroll(&mut self) {
         let y = self.scroll.offset().round();
+        self.held = None;
         if let Body::Sheets(sheets) = &mut self.body {
             sheets.look.scroll_to(sheets.look.at().0, y);
         }
@@ -638,7 +734,7 @@ impl StillView {
             self.zoom.snap(sheets.look.zoom().ln());
         }
         self.zoom.set_target(zoom.ln());
-        self.anchor = anchor;
+        (self.anchor, self.held) = (anchor, None);
         if !self.zoom.is_moving() {
             sheets.look.set_fit(self.fit);
         }
@@ -769,6 +865,7 @@ impl StillView {
         };
         let (x, y) = sheets.look.at();
         sheets.look.scroll_to((x + dx).round(), y);
+        self.held = None;
         sheets.look.ends().0 > 0.0
     }
 
@@ -901,6 +998,7 @@ impl StillView {
                     sheets
                         .look
                         .scroll_to((at.0 + from.0 - x).round(), (at.1 + from.1 - y).round());
+                    self.held = None;
                     let y = sheets.look.at().1;
                     self.scroll.jump_to(y);
                 }
@@ -912,23 +1010,58 @@ impl StillView {
         self.hand = None;
     }
 
+    /// What the display's card has to show, the first at the bottom. `None` while there are only
+    /// words, or nothing.
+    pub(crate) fn pieces(&self, dark: bool) -> Option<Vec<Piece<'_>>> {
+        if !self.is_seen()
+            && let Some(before) = &self.before
+        {
+            return before.pieces(dark);
+        }
+        match &self.body {
+            Body::Sheets(sheets) => Some(sheets.pieces(self.area, self.scale, dark)),
+            _ => None,
+        }
+    }
+
+    /// Where the bars that tell how far it is scrolled are. They do not meet.
+    pub(crate) fn bars(&self) -> [RectF; 2] {
+        let RectF {
+            x,
+            y,
+            width,
+            height,
+        } = self.area;
+        let bar = (BAR_DIP * self.scale).ceil().min(width).min(height);
+        [
+            RectF::new(x + width - bar, y, bar, height),
+            RectF::new(x, y + height - bar, width - bar, bar),
+        ]
+    }
+
+    /// Draws it, or only its bars when the display's card shows the rest `below`.
     pub(crate) fn paint(
         &self,
         canvas: &mut Canvas<'_>,
         engine: &mut TextEngine,
         tokens: &ThemeTokens,
+        below: bool,
     ) {
         let mut canvas = canvas.with_clip(ClipRect::from_rect_f(self.area));
         if !self.is_seen()
             && let Some(before) = &self.before
         {
-            before.paint(&mut canvas, engine, tokens);
+            before.paint(&mut canvas, engine, tokens, below);
             return;
         }
         match &self.body {
             Body::Opening => return,
             Body::Sheets(sheets) => {
-                sheets.paint(&mut canvas, self.area, self.scale, tokens.dark);
+                if !below {
+                    for piece in sheets.pieces(self.area, self.scale, tokens.dark) {
+                        paint_piece(&mut canvas, &piece, self.area);
+                    }
+                }
                 let (ends, at) = (sheets.look.ends(), sheets.look.at());
                 if ends.0 > 0.0 && self.scroll.scrollbar_alpha > 0.0 {
                     draw_overlay_scrollbar_horizontal(
@@ -998,11 +1131,14 @@ mod tests {
 
     fn tile(want: Want) -> Tile {
         let Part { width, height, .. } = want.part;
-        Tile {
-            want,
-            bitmap: IconBitmap::new(width, height, vec![0xFF_00FF00; (width * height) as usize]),
-            through: Through::No,
-        }
+        let dots = vec![0xFF_00FF00; (width * height) as usize];
+        let dots = Dots::Here(IconBitmap::new(width, height, dots));
+        Tile::new(want, dots, Through::No)
+    }
+
+    fn tiles(pieces: &[Piece<'_>]) -> usize {
+        let is_tile = |piece: &&Piece<'_>| matches!(piece, Piece::Tile(..));
+        pieces.iter().filter(is_tile).count()
     }
 
     fn draw_all(sheets: &mut Sheets) {
@@ -1043,6 +1179,43 @@ mod tests {
     }
 
     #[test]
+    fn on_the_way_to_a_zoom_the_sharp_part_is_asked_for_where_it_ends() {
+        let mut photo = sheets(Shape::Picture, vec![(6_000.0, 4_000.0)]);
+        draw_all(&mut photo);
+        let mut there = photo.look.clone();
+        there.choose_zoom(1.0, (500.0, 300.0));
+        let wants = photo.wants_as(&there);
+        assert_eq!(wants.len(), 1);
+        assert_eq!(wants[0].whole, (6_000, 4_000));
+        // It comes half way there, and shows over the one that is there already.
+        photo.look.choose_zoom(0.5, (500.0, 300.0));
+        assert!(photo.take(tile(wants[0])));
+        let area = RectF::new(0.0, 0.0, 1_000.0, 600.0);
+        assert_eq!(tiles(&photo.pieces(area, 1.0, true)), 2);
+        // As it arrives nothing is missing, and only the sharp one is drawn.
+        photo.look.choose_zoom(1.0, (500.0, 300.0));
+        photo.drop_far();
+        assert!(photo.wants().is_empty());
+        assert_eq!(tiles(&photo.pieces(area, 1.0, true)), 1);
+    }
+
+    #[test]
+    fn a_sharp_part_goes_when_the_whole_is_as_sharp() {
+        let mut photo = sheets(Shape::Picture, vec![(6_000.0, 4_000.0)]);
+        draw_all(&mut photo);
+        let fits = photo.look.zoom();
+        photo.look.choose_zoom(1.0, (500.0, 300.0));
+        draw_all(&mut photo);
+        assert!(photo.drawn[&0].detail.is_some());
+        photo.look.choose_zoom(fits, (500.0, 300.0));
+        let area = RectF::new(0.0, 0.0, 1_000.0, 600.0);
+        assert_eq!(tiles(&photo.pieces(area, 1.0, true)), 1);
+        photo.drop_far();
+        assert!(photo.drawn[&0].detail.is_none());
+        assert!(photo.wants().is_empty());
+    }
+
+    #[test]
     fn what_is_far_from_the_page_in_view_does_not_stay_in_memory() {
         let mut pages = sheets(Shape::Pages, vec![(794.0, 1_123.0); 300]);
         draw_all(&mut pages);
@@ -1079,7 +1252,10 @@ mod tests {
         draw_all(&mut pages);
         let mut pixels = vec![0u32; 1_000 * 600];
         let area = RectF::new(0.0, 0.0, 1_000.0, 600.0);
-        pages.paint(&mut Canvas::new(&mut pixels, 1_000, 600), area, 1.0, true);
+        let mut canvas = Canvas::new(&mut pixels, 1_000, 600);
+        for piece in pages.pieces(area, 1.0, true) {
+            paint_piece(&mut canvas, &piece, area);
+        }
         let dot = |x: usize, y: usize| pixels[y * 1_000 + x];
         assert_eq!(dot(500, 300), 0xFF_00FF00);
         assert_eq!(dot(280, 300), 0);
@@ -1095,8 +1271,8 @@ mod tests {
             &mut Canvas::new(&mut pixels, 200, 100),
             place,
             area,
-            1.0,
-            false,
+            9.0,
+            (0xFF_FFFFFF, 0xFF_E9E9EC),
         );
         let dot = |x: usize, y: usize| pixels[y * 200 + x];
         assert_eq!(dot(24, 14), 0xFF_FFFFFF);
@@ -1128,7 +1304,8 @@ mod tests {
             for (dark, scale) in [(true, 1.0f32), (false, 1.0), (false, 2.0)] {
                 let kind = crate::media::still::kind_of_file(&file);
                 let wake: crate::media::WakeCallback = std::sync::Arc::new(|| {});
-                let mut still = StillView::open(file.clone(), kind, false, wake, None).unwrap();
+                let mut still =
+                    StillView::open(file.clone(), kind, false, false, wake, None).unwrap();
                 let (width, height) = ((900.0 * scale) as u32, (560.0 * scale) as u32);
                 let layout = Layout::compute(LayoutInput {
                     width,
@@ -1173,6 +1350,7 @@ mod tests {
                         has_media: false,
                         has_video: false,
                         still: Some(&still),
+                        still_below: false,
                         position_us: 0,
                         duration_us: None,
                         volume: Volume::FULL,

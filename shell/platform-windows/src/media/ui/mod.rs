@@ -51,7 +51,7 @@ use self::layout::{
     Control, Layout, LayoutInput, PLAYLIST_ROW_H_DIP, StillControls, format_speed,
 };
 use self::scene::{
-    MediaScene, MediaView, hud_capsule_bounds, scrub_popover_bounds, status_banner_band,
+    MediaScene, MediaView, ground, hud_capsule_bounds, scrub_popover_bounds, status_banner_band,
     top_bar_bounds,
 };
 use self::still::{Shown, StillView};
@@ -71,6 +71,7 @@ use crate::finder_window::{
 };
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::media::still::{Failure, kind_of_file};
+use crate::media::still_layer::{Ground, StillLayer};
 use crate::media::subtitles::SubtitlePaintKey;
 use crate::media::thumbnail_worker::STAND_IN_US;
 use crate::media::{
@@ -659,6 +660,12 @@ struct MediaApp {
 
     /// What shows and does not play. While it does, the session is idle.
     still: Option<StillView>,
+    /// Shows it with the display's card, from when there is something of it to see.
+    still_layer: Option<StillLayer>,
+    still_below: bool,
+    /// The card did not take what is looked at now, or takes nothing here: the window draws it.
+    still_refused: bool,
+    no_card: bool,
     /// What the controls last told of it.
     still_shown: (Shown, Option<StillControls>),
     title_dirty: bool,
@@ -817,6 +824,10 @@ impl MediaApp {
             sleep_guard: DisplaySleepGuard::new(),
             wake_handle,
             still: None,
+            still_layer: None,
+            still_below: false,
+            still_refused: false,
+            no_card: false,
             still_shown: (Shown::default(), None),
             title_dirty: false,
             wake_cb,
@@ -1090,8 +1101,12 @@ impl MediaApp {
         }
         self.status_notice = None;
         let wake = Arc::clone(&self.wake_cb);
-        self.still = StillView::open(path, kind, beside, wake, self.still.take());
+        // The card cannot go on showing what it did not take.
+        let before = self.still.take();
+        let before = before.filter(|_| self.no_card || !self.still_refused);
+        self.still = StillView::open(path, kind, beside, !self.no_card, wake, before);
         self.still_shown = (Shown::default(), None);
+        self.still_refused = self.no_card;
         self.refresh_cached_strings();
         self.title_dirty = true;
         self.damage.mark_full();
@@ -1104,12 +1119,19 @@ impl MediaApp {
         };
         let news = still.hear(self.scene.engine());
         if let Some(rect) = news.redraw {
-            self.damage.mark(rect);
+            self.mark_still(rect);
+        }
+        if news.rests {
+            if let Some(layer) = &self.still_layer {
+                layer.rest();
+            }
+            settle_memory_aside(Duration::ZERO);
         }
         let Some(files) = news.beside.filter(|_| self.playlist.len() == 1) else {
             return;
         };
-        let Some(at) = files.iter().position(|file| file == still.path()) else {
+        let path = self.still.as_ref().map(StillView::path);
+        let Some(at) = files.iter().position(|file| Some(file.as_path()) == path) else {
             return;
         };
         let from = at.saturating_sub(BESIDE);
@@ -1146,10 +1168,11 @@ impl MediaApp {
             return;
         }
         let area = self.layout.still_area(window.is_full_screen());
-        if still.settle(area, self.dpi_scale, self.scene.engine()) {
+        let moved = still.settle(area, self.dpi_scale, self.scene.engine());
+        let shown = still.shown();
+        if moved {
             self.damage.mark(area);
         }
-        let shown = still.shown();
         let now = (shown, self.still_controls());
         if now != self.still_shown {
             let was = self.still_shown.0;
@@ -1187,7 +1210,71 @@ impl MediaApp {
     fn with_still(&mut self, change: impl FnOnce(&mut StillView, &mut TextEngine)) {
         if let Some(still) = self.still.as_mut() {
             change(still, self.scene.engine());
-            self.damage.mark(still.area());
+            let area = still.area();
+            self.mark_still(area);
+        }
+    }
+
+    /// `rect` of what is looked at changed. Shown by the card, only its bars are drawn here.
+    fn mark_still(&mut self, rect: RectF) {
+        match &self.still {
+            Some(still) if self.still_below => {
+                for bar in still.bars() {
+                    self.damage.mark(bar);
+                }
+            }
+            _ => self.damage.mark(rect),
+        }
+    }
+
+    /// Has the display's card show what is looked at, when there is something of it to see and the
+    /// card takes it.
+    fn show_still(&mut self, window: &MakoAppWindow) {
+        let full_screen = window.is_full_screen();
+        let below = self.draw_still_below(window, full_screen);
+        if below != self.still_below {
+            self.still_below = below;
+            self.damage.mark_full();
+        }
+    }
+
+    fn draw_still_below(&mut self, window: &MakoAppWindow, full_screen: bool) -> bool {
+        let Some(still) = self.still.as_mut().filter(|_| !self.still_refused) else {
+            return false;
+        };
+        if self.still_layer.is_none() {
+            self.still_layer = StillLayer::under(window);
+        }
+        let Some(layer) = self.still_layer.as_mut() else {
+            (self.no_card, self.still_refused) = (true, true);
+            still.without_card();
+            return false;
+        };
+        let Some(pieces) = still.pieces(self.tokens.dark) else {
+            return false;
+        };
+        let (top, bottom) = ground(self.tokens.dark, full_screen);
+        let behind = Ground {
+            top,
+            bottom,
+            window_height: self.height as f32,
+        };
+        let shown = layer.show(still.area(), behind, &pieces).is_ok();
+        if !shown {
+            self.still_refused = true;
+            still.without_card();
+        }
+        shown
+    }
+
+    /// After the window drew what the card showed until now, that goes.
+    fn put_layer_away(&mut self) {
+        if self.still.is_none() || self.still_refused {
+            self.still_layer = None;
+        } else if !self.still_below
+            && let Some(layer) = self.still_layer.as_mut()
+        {
+            layer.hide();
         }
     }
 
@@ -2220,6 +2307,7 @@ impl MediaApp {
             has_media,
             has_video,
             still: self.still.as_ref(),
+            still_below: self.still_below,
             position_us,
             duration_us: self.session.duration_us(),
             volume: self.session.volume(),
@@ -3456,6 +3544,7 @@ impl AppWindowHandler for MediaApp {
                 if let Some(still) = self.still.as_mut() {
                     still.rest();
                 }
+                (self.still_layer, self.still_below) = (None, false);
                 settle_memory_aside(Duration::ZERO);
                 self.sleep_guard.set_inhibit(false);
                 window.set_animating(false);
@@ -3536,7 +3625,8 @@ impl AppWindowHandler for MediaApp {
                 if let Some(still) = self.still.as_mut()
                     && still.step(dt, pref)
                 {
-                    self.damage.mark(still.area());
+                    let area = still.area();
+                    self.mark_still(area);
                 }
                 let prev_seek_knob = self.motion.seek_knob.value;
                 let prev_vol_knob = self.motion.vol_knob.value;
@@ -3600,6 +3690,7 @@ impl AppWindowHandler for MediaApp {
         }
         self.sync_still(window);
         if !self.minimized {
+            self.show_still(window);
             self.sync_glass_backdrop_width(window);
             self.sync_dynamic_ui_damage();
         }
@@ -3608,6 +3699,7 @@ impl AppWindowHandler for MediaApp {
         if !self.minimized && self.damage.is_dirty() {
             self.paint(window);
         }
+        self.put_layer_away();
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {

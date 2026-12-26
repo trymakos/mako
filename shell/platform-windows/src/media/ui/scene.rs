@@ -36,6 +36,8 @@ pub(crate) struct MediaView<'a> {
     pub has_video: bool,
     /// What shows and does not play.
     pub still: Option<&'a StillView>,
+    /// The display's card shows it, under this: what is drawn here leaves its place free.
+    pub still_below: bool,
     pub position_us: i64,
     pub duration_us: Option<i64>,
     pub volume: Volume,
@@ -72,6 +74,20 @@ impl MediaView<'_> {
     /// A picture or pages on all of the display: nothing of the desktop shows through.
     fn is_on_black(&self) -> bool {
         self.full_screen && self.still.is_some_and(|still| !still.is_words())
+    }
+
+    fn ground(&self) -> (u32, u32) {
+        ground(self.tokens.dark, self.is_on_black())
+    }
+}
+
+/// The colours behind everything, at the top of the window and at its bottom. The alpha is that of
+/// the first.
+pub(crate) const fn ground(dark: bool, on_black: bool) -> (u32, u32) {
+    match (on_black, dark) {
+        (true, _) => (0xFF_000000, 0xFF_000000),
+        (_, true) => (0xDA_18181B, 0xE6_121215),
+        _ => (0xDC_F5F5F7, 0xE8_EAEAEE),
     }
 }
 
@@ -196,19 +212,16 @@ impl MediaScene {
             if !view.has_video || !view.has_media {
                 let mut full = Canvas::new(&mut pixels[..width * height], width, height);
                 let mut bg_canvas = full.with_clip(clip);
-                let bg_top = if tokens.dark {
-                    0xDA_18181B
-                } else {
-                    0xDC_F5F5F7
-                };
-                let bg_bot = if tokens.dark {
-                    0xE6_121215
-                } else {
-                    0xE8_EAEAEE
-                };
+                let (bg_top, bg_bot) = view.ground();
                 bg_canvas.fill_rounded_gradient(bg_rect, 0.0, bg_top, bg_bot);
-                if view.is_on_black() {
-                    bg_canvas.fill_rect(bg_rect, 0xFF_000000);
+            }
+            if view.still_below
+                && let Some(still) = view.still
+            {
+                let free = ClipRect::from_rect_f(still.area()).intersect(clip);
+                for y in free.y0..free.y1.max(free.y0) {
+                    let row = (y as usize) * width;
+                    pixels[row + free.x0 as usize..row + free.x1 as usize].fill(0);
                 }
             }
 
@@ -238,7 +251,7 @@ impl MediaScene {
             // 3. Stage hero (empty state or audio-only album stage).
             if let Some(still) = view.still {
                 if canvas.is_visible(still.area()) {
-                    still.paint(&mut canvas, &mut self.text, tokens);
+                    still.paint(&mut canvas, &mut self.text, tokens, view.still_below);
                 }
             } else if !view.has_media {
                 if canvas.is_visible(empty_bounds) {
@@ -1838,6 +1851,7 @@ mod tests {
                     has_media: false,
                     has_video: false,
                     still: None,
+                    still_below: false,
                     position_us: 0,
                     duration_us: None,
                     volume: Volume::FULL,
@@ -1900,6 +1914,7 @@ mod tests {
                     has_media: true,
                     has_video: true,
                     still: None,
+                    still_below: false,
                     position_us: 30_000_000,
                     duration_us: Some(120_000_000),
                     volume: Volume::new(0.8),
@@ -1980,6 +1995,7 @@ mod tests {
                 has_media: true,
                 has_video,
                 still: None,
+                still_below: false,
                 position_us: 30_000_000,
                 duration_us: Some(120_000_000),
                 volume: Volume::new(0.75),
@@ -2086,6 +2102,7 @@ mod tests {
                 has_media: true,
                 has_video: false,
                 still: None,
+                still_below: false,
                 position_us: 30_000_000,
                 duration_us: Some(120_000_000),
                 volume: Volume::new(0.8),

@@ -19,7 +19,9 @@ use games::{dds, icon};
 use layered::{icns, psd};
 pub use moving::{Gif, Leaves, MovingPng, Place, Stage};
 use plain::{farbfeld, hdr, pcx, pnm, qoi, tga, wbmp};
-pub use shape::{Through, lies, scaled, seen_through, size_of, upright};
+pub use shape::{
+    Glance, Through, Way, lies, scaled, seen_through, size_of, upright, upright_at, way,
+};
 use unix::{dpx, sgi, sun, xbm, xpm, xwd};
 
 /// More dots than this are refused: 100 million, a little over what a phone's camera makes.

@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,12 +24,15 @@ use media_core::pictures::{
 use media_core::texts::{self, Text};
 use media_core::{MediaError, documents};
 use shell_core::IconBitmap;
+use shell_ui::RectF;
 use windows::Data::Pdf::PdfDocument;
 use windows::Win32::Graphics::Direct2D::ID2D1Factory;
 use zip::ZipArchive;
 
 use self::reads::{Com, From, Metafile, Natural, Of, Shut, Wic};
 use super::WakeCallback;
+use super::still_layer::OnCard;
+use super::still_photo::{self, Photo};
 
 /// More of a text than this is not read.
 const MOST_WORDS: u64 = 16 << 20;
@@ -78,10 +82,43 @@ pub(crate) struct Want {
 }
 
 pub(crate) struct Tile {
+    /// No other tile has it, also not one drawn again of the same part.
+    pub id: u64,
     pub want: Want,
-    pub bitmap: IconBitmap,
+    pub dots: Dots,
     /// Told of those that are a whole sheet.
     pub through: Through,
+}
+
+/// Where the dots of a part are: on the display's card if that shows them, or here for the window
+/// to draw.
+pub(crate) enum Dots {
+    OnCard(OnCard),
+    Here(IconBitmap),
+}
+
+/// One thing to draw, and where in the window. Colours are not multiplied by their alpha.
+pub(crate) enum Piece<'a> {
+    Plain(RectF, u32),
+    /// Squares in turn of two colours, from the top left on.
+    Squares {
+        at: RectF,
+        side: f32,
+        colours: (u32, u32),
+    },
+    Tile(RectF, &'a Tile),
+}
+
+impl Tile {
+    pub(crate) fn new(want: Want, dots: Dots, through: Through) -> Self {
+        static MADE: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: MADE.fetch_add(1, Ordering::Relaxed),
+            want,
+            dots,
+            through,
+        }
+    }
 }
 
 pub(crate) enum Told {
@@ -92,6 +129,8 @@ pub(crate) enum Told {
     Ended,
     /// The pictures of the same folder, in the order the Finder has them.
     Beside(Vec<PathBuf>),
+    /// Nothing was asked for in a while, and what a sharper part would be made of is put away.
+    Rests,
 }
 
 #[derive(Debug)]
@@ -113,6 +152,11 @@ struct Asked {
 struct Shared {
     asked: Mutex<Asked>,
     news: Condvar,
+    /// When somebody last moved it: what it is drawn from is kept for a while from then on.
+    stirred: Mutex<Option<Instant>>,
+    /// The display's card shows the parts: they go there from here, so that the window waits for
+    /// none of them.
+    on_card: AtomicBool,
 }
 
 impl Shared {
@@ -134,9 +178,13 @@ impl StillReader {
         path: PathBuf,
         kind: Kind,
         beside: bool,
+        on_card: bool,
         wake: WakeCallback,
     ) -> Option<Self> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            on_card: AtomicBool::new(on_card),
+            ..Shared::default()
+        });
         let (tell, told) = sync_channel(WAITING);
         let asked = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -157,6 +205,20 @@ impl StillReader {
     /// Asks for these parts and no longer for any other.
     pub(crate) fn draw(&self, wants: Vec<Want>) {
         self.shared.ask(|asked| asked.wants = Some(wants));
+    }
+
+    /// The window draws the parts from here on.
+    pub(crate) fn without_card(&self) {
+        self.shared.on_card.store(false, Ordering::Relaxed);
+    }
+
+    /// It is being zoomed or moved: no time to put things away.
+    pub(crate) fn stir(&self) {
+        *self
+            .shared
+            .stirred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Lets a picture that moves go on, or holds it.
@@ -242,6 +304,9 @@ struct Moves {
     /// How long the frame that shows does, and until when.
     lasts: Duration,
     due: Instant,
+    /// The stage on the display's card, once that shows it, and whether it is as the stage is.
+    there: Option<Box<Photo>>,
+    is_there: bool,
 }
 
 enum Film {
@@ -271,7 +336,34 @@ impl Moves {
             gone: 0,
             lasts: Duration::ZERO,
             due: Instant::now(),
+            there: None,
+            is_there: false,
         })
+    }
+
+    /// Makes a part of the frame that shows on the display's card: the frame goes there once and as
+    /// large as it is, however large it is looked at.
+    fn part(&mut self, whole: (u32, u32), part: Part) -> Option<(OnCard, Through)> {
+        let made = self.made(whole, part);
+        if made.is_none() {
+            // The card is gone, or never was.
+            self.there = None;
+        }
+        made
+    }
+
+    fn made(&mut self, whole: (u32, u32), part: Part) -> Option<(OnCard, Through)> {
+        let shows = &self.stage.shows;
+        if self.there.is_none() {
+            self.there = Photo::new((shows.width, shows.height)).map(Box::new);
+            self.is_there = false;
+        }
+        let there = self.there.as_mut()?;
+        if !self.is_there {
+            there.shows(shows)?;
+            self.is_there = true;
+        }
+        Some((there.part(whole, part)?, there.through()))
     }
 
     /// Puts frame `at` on the stage.
@@ -300,6 +392,7 @@ impl Moves {
             }
         };
         self.stage.put(place, &dots);
+        self.is_there = false;
         self.lasts = Duration::from_millis(u64::from(place.for_ms));
         Some(())
     }
@@ -335,7 +428,13 @@ struct Reads {
     wic: Wic,
     source: Source,
     /// The sheet a part was last drawn of, whole.
-    whole: Option<(usize, Picture)>,
+    whole: Option<(usize, Whole)>,
+}
+
+/// All of a sheet, for its parts to be made of.
+enum Whole {
+    Here(Picture),
+    OnCard(Photo),
 }
 
 fn failed(path: &Path) -> Failure {
@@ -430,7 +529,7 @@ fn work(path: &Path, kind: Kind, beside: bool, shared: &Shared, tell: &Tell) -> 
         if let Some(want) = queue.pop_front() {
             view = Some(want);
             rests = Some(now + RESTS_AFTER);
-            if let Some(tile) = reads.draw(want) {
+            if let Some(tile) = reads.draw(want, shared.on_card.load(Ordering::Relaxed)) {
                 is_all = false;
                 tell.say(Told::Drawn(tile))?;
             } else if is_all {
@@ -446,15 +545,30 @@ fn work(path: &Path, kind: Kind, beside: bool, shared: &Shared, tell: &Tell) -> 
                 continue;
             }
             moves.next(&reads.wic, &reads.path);
-            if let Some(tile) = view.and_then(|want| reads.draw(want)) {
+            let on_card = shared.on_card.load(Ordering::Relaxed);
+            if let Some(tile) = view.and_then(|want| reads.draw(want, on_card)) {
                 tell.say(Told::Drawn(tile))?;
             }
         } else if let Some(folder) = folder.take_if(|_| looks_around) {
             tell.say(Told::Beside(pictures_in(folder)))?;
         } else if rests.is_some_and(|rests| now >= rests) {
-            rests = None;
+            let stirred = *shared
+                .stirred
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            rests = stirred
+                .map(|at| at + RESTS_AFTER)
+                .filter(|&later| later > now);
+            if rests.is_some() {
+                continue;
+            }
             reads.whole = None;
-            crate::dpi::settle_memory();
+            if let Source::Moves(moves) = &mut reads.source
+                && !plays
+            {
+                moves.there = None;
+            }
+            tell.say(Told::Rests)?;
         }
     }
 }
@@ -493,16 +607,26 @@ impl Reads {
         Ok((reads, opened))
     }
 
-    fn draw(&mut self, want: Want) -> Option<Tile> {
+    fn draw(&mut self, want: Want, on_card: bool) -> Option<Tile> {
         let Want { sheet, whole, part } = want;
         let is_whole = part == Part::whole(whole);
         let picture = match &mut self.source {
             Source::Lines(drawing, draws) => self.wic.draw(draws, drawing, whole, part)?,
             Source::Calls(metafile) => metafile.draw(whole, part)?,
             Source::Paper(pages) => self.wic.page(pages, sheet as u32, whole, part)?,
-            Source::Moves(moves) => pictures::scaled(&moves.stage.shows, whole, part)?,
+            Source::Moves(moves) => {
+                if on_card && let Some((made, through)) = moves.part(whole, part) {
+                    let through = if is_whole { through } else { Through::No };
+                    return Some(Tile::new(want, Dots::OnCard(made), through));
+                }
+                pictures::scaled(&moves.stage.shows, whole, part)?
+            }
             _ => {
-                let ready = self.whole.as_ref().is_some_and(|(of, _)| *of == sheet);
+                let is_of_use = |whole: &Whole| on_card || matches!(whole, Whole::Here(_));
+                let ready = self
+                    .whole
+                    .as_ref()
+                    .is_some_and(|(of, whole)| *of == sheet && is_of_use(whole));
                 let small = (is_whole && !ready)
                     .then(|| self.read(sheet, Some(whole)))
                     .flatten();
@@ -511,9 +635,24 @@ impl Reads {
                 } else {
                     if !ready {
                         self.whole = None;
-                        self.whole = Some((sheet, self.read(sheet, None)?));
+                        self.whole = Some((sheet, self.all_of(sheet, on_card)?));
                     }
-                    let (_, picture) = self.whole.as_ref()?;
+                    if let Some((_, Whole::OnCard(photo))) = &mut self.whole {
+                        if let Some(made) = photo.part(whole, part) {
+                            let through = if is_whole {
+                                photo.through()
+                            } else {
+                                Through::No
+                            };
+                            return Some(Tile::new(want, Dots::OnCard(made), through));
+                        }
+                        // The card is gone.
+                        self.whole = None;
+                        self.whole = Some((sheet, Whole::Here(self.read(sheet, None)?)));
+                    }
+                    let Some((_, Whole::Here(picture))) = &self.whole else {
+                        return None;
+                    };
                     pictures::scaled(picture, whole, part)?
                 }
             }
@@ -523,32 +662,65 @@ impl Reads {
         } else {
             Through::No
         };
-        Some(Tile {
-            want,
-            bitmap: IconBitmap::new(picture.width, picture.height, picture.pixels),
-            through,
-        })
+        let dots = on_card
+            .then(|| OnCard::of(picture.width, picture.height, &picture.pixels))
+            .flatten()
+            .map_or_else(
+                || {
+                    Dots::Here(IconBitmap::new(
+                        picture.width,
+                        picture.height,
+                        picture.pixels,
+                    ))
+                },
+                Dots::OnCard,
+            );
+        Some(Tile::new(want, dots, through))
+    }
+
+    /// All of a sheet. A large one is on the display's card, when that shows them, and never here.
+    fn all_of(&mut self, sheet: usize, on_card: bool) -> Option<Whole> {
+        if on_card && let Some(photo) = self.photo(sheet) {
+            return Some(Whole::OnCard(photo));
+        }
+        let picture = self.read(sheet, None)?;
+        let photo = (on_card && is_large((picture.width, picture.height)))
+            .then(|| Photo::of(&picture))
+            .flatten();
+        Some(photo.map_or(Whole::Here(picture), |mut photo| {
+            photo.is_full();
+            Whole::OnCard(photo)
+        }))
+    }
+
+    /// A large picture that Windows reads, taken to the display's card as it is read.
+    fn photo(&mut self, sheet: usize) -> Option<Photo> {
+        let mut page = Vec::new();
+        let (from, frame, told) = from_of(&mut self.source, &self.path, sheet, &mut page)?;
+        let natural = self.wic.natural(from, frame)?;
+        if !is_large(natural.size) {
+            return None;
+        }
+        let held = told.unwrap_or(natural.held);
+        let mut photo = Photo::new(natural.size)?;
+        self.wic
+            .bands(from, frame, still_photo::BAND, |(top, height), band| {
+                let at = pictures::upright_at(held, (top, band.height), height);
+                let band = pictures::upright(band, held);
+                photo.put(&band.pixels, at, (band.width, band.height))
+            })?;
+        photo.is_full();
+        Some(photo)
     }
 
     /// Reads a sheet that is a picture: as it is or, when Windows can on its way, as small as
     /// `fit`, for which `None` tells that it cannot.
     fn read(&mut self, sheet: usize, fit: Option<(u32, u32)>) -> Option<Picture> {
-        let page;
-        let (from, frame, told) = match &mut self.source {
-            Source::System { kept, frame, held } => {
-                let from = kept.as_deref().map_or(From::File(&self.path), From::Bytes);
-                (from, *frame, Some(*held))
-            }
-            Source::Frames => (From::File(&self.path), sheet as u32, None),
-            Source::Comic(pages, names) => {
-                page = part_of(pages, names.get(sheet)?)?;
-                (From::Bytes(&page), 0, None)
-            }
-            Source::Own => {
-                return if fit.is_none() { own(&self.path) } else { None };
-            }
-            _ => return None,
-        };
+        if let Source::Own = self.source {
+            return if fit.is_none() { own(&self.path) } else { None };
+        }
+        let mut page = Vec::new();
+        let (from, frame, told) = from_of(&mut self.source, &self.path, sheet, &mut page)?;
         let natural = self.wic.natural(from, frame)?;
         let held = told.unwrap_or(natural.held);
         let small = match fit {
@@ -560,6 +732,32 @@ impl Reads {
         let picture = self.wic.read(from, frame, small)?;
         Some(pictures::upright(picture, held))
     }
+}
+
+fn is_large((width, height): (u32, u32)) -> bool {
+    u64::from(width) * u64::from(height) >= still_photo::LARGE_FROM
+}
+
+/// Where Windows reads a sheet from, which picture in there it is, and how it was held if that is
+/// known. A page of a comic is taken out into `page`.
+fn from_of<'a>(
+    source: &'a mut Source,
+    path: &'a Path,
+    sheet: usize,
+    page: &'a mut Vec<u8>,
+) -> Option<(From<'a>, u32, Option<u16>)> {
+    Some(match source {
+        Source::System { kept, frame, held } => {
+            let from = kept.as_deref().map_or(From::File(path), From::Bytes);
+            (from, *frame, Some(*held))
+        }
+        Source::Frames => (From::File(path), sheet as u32, None),
+        Source::Comic(pages, names) => {
+            *page = part_of(pages, names.get(sheet)?)?;
+            (From::Bytes(page), 0, None)
+        }
+        _ => return None,
+    })
 }
 
 fn own(path: &Path) -> Option<Picture> {

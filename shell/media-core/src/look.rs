@@ -56,6 +56,16 @@ const GRID: u32 = 256;
 /// Each push of a button, or notch of the wheel, makes it this much larger.
 const STEP: f32 = 1.25;
 
+/// A point of a sheet that stays under a point of the area while the size changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Held {
+    at: (f32, f32),
+    sheet: usize,
+    /// How far across the sheet it is, and how far down.
+    part: (f32, f32),
+    top: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Look {
     /// How large each is at a zoom of one.
@@ -182,7 +192,7 @@ impl Look {
     fn follow(&mut self) {
         if self.fit != Fit::Free {
             let zoom = self.zoom_for(self.fit);
-            self.zoom_about(zoom, (self.area.0 * 0.5, 0.0));
+            self.zoom_about(zoom, self.hold((self.area.0 * 0.5, 0.0)));
         }
     }
 
@@ -209,27 +219,53 @@ impl Look {
 
     /// Somebody made it `zoom` large, and what is under `at` stays under it.
     pub fn choose_zoom(&mut self, zoom: f32, at: (f32, f32)) {
-        self.fit = Fit::Free;
-        self.zoom_about(zoom, at);
+        self.choose_zoom_of(zoom, self.hold(at));
     }
 
-    fn zoom_about(&mut self, zoom: f32, at: (f32, f32)) {
+    /// [`Self::choose_zoom`] with what was under the point some sizes before. On the way from one
+    /// size to another each step is rounded to whole dots, and from step to step that adds up: the
+    /// sheet would wander off.
+    pub fn choose_zoom_of(&mut self, zoom: f32, held: Held) {
+        self.fit = Fit::Free;
+        self.zoom_about(zoom, held);
+    }
+
+    /// What is under `at` now.
+    pub fn hold(&self, at: (f32, f32)) -> Held {
+        let sheet = self.sheet_at(at.1);
+        let place = self.place(sheet);
+        let part = |from: f32, start: f32, side: f32| (from - start) / side.max(1.0);
+        Held {
+            at,
+            sheet,
+            part: (
+                part(at.0, place.x, place.width),
+                part(at.1, place.y, place.height),
+            ),
+            top: place.y,
+        }
+    }
+
+    fn zoom_about(&mut self, zoom: f32, held: Held) {
         if self.sheets.is_empty() {
             return;
         }
-        let i = self.sheet_at(at.1);
-        let was = self.place(i);
-        let (part_x, part_y) = ((at.0 - was.x) / was.width, (at.1 - was.y) / was.height);
+        let Held {
+            at,
+            sheet,
+            part,
+            top,
+        } = held;
         self.lay(zoom);
         (self.x, self.y) = (0.0, 0.0);
-        let now = self.place(i);
+        let now = self.place(sheet);
         // Above the first sheet, and between two, the empty space does not grow.
-        let y = if (0.0..=1.0).contains(&part_y) {
-            now.y + part_y * now.height - at.1
+        let y = if (0.0..=1.0).contains(&part.1) {
+            now.y + part.1 * now.height - at.1
         } else {
-            now.y - was.y
+            now.y - top
         };
-        let x = now.x + part_x * now.width - at.0;
+        let x = now.x + part.0 * now.width - at.0;
         self.scroll_to(x.round(), y.round());
     }
 
@@ -402,6 +438,23 @@ mod tests {
         assert_eq!(look.fit(), Fit::Free);
         look.choose_zoom(0.1, at);
         assert_eq!(look.at(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn many_small_steps_to_a_size_end_where_one_does() {
+        let mut look = picture(6000.0, 4000.0);
+        let mut at_once = look.clone();
+        let at = (500.0, 250.0);
+        let held = look.hold(at);
+        let (from, to) = (look.zoom(), look.zoom() * 1.953);
+        for step in 1..=120 {
+            look.choose_zoom_of(from + (to - from) * step as f32 / 120.0, held);
+            let now = look.place(0);
+            assert!((now.x + now.width * 0.5 - at.0).abs() <= 1.0, "{now:?}");
+            assert!((now.y + now.height * 0.5 - at.1).abs() <= 1.0, "{now:?}");
+        }
+        at_once.choose_zoom(to, at);
+        assert_eq!(look.at(), at_once.at());
     }
 
     #[test]

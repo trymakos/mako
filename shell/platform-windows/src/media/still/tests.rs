@@ -3,7 +3,8 @@ use super::*;
 /// Opens `path` as the window does and draws its first sheet in a window of 1040 by 596.
 fn shown(path: &Path) -> Result<(Opened, Option<Tile>), Failure> {
     let wake: WakeCallback = Arc::new(|| {});
-    let reader = StillReader::open(path.to_path_buf(), kind_of_file(path), false, wake).unwrap();
+    let reader =
+        StillReader::open(path.to_path_buf(), kind_of_file(path), false, false, wake).unwrap();
     let next = || reader.told.recv_timeout(Duration::from_secs(20)).ok();
     match next() {
         Some(Told::Opened(opened)) => {
@@ -56,15 +57,18 @@ fn what_shows() {
                     format!("ok {} lines {first:?}", words.len())
                 }
                 (None, Some(tile)) => {
-                    let dots = &tile.bitmap.bgra_premul;
-                    let middle = dots[dots.len() / 2 + tile.bitmap.width as usize / 2];
+                    let Dots::Here(bitmap) = &tile.dots else {
+                        panic!("nobody has the display's card draw it");
+                    };
+                    let dots = &bitmap.bgra_premul;
+                    let middle = dots[dots.len() / 2 + bitmap.width as usize / 2];
                     format!(
                         "ok {:?} {} of {:?} {}x{} {middle:08X} {:?}{}",
                         opened.shape,
                         opened.sheets.len(),
                         opened.sheets[0],
-                        tile.bitmap.width,
-                        tile.bitmap.height,
+                        bitmap.width,
+                        bitmap.height,
                         tile.through,
                         if opened.moves { " moves" } else { "" },
                     )
@@ -94,7 +98,7 @@ fn a_picture_cut_after_its_head_says_it_did_not_open() {
     let path = std::env::temp_dir().join(format!("mako-media-cut-{}.png", std::process::id()));
     std::fs::write(&path, file).unwrap();
     let wake: WakeCallback = Arc::new(|| {});
-    let reader = StillReader::open(path.clone(), Kind::Picture, false, wake).unwrap();
+    let reader = StillReader::open(path.clone(), Kind::Picture, false, false, wake).unwrap();
     let next = || reader.told.recv_timeout(Duration::from_secs(20)).ok();
     let mut told = next();
     if matches!(told, Some(Told::Opened(_))) {
@@ -107,4 +111,79 @@ fn a_picture_cut_after_its_head_says_it_did_not_open() {
     }
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(told, Some(Told::Failed(Failure::Other(_)))));
+}
+
+#[test]
+fn a_picture_read_a_band_at_a_time_is_the_same() {
+    let (width, height) = (50u32, 70u32);
+    // A bitmap of 32 bits a dot, from its top down.
+    let mut file = b"BM".to_vec();
+    for number in [
+        54 + width * height * 4,
+        0,
+        54,
+        40,
+        width,
+        height.wrapping_neg(),
+    ] {
+        file.extend(number.to_le_bytes());
+    }
+    file.extend([1, 0, 32, 0]);
+    file.extend([0; 24]);
+    file.extend(
+        (0..width * height).flat_map(|i| (i.wrapping_mul(2_654_435_761) >> 8).to_le_bytes()),
+    );
+    let _com = Com::on_this_thread();
+    let wic = Wic::new().unwrap();
+    let from = From::Bytes(&file);
+    let all = wic.read(from, 0, None).unwrap();
+    assert_eq!((all.width, all.height), (width, height));
+    let mut dots = Vec::new();
+    let mut bands = 0;
+    wic.bands(from, 0, 1_000, |(top, of), band| {
+        assert_eq!((top * width, of), (dots.len() as u32, height));
+        dots.extend(band.pixels);
+        bands += 1;
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(bands, 5);
+    assert!(dots == all.pixels);
+}
+
+#[test]
+fn each_frame_of_a_gif_on_the_card_is_the_one_that_shows() {
+    // Two frames of 2 by 2: all red, then one green dot over it.
+    let mut file = b"GIF89a\x02\0\x02\0\x80\0\0".to_vec();
+    file.extend([255, 0, 0, 0, 255, 0]);
+    file.extend([0x21, 0xF9, 4, 0, 7, 0, 0, 0]);
+    file.extend([0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x84, 0x51, 0]);
+    file.extend([0x21, 0xF9, 4, 0b0000_1000, 0, 0, 0, 0]);
+    file.extend([0x2C, 1, 0, 1, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0, 0x3B]);
+    let gif = Gif::read(file).unwrap();
+    if Photo::new((2, 2)).is_none() {
+        // Without a card there is nothing to try.
+        return;
+    }
+    let _com = Com::on_this_thread();
+    let wic = Wic::new().unwrap();
+    let none = Path::new("");
+    let mut moves = Moves::new(Film::Gif(gif), (2, 2), 0).unwrap();
+    moves.show(&wic, none).unwrap();
+    let whole = (6, 6);
+    for frame in 0..5 {
+        let here = pictures::scaled(&moves.stage.shows, whole, Part::whole(whole)).unwrap();
+        for _ in 0..2 {
+            let (made, through) = moves.part(whole, Part::whole(whole)).unwrap();
+            let (size, there) = made.read();
+            assert_eq!((size, through), (whole, Through::No));
+            let is_near = |a: u32, b: u32| {
+                let bytes = a.to_le_bytes().into_iter().zip(b.to_le_bytes());
+                bytes.into_iter().all(|(a, b)| a.abs_diff(b) <= 3)
+            };
+            let same = here.pixels.iter().zip(&there).all(|(&a, &b)| is_near(a, b));
+            assert!(same, "frame {frame}: {there:x?}");
+        }
+        moves.next(&wic, none);
+    }
 }

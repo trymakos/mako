@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Imaging::{
     GUID_ContainerFormatTiff, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
     WICBitmapCacheOnDemand, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToUInt32};
 use windows::Win32::System::Com::{
@@ -218,19 +218,71 @@ impl Wic {
                         scaler.cast().ok()?
                     }
                 };
-                let plain = self.0.CreateFormatConverter().ok()?;
-                plain
-                    .Initialize(
-                        &source,
-                        &GUID_WICPixelFormat32bppPBGRA,
-                        WICBitmapDitherTypeNone,
-                        None,
-                        0.0,
-                        WICBitmapPaletteTypeCustom,
-                    )
-                    .ok()?;
-                self.dots(&plain.cast().ok()?)
+                self.dots(&self.plain(&source)?)
             }
+        })
+    }
+
+    /// `source` with the dots of a [`Picture`].
+    unsafe fn plain(&self, source: &IWICBitmapSource) -> Option<IWICBitmapSource> {
+        // SAFETY: Counted interfaces of this thread, and a constant format.
+        unsafe {
+            let plain = self.0.CreateFormatConverter().ok()?;
+            plain
+                .Initialize(
+                    source,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            plain.cast().ok()
+        }
+    }
+
+    /// The picture as it is in the file, from its top down and at most `most` dots at a time, so
+    /// that it is never all in memory. `take` is told where the rows begin, and how many there are
+    /// in all.
+    pub(super) fn bands(
+        &self,
+        from: From<'_>,
+        frame: u32,
+        most: u32,
+        mut take: impl FnMut((u32, u32), Picture) -> Option<()>,
+    ) -> Option<()> {
+        self.with(from, |decoder| {
+            let (mut width, mut height) = (0, 0);
+            // SAFETY: Counted interfaces of this thread, and two numbers to write to.
+            let plain = unsafe {
+                let frame: IWICBitmapSource = decoder.GetFrame(frame).ok()?.cast().ok()?;
+                let plain = self.plain(&frame)?;
+                plain.GetSize(&mut width, &mut height).ok()?;
+                plain
+            };
+            // Whole blocks of a JPEG, which are 16 dots high at most: none is made twice.
+            let rows = (most / width.max(1) / 16).max(1) * 16;
+            for top in (0..height).step_by(rows as usize) {
+                let high = rows.min(height - top);
+                let mut band = Picture::new(width, high)?;
+                let part = WICRect {
+                    X: 0,
+                    Y: top as i32,
+                    Width: width as i32,
+                    Height: high as i32,
+                };
+                // SAFETY: The bytes of the band's dots, as many as `high` rows of `width * 4` take.
+                unsafe {
+                    let bytes = std::slice::from_raw_parts_mut(
+                        band.pixels.as_mut_ptr().cast::<u8>(),
+                        band.pixels.len() * 4,
+                    );
+                    plain.CopyPixels(&part, width * 4, bytes).ok()?;
+                }
+                take((top, height), band)?;
+            }
+            Some(())
         })
     }
 

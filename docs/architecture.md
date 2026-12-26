@@ -153,6 +153,8 @@ flowchart TB
 - **What is looked at (`media/still`, `media/ui/still.rs`):**
   - `media_core::kinds` tells films and sounds from pictures, pages, comics, words and lists. What does not play stops the engine and is read by a thread of its own, which draws only the parts that show, at the size they show; nothing is ever written to the file.
   - Pictures come from `media_core::pictures` or Windows' codecs (WIC), PDFs from `Windows.Data.Pdf`, vectors from Direct2D, and documents are opened for their words alone.
+  - The display's card draws the pictures and pages (`media/still_layer.rs`), in a swap chain of its own under the window's drawing, as a film's: each part goes there once, a zoom or a scroll only tells where it goes, and what does not change is not drawn again. Words, and a window without a card, are drawn by the window itself.
+  - A picture of 2 million dots or more is whole on that card only (`media/still_photo.rs`): it is read 2 MB at a time, each part of it that shows is made there, and it leaves four seconds after the last look. Without a card it is kept in memory and the processor makes the parts, by the same arithmetic. A picture that moves goes there too, whatever its size: each frame once and as large as it is, however large it is looked at.
 - **Wrappings (`media_core::wraps`, `media_core::music`, `media/wrapped.rs`):** a file in a wrapping Media Foundation does not know is shown to it in one it does, through a stream that makes only the wrapping and takes the rest out of the old file as it is read. Files of notes (MIDI) become sound the same way, on the instruments of Windows' `gm.dls`.
 
 ## Dock ↔ Finder IPC (`shell-ipc`)

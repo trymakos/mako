@@ -6,6 +6,28 @@ use crate::look::Part;
 /// From this many times its size on, each dot of a picture shows as a square.
 const SQUARES_FROM: f32 = 4.0;
 
+/// How the dots of a picture become those of the same one in another size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Each is a square: it is as large as it was, or so much larger that they are what one looks at.
+    Squares,
+    /// What is between two is a mix of them.
+    Between,
+    /// Each is the mean of what it covers.
+    Mean,
+}
+
+/// The way when a dot takes `step` dots of the picture, across and down.
+pub fn way(step: (f32, f32)) -> Way {
+    if step.0 > 1.0 || step.1 > 1.0 {
+        Way::Mean
+    } else if step.0 * SQUARES_FROM <= 1.0 || (step.0 - 1.0).abs() < 1e-6 {
+        Way::Squares
+    } else {
+        Way::Between
+    }
+}
+
 /// `part` of `picture` drawn `whole` dots large.
 pub fn scaled(picture: &Picture, whole: (u32, u32), part: Part) -> Option<Picture> {
     let mut out = Picture::new(part.width, part.height)?;
@@ -15,8 +37,9 @@ pub fn scaled(picture: &Picture, whole: (u32, u32), part: Part) -> Option<Pictur
     }
     let step = (sw as f32 / whole.0 as f32, sh as f32 / whole.1 as f32);
     let wide = part.width as usize;
-    if step.0 <= 1.0 && step.1 <= 1.0 {
-        let squares = step.0 * SQUARES_FROM <= 1.0 || (step.0 - 1.0).abs() < 1e-6;
+    let way = way(step);
+    if way != Way::Mean {
+        let squares = way == Way::Squares;
         let spot = |i: u32, step: f32, side: usize| {
             let at = (i as f32 + 0.5) * step;
             if squares {
@@ -92,6 +115,18 @@ fn between(a: u32, b: u32, part: u32) -> u32 {
 /// Whether a camera held as `told` (1 to 8) took its picture on its side.
 pub const fn lies(told: u16) -> bool {
     matches!(told, 5..=8)
+}
+
+/// Where the rows from `top` on, `rows` of the `height` there are, stand once they are
+/// [`upright`]: the first dot across and down.
+pub const fn upright_at(told: u16, (top, rows): (u32, u32), height: u32) -> (u32, u32) {
+    let after = height.saturating_sub(top + rows);
+    match told {
+        3 | 4 => (0, after),
+        5 | 8 => (top, 0),
+        6 | 7 => (after, 0),
+        _ => (0, top),
+    }
 }
 
 /// The picture upright, by how the camera says it was held.
@@ -186,22 +221,57 @@ pub enum Through {
     Light,
 }
 
-/// Looks at some of its dots, all over it.
+/// A look at some of the dots of a picture, all over it, as they come.
+#[derive(Debug, Clone)]
+pub struct Glance {
+    step: usize,
+    /// How many of those that come are passed over before the next one is looked at.
+    skip: usize,
+    clear: u64,
+    light: u64,
+    solid: u64,
+}
+
+impl Glance {
+    /// At a picture of as many `dots`.
+    pub fn at(dots: usize) -> Self {
+        Self {
+            step: (dots / 20_000).max(1) | 1,
+            skip: 0,
+            clear: 0,
+            light: 0,
+            solid: 0,
+        }
+    }
+
+    pub fn over(&mut self, dots: &[u32]) {
+        for px in dots.iter().skip(self.skip).step_by(self.step) {
+            let [b, g, r, a] = px.to_le_bytes().map(u64::from);
+            self.clear += u64::from(a < 250);
+            // Already less of it by as much as it is seen through.
+            self.light += r * 3 + g * 6 + b;
+            self.solid += a;
+        }
+        self.skip = if let Some(left) = self.skip.checked_sub(dots.len()) {
+            left
+        } else {
+            (self.step - (dots.len() - self.skip) % self.step) % self.step
+        };
+    }
+
+    pub fn tells(&self) -> Through {
+        if self.clear == 0 {
+            Through::No
+        } else if self.light < self.solid * 5 {
+            Through::Dark
+        } else {
+            Through::Light
+        }
+    }
+}
+
 pub fn seen_through(picture: &Picture) -> Through {
-    let step = (picture.pixels.len() / 20_000).max(1) | 1;
-    let (mut clear, mut light, mut solid) = (0u64, 0u64, 0u64);
-    for px in picture.pixels.iter().step_by(step) {
-        let [b, g, r, a] = px.to_le_bytes().map(u64::from);
-        clear += u64::from(a < 250);
-        // Already less of it by as much as it is seen through.
-        light += r * 3 + g * 6 + b;
-        solid += a;
-    }
-    if clear == 0 {
-        Through::No
-    } else if light < solid * 5 {
-        Through::Dark
-    } else {
-        Through::Light
-    }
+    let mut glance = Glance::at(picture.pixels.len());
+    glance.over(&picture.pixels);
+    glance.tells()
 }
