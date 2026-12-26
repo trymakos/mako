@@ -127,8 +127,8 @@ fn choose(owner: Option<String>, front: Option<String>, windows: &str) -> Option
     }
 }
 
-/// What the app calls itself.
-fn name_of(path: &str) -> String {
+/// What the app whose program is at `path` calls itself.
+pub(crate) fn name_of(path: &str) -> String {
     let ours = normalize_app_id(path, "").starts_with("mako-");
     let own = if ours { None } else { described(path) };
     own.unwrap_or_else(|| display_name_from_exe(path, ""))

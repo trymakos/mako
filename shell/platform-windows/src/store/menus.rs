@@ -2,11 +2,12 @@
 
 use shell_core::DockTheme;
 use shell_core::app_menus::{AppMenuRow, text_rows};
-use shell_core::i18n::{app_menu_strings, fill, ui_strings};
+use shell_core::i18n::{app_menu_strings, fill, short_name, ui_strings};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use store_core::tidy_name;
 use store_winget::Agreement;
 
+use super::held::Held;
 use super::*;
 use crate::finder_window::{start_menu_capture, wait_for_menu_capture};
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
@@ -37,6 +38,24 @@ pub(super) enum Modal {
     Menu { entries: Vec<GlassMenuEntry>, commands: Vec<Command>, at: (f32, f32), placement: AnchorPlacement },
     /// With no `then`, it only tells something.
     Question { title: String, text: String, yes: String, no: String, undoes: bool, then: Option<Command> },
+}
+
+/// As many letters of names as the two lines have that a question gives to each paragraph.
+pub(crate) const ROW: usize = 72;
+
+/// `names` in a row, as many as there is room for.
+fn row_of<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    let mut row = String::new();
+    for name in names.map(|name| short_name(name)) {
+        if row.is_empty() {
+            row = name;
+        } else if row.chars().count() + name.chars().count() + ", , …".chars().count() > ROW {
+            return row + ", …";
+        } else {
+            row = row + ", " + &name;
+        }
+    }
+    row
 }
 
 /// Opens an app, a page of the Store or a site.
@@ -187,14 +206,22 @@ impl StoreApp {
         }
     }
 
-    pub(super) fn tell_failure(&self, id: &AppId, deed: Deed, why: &Failure) -> Modal {
+    pub(super) fn tell_failure(&self, id: &AppId, deed: Deed, why: &Failure, held: &Held) -> Modal {
         let words = self.words;
         let title = if deed == Deed::Remove { words.failed_remove } else { words.failed_get };
         let text = match why {
             Failure::Missing => words.why_missing.to_string(),
             Failure::Unreachable => words.unreachable_hint.to_string(),
             Failure::Forbidden => words.why_forbidden.to_string(),
-            Failure::Installer(code) => fill(words.why_installer, &[code]),
+            Failure::Installer(code) => match (held.itself, held.others.as_slice()) {
+                (false, []) => fill(words.why_installer, &[code]),
+                (true, []) => words.why_open.to_string(),
+                (false, [one]) => fill(words.why_held, &[&short_name(one)]),
+                (itself, others) => {
+                    let own = itself.then(|| self.name(id));
+                    fill(words.why_held_by_many, &[&row_of(own.iter().chain(others))])
+                }
+            },
             Failure::NotFound => words.nothing_found_hint.to_string(),
             Failure::Other(code) => fill(words.why_code, &[code]),
             Failure::Stopped | Failure::Agreements(_) => String::new(),

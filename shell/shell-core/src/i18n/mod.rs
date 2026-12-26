@@ -1557,6 +1557,12 @@ catalog! {
         failed_remove,
         failed_open,
         why_installer,
+        /// Of an app that cannot be installed or taken out because it is open.
+        why_open,
+        /// The same, because the program `{0}` has files of it open.
+        why_held,
+        /// The same, because of all the programs in the row `{0}`.
+        why_held_by_many,
         why_forbidden,
         why_missing,
         why_code,

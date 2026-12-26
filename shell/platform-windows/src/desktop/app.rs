@@ -314,7 +314,7 @@ struct MenuReady {
     theme: DockTheme,
     gpu: Option<std::sync::Arc<DCompContext>>,
     capture: Option<CaptureSource>,
-    programs: Vec<String>,
+    programs: finder_core::Programs,
     /// What it was opened for.
     chosen: std::collections::BTreeSet<desktop_ui::NodeKey>,
 }
@@ -404,7 +404,7 @@ struct App {
     half: Option<u16>,
     started: Instant,
     /// The programs that open each kind of file, as they were last found.
-    programs: HashMap<String, Vec<String>>,
+    programs: HashMap<String, finder_core::Programs>,
     /// Where the menu a new folder came from was opened.
     menu_at: Option<(usize, (f32, f32))>,
     stack_checks: u8,
@@ -873,7 +873,7 @@ impl App {
     fn menu_ready(&mut self, kind: &MenuKind, display: usize, at: (f32, f32)) -> Option<MenuReady> {
         let programs = match kind {
             MenuKind::File { path, .. } => self.programs_for(path),
-            _ => Vec::new(),
+            _ => finder_core::Programs::default(),
         };
         let window = self.windows.get(display)?;
         let shown = self.ui.displays.get(display)?;
@@ -909,7 +909,7 @@ impl App {
 
     /// The programs that open a file. The first time for each kind they are looked for on a
     /// worker, which the menu waits for a moment only; the next menu has them.
-    fn programs_for(&mut self, path: &Path) -> Vec<String> {
+    fn programs_for(&mut self, path: &Path) -> finder_core::Programs {
         let kind = path
             .extension()
             .map(|ext| ext.to_string_lossy().to_lowercase())
@@ -927,7 +927,7 @@ impl App {
                 self.programs.insert(kind, found.clone());
                 found
             }
-            Err(_) => Vec::new(),
+            Err(_) => finder_core::Programs::default(),
         }
     }
 

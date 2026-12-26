@@ -3,9 +3,10 @@
 //! Nothing of Mako's goes into the app that asks. Its dialog is a window like any other: Mako hears
 //! of it as the first of its fields is made, some tenths of a second before it shows, and makes it
 //! clear, as it does with a window that is dragged. A Finder that stood ready for this ([`ready`])
-//! opens in its place with what is known by then, and is told the rest as it comes. What is chosen
-//! there is typed into the dialog ([`theirs`]). So the app gets the answer from the dialog it opened,
-//! with the rights it had.
+//! is told what is known as it comes, and opens in its place once that is all, so nothing in it
+//! changes before the eyes of who asked. That is just after the dialog itself is up, and not before:
+//! as it comes, it brings the app before all else. What is chosen in the Finder is typed into the
+//! dialog ([`theirs`]). So the app gets the answer from the dialog it opened, with the rights it had.
 //!
 //! The program that asks is busy making its dialog, and answers nothing until that is done but in a
 //! moment here and there. So nothing here waits for it but on a thread of its own: to be made clear
@@ -43,8 +44,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Controls::TDM_CLICK_BUTTON;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_ROOT, GW_HWNDPREV,
-    GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetMessageW, GetParent, GetWindow,
+    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_ROOT, GW_ENABLEDPOPUP,
+    GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetMessageW, GetParent, GetWindow,
     GetWindowLongPtrW, IDYES, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW,
     PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
@@ -74,7 +76,7 @@ const IS_FULL_WITHIN: Duration = Duration::from_secs(2);
 const GOES_WITHIN: Duration = Duration::from_secs(3);
 /// How often the dialog is looked at while the Finder is open: whether the app closed it, or was
 /// clicked and brought it forward.
-const LOOKS_EVERY: Duration = Duration::from_millis(100);
+const LOOKS_EVERY: Duration = Duration::from_millis(30);
 /// The same while both open: what is known goes to the Finder as it comes.
 const OPENS_EVERY: Duration = Duration::from_millis(4);
 
@@ -374,11 +376,64 @@ enum Outcome {
     Left(&'static str),
 }
 
-/// When each was seen, from the first of the dialog's fields.
+/// When each was seen, and when the Finder was told all, from the first of the dialog's fields.
 #[derive(Default)]
 struct Seen {
     finder: Option<Duration>,
     dialog: Option<Duration>,
+    told_all: Option<Duration>,
+    in_sight: InSight,
+}
+
+/// How long something of Windows' own was in sight meanwhile, and what: nobody is to see any of it,
+/// and what flashes by on somebody's computer is told by nothing else.
+#[derive(Default)]
+struct InSight {
+    since: Option<Instant>,
+    in_all: Duration,
+    what: String,
+}
+
+impl InSight {
+    fn look(&mut self, dialog: HWND) {
+        let what = in_sight_of(dialog);
+        self.note(what, Instant::now());
+    }
+
+    fn note(&mut self, what: Option<String>, now: Instant) {
+        if let Some(before) = self.since.take() {
+            self.in_all += now.saturating_duration_since(before);
+        }
+        if let Some(what) = what {
+            self.since = Some(now);
+            self.what = what;
+        }
+    }
+
+    /// For the log, and nothing when nothing was.
+    fn told(&self) -> String {
+        if self.what.is_empty() {
+            return String::new();
+        }
+        format!(", {} in sight for {} ms", self.what, self.in_all.as_millis())
+    }
+}
+
+/// The class of what is seen of `dialog`: itself, or what it asks over itself.
+fn in_sight_of(dialog: HWND) -> Option<String> {
+    let is_seen = |window: HWND| {
+        let mut alpha = 255;
+        // SAFETY: Plain queries of a window, into a local; a stale HWND is not visible.
+        unsafe {
+            IsWindowVisible(window).as_bool()
+                && !(is_clear(window)
+                    && GetLayeredWindowAttributes(window, None, Some(&raw mut alpha), None).is_ok()
+                    && alpha == 0)
+        }
+    };
+    // SAFETY: A plain query of a window.
+    let over = unsafe { GetWindow(dialog, GW_ENABLEDPOPUP) }.ok().filter(|over| *over != dialog);
+    [Some(dialog), over].into_iter().flatten().find(|window| is_seen(*window)).map(class_name)
 }
 
 fn serve(unseen: &Unseen) {
@@ -401,7 +456,7 @@ fn serve(unseen: &Unseen) {
     let outcome = ask_the_finder(window, &picker, since, &mut seen);
     ready::get_another();
     let ms = |at: Option<Duration>| at.map_or(-1, |at| at.as_millis() as i64);
-    let (finder, theirs) = (ms(seen.finder), ms(seen.dialog));
+    let (finder, theirs, told_all) = (ms(seen.finder), ms(seen.dialog), ms(seen.told_all));
     let (result, dialog) = match outcome {
         Outcome::Answered(result, dialog) => (result, dialog),
         Outcome::Gone => {
@@ -416,18 +471,23 @@ fn serve(unseen: &Unseen) {
     let (mode, filter) = (dialog.asks.mode, result.filter);
     let paths = result.all();
     let done = if paths.is_empty() {
-        dialog.cancel() && dialog.goes(GOES_WITHIN, || {})
+        dialog.cancel() && dialog.goes(GOES_WITHIN, || seen.in_sight.look(window))
     } else {
         let saves_over = mode == PickerMode::SaveFile && paths.iter().any(|path| path.exists());
         if saves_over && let Some(clear) = lock(&CLEAR).iter_mut().find(|it| it.hwnd == unseen.0) {
             clear.saves_over = true;
         }
-        dialog.answer(&paths, filter) && dialog.goes(GOES_WITHIN, || say_yes(unseen.0))
+        dialog.answer(&paths, filter)
+            && dialog.goes(GOES_WITHIN, || {
+                say_yes(unseen.0);
+                seen.in_sight.look(window);
+            })
     };
     let took = since.elapsed().as_millis();
     if done {
         log(&format!(
-            "{mode:?} answered by the Finder in {took} ms (seen after {finder} ms, Windows' after {theirs} ms)"
+            "{mode:?} answered by the Finder in {took} ms (told all after {told_all} ms, seen after {finder} ms, Windows' after {theirs} ms{})",
+            seen.in_sight.told()
         ));
     } else {
         log(&format!("{mode:?} did not go as it was answered: it is seen again"));
@@ -583,36 +643,48 @@ struct Placing {
 }
 
 impl Placing {
-    fn look(&mut self, finder: Option<HWND>, dialog_shows: bool) {
+    fn look(&mut self, picker: &Picker, dialog_shows: bool) {
+        let finder = picker.seen();
         let now = (finder.is_some(), dialog_shows);
         let is_new = std::mem::replace(&mut self.before, now) != now;
-        let Some(finder) = finder else { return };
+        let Some(finder) = finder else {
+            // It shows where it is by then, which is behind all else when its program is not the one
+            // in front: its glass would have the desktop behind it, and the app would be before it.
+            if is_new && dialog_shows && let Some(waits) = picker.window() {
+                put_after(waits, Some(self.window));
+            }
+            return;
+        };
         // SAFETY: A plain query.
         let front = unsafe { GetForegroundWindow() };
-        match place_of(finder, front, self.window, self.owner, is_new) {
-            Place::Front => {
-                if self.brings.as_ref().is_none_or(JoinHandle::is_finished) {
-                    let id = WindowId(finder.0 as u64);
-                    let brings = std::thread::Builder::new().name("mako-file-dialog-front".into());
-                    self.brings = brings
-                        .spawn(move || {
-                            bring_window_forward(id);
-                        })
-                        .ok();
-                }
-            }
-            Place::OverTheApp => {
-                // Before the dialog shows it may be anywhere: then right over the app itself.
-                let after = if dialog_shows { Some(self.window) } else { above(self.owner) };
-                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                if (dialog_shows || !self.owner.is_invalid()) && after != Some(finder) {
-                    // SAFETY: Moves a window among the others, and leaves the focus where it is.
-                    let _ = unsafe { SetWindowPos(finder, after, 0, 0, 0, 0, flags) };
-                }
-            }
-            Place::AsItIs => {}
+        let place = place_of(finder, front, self.window, self.owner, is_new);
+        if place == Place::AsItIs {
+            return;
+        }
+        // At once and whatever comes of the focus, which Windows takes its time to give, or does not:
+        // the app would be seen before the Finder until then. Before the dialog shows it may be
+        // anywhere: then right over the app itself.
+        let after = if dialog_shows { Some(self.window) } else { above(self.owner) };
+        if (dialog_shows || !self.owner.is_invalid()) && after != Some(finder) {
+            put_after(finder, after);
+        }
+        if place == Place::Front && self.brings.as_ref().is_none_or(JoinHandle::is_finished) {
+            let id = WindowId(finder.0 as u64);
+            let brings = std::thread::Builder::new().name("mako-file-dialog-front".into());
+            self.brings = brings
+                .spawn(move || {
+                    bring_window_forward(id);
+                })
+                .ok();
         }
     }
+}
+
+/// Moves `window` among the others, to right under `after`, and leaves the focus where it is.
+fn put_after(window: HWND, after: Option<HWND>) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    // SAFETY: Only the order of the windows changes; a stale HWND is refused.
+    let _ = unsafe { SetWindowPos(window, after, 0, 0, 0, 0, flags) };
 }
 
 /// The window that one right over `owner` goes after. `None` for the first of all but those that are
@@ -672,6 +744,7 @@ fn ask_the_finder(window: HWND, picker: &Picker, since: Instant, seen: &mut Seen
             }
             dialog = known.hear(news).or(dialog);
         }
+        seen.in_sight.look(window);
         keep_clear(window);
         if dialog.is_none() {
             let glance = Glance::of(window);
@@ -691,12 +764,15 @@ fn ask_the_finder(window: HWND, picker: &Picker, since: Instant, seen: &mut Seen
                 let told_since = *told_since.get_or_insert_with(Instant::now);
                 if picker.tell(&known.asks, known.is_all) {
                     (known.is_news, was_heard) = (false, true);
+                    if known.is_all {
+                        seen.told_all.get_or_insert_with(|| since.elapsed());
+                    }
                 } else if !was_heard && picker.was_ready() && told_since.elapsed() >= HEARS_WITHIN {
                     return Outcome::Left("the Finder that stood ready does not hear");
                 }
             }
             let finder = picker.seen();
-            placing.look(finder, shows);
+            placing.look(picker, shows);
             if seen.finder.is_none() && finder.is_some() {
                 seen.finder = Some(since.elapsed());
             }

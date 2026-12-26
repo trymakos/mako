@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{
     IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    ASSOC_FILTER_RECOMMENDED, ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW,
+    ASSOC_FILTER_RECOMMENDED, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW,
     BHID_SFUIObject, CMF_EXPLORE, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     IAssocHandler, IContextMenu, IContextMenu2, IContextMenu3, IShellDispatch4, IShellFolder,
@@ -130,17 +130,9 @@ pub(crate) fn open_folder(path: &Path, use_finder: bool) {
     }
 }
 
-/// The programs that open files like this one, by name, the usual one first.
-pub(crate) fn programs(path: &Path) -> Vec<String> {
-    let mut names: Vec<String> = usual_program(path).into_iter().collect();
-    for handler in handlers(path) {
-        if let Some(name) = name_of(&handler)
-            && !names.contains(&name)
-        {
-            names.push(name);
-        }
-    }
-    names
+/// The programs that open files like this one, by name.
+pub(crate) fn programs(path: &Path) -> finder_core::Programs {
+    finder_core::Programs::new(usual_program(path), handlers(path).iter().filter_map(name_of))
 }
 
 fn dotted_extension(path: &Path) -> Option<HSTRING> {
@@ -148,6 +140,8 @@ fn dotted_extension(path: &Path) -> Option<HSTRING> {
     Some(HSTRING::from(format!(".{extension}")))
 }
 
+/// Nothing for a kind that nobody chose one for. Windows would give the name of its own question there,
+/// *Pick an app*, as if it was a program.
 fn usual_program(path: &Path) -> Option<String> {
     let extension = dotted_extension(path)?;
     let mut name = [0u16; 260];
@@ -155,7 +149,7 @@ fn usual_program(path: &Path) -> Option<String> {
     // SAFETY: `name` holds `length` units, and the other string outlives the call.
     unsafe {
         AssocQueryStringW(
-            ASSOCF_NONE,
+            ASSOCF_INIT_IGNOREUNKNOWN,
             ASSOCSTR_FRIENDLYAPPNAME,
             &extension,
             PCWSTR::null(),
@@ -623,6 +617,14 @@ mod tests {
     fn other_arguments_start_the_desktop() {
         assert!(!run_helper(&[]));
         assert!(!run_helper(&["--parent".into(), "12".into()]));
+    }
+
+    #[test]
+    fn what_nobody_chose_a_program_for_has_no_usual_one() {
+        let _com = ComStaGuard::init();
+        let file = Path::new(r"C:\nowhere\file.mako-knows-no-such-kind");
+        assert!(programs(file).usual().is_none(), "{:?}", programs(file));
+        assert!(programs(Path::new(r"C:\nowhere\none")).is_empty());
     }
 
     #[test]

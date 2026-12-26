@@ -617,7 +617,7 @@ impl QuickLook {
         let _ = std::thread::Builder::new()
             .name("mako-quick-look-prog".into())
             .spawn(move || {
-                let program = shell_open::programs(&path).into_iter().next();
+                let program = shell_open::programs(&path).usual().cloned();
                 if tell.send(Found(turn, Seen::Nothing, program)).is_ok() {
                     wake.wake();
                 }
@@ -635,7 +635,7 @@ impl QuickLook {
             .spawn(move || {
                 let _com = ComStaGuard::init();
                 let seen = look(&entry, page, most);
-                let program = shell_open::programs(&entry.path).into_iter().next();
+                let program = shell_open::programs(&entry.path).usual().cloned();
                 if tell.send(Found(turn, seen, program)).is_ok() {
                     wake.wake();
                 }

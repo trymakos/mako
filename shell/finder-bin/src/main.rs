@@ -1833,7 +1833,7 @@ mod windows_finder {
         /// What the menu that is open does by the number of its rows, and for which files.
         pending_menu: Option<PendingMenu>,
         /// The programs that open each kind of file, by its extension.
-        programs: HashMap<String, Vec<String>>,
+        programs: HashMap<String, finder_core::Programs>,
         measurer: Measurer,
         /// The servers that were asked how full they are, and did not answer yet.
         asked_servers: std::collections::HashSet<PathBuf>,
@@ -1860,8 +1860,13 @@ mod windows_finder {
         picker_result: Option<PathBuf>,
         /// What Windows was asked to open and has not yet.
         opening: Vec<std::thread::JoinHandle<()>>,
-        /// Nobody has asked for files yet, and the window is not seen.
+        /// Nobody has asked for files yet.
         stands_by: bool,
+        /// The window is not seen yet. Until it is, nothing is drawn and nothing moves.
+        is_unseen: bool,
+        /// All is known of who asks for files. By then Windows' own dialog, which nobody sees, is up:
+        /// as it comes it brings the app that asks before all else, a window that was there included.
+        knows_who_asks: bool,
     }
 
     impl Drop for FinderApp {
@@ -1894,6 +1899,7 @@ mod windows_finder {
             let begins = said.or_else(|| told.is_all.then(|| self.home_dir.clone()));
             let mut effects = Vec::new();
             self.controller.learn_picker(told.request, begins.map(FinderLocation::of_path), &mut effects);
+            self.knows_who_asks |= told.is_all;
             window.set_title(&window_title(&self.controller.model));
             self.dispatch_effects(window, effects);
             self.show_answer(window);
@@ -1925,8 +1931,7 @@ mod windows_finder {
             window: &mut MakoAppWindow,
         ) {
             let dark_changed = self.controller.model.apply_appearance(appearance, os_dark);
-            self.controller
-                .set_reduced_motion(appearance.reduce_motion || self.system_reduce_motion);
+            self.follow_motion();
             if dark_changed {
                 let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
                 window.set_dark_mode(dark);
@@ -2078,13 +2083,13 @@ mod windows_finder {
 
         /// The programs that open a file. The first time for each kind they are looked for on a
         /// thread, which the menu waits for a moment only; the next menu has them.
-        fn programs_for(&mut self, path: &Path) -> Vec<String> {
+        fn programs_for(&mut self, path: &Path) -> finder_core::Programs {
             let kind = path
                 .extension()
                 .map(|extension| extension.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if kind.is_empty() {
-                return Vec::new();
+                return finder_core::Programs::default();
             }
             if let Some(known) = self.programs.get(&kind) {
                 return known.clone();
@@ -2096,7 +2101,7 @@ mod windows_finder {
                 None
             });
             let Ok(found) = hear.recv_timeout(std::time::Duration::from_millis(250)) else {
-                return Vec::new();
+                return finder_core::Programs::default();
             };
             self.programs.insert(kind, found.clone());
             found
@@ -2108,7 +2113,7 @@ mod windows_finder {
                 && self.fs.clipboard_get_files().ok().flatten().is_some();
             let programs = match paths.first() {
                 Some(first) if with_programs => self.programs_for(first),
-                _ => Vec::new(),
+                _ => finder_core::Programs::default(),
             };
             MenuFacts { can_paste, programs }
         }
@@ -3512,9 +3517,15 @@ mod windows_finder {
             self.controller.mark_dirty(DirtyRegion::FULL);
         }
 
+        /// Whether things move, or are at once where they go: as was chosen, and at once where nobody
+        /// sees it.
+        fn follow_motion(&mut self) {
+            let is_still = self.controller.model.appearance.reduce_motion || self.system_reduce_motion;
+            self.controller.set_reduced_motion(is_still || self.is_unseen);
+        }
+
         fn ensure_animation_timer(&mut self, window: &mut MakoAppWindow) {
-            // Nothing moves where nobody sees it.
-            let needs = !self.stands_by && self.controller.is_animating();
+            let needs = !self.is_unseen && self.controller.is_animating();
             if needs != self.animating {
                 if needs {
                     self.last_tick = Instant::now();
@@ -3592,6 +3603,15 @@ mod windows_finder {
         }
 
         fn render_if_dirty(&mut self, window: &mut MakoAppWindow) {
+            if self.is_unseen {
+                // It is drawn as it comes into view, with what is asked for here.
+                self.queue_visible_icons(false);
+            } else {
+                self.draw(window);
+            }
+        }
+
+        fn draw(&mut self, window: &mut MakoAppWindow) {
             self.queue_visible_icons(false);
             self.follow_film();
             if let Some(entry) = self.controller.follow_gallery() {
@@ -3661,9 +3681,19 @@ mod windows_finder {
             self.controller.bar_menus(&facts)
         }
 
+        fn is_ready_to_be_seen(&self) -> bool {
+            self.knows_who_asks && !self.controller.model.active_tab().is_loading
+        }
+
         fn on_event(&mut self, window: &mut FinderWindowCtx<'_>, event: FinderWindowEvent) {
             match event {
                 FinderWindowEvent::PickerTold(told) => self.hear_who_asks(window, *told),
+                FinderWindowEvent::AboutToBeSeen => {
+                    self.is_unseen = false;
+                    self.follow_motion();
+                    self.controller.mark_dirty(DirtyRegion::FULL);
+                    self.show_answer(window);
+                }
                 FinderWindowEvent::WorkerWake => {
                     let t_wake = perf::is_enabled().then(Instant::now);
                     self.coalesced_wake.clear_pending();
@@ -3758,9 +3788,7 @@ mod windows_finder {
                 }
                 FinderWindowEvent::SystemMotionChanged(reduced) => {
                     self.system_reduce_motion = reduced;
-                    self.controller.set_reduced_motion(
-                        self.controller.model.appearance.reduce_motion || reduced,
-                    );
+                    self.follow_motion();
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::DisksChanged => {
@@ -4123,7 +4151,7 @@ mod windows_finder {
         let system_reduce_motion = platform_windows::system_prefers_reduced_motion();
         let mut controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
         controller.set_reduced_motion(
-            controller.model.appearance.reduce_motion || system_reduce_motion,
+            controller.model.appearance.reduce_motion || system_reduce_motion || stands_by,
         );
         controller.set_perf_trace(perf::is_enabled());
 
@@ -4222,6 +4250,8 @@ mod windows_finder {
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
             stands_by,
+            is_unseen: stands_by,
+            knows_who_asks: false,
             player: {
                 let wake = coalesced_wake.clone();
                 FilmPlayer::new(move || wake.wake())
@@ -4240,7 +4270,8 @@ mod windows_finder {
         }
         app.sync_watcher();
         app.ensure_animation_timer(&mut window);
-        app.render_if_dirty(&mut window);
+        // One that stands ready too: all it draws with is there then when somebody asks.
+        app.draw(&mut window);
         window.run_event_loop(&mut app);
         app.flush_layout_perf();
         perf::flush();

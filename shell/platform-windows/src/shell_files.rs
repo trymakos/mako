@@ -27,8 +27,8 @@ pub fn let_others_first(can_wait: bool) {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
-/// The programs that open files like this one, by name, the usual one first.
-pub fn programs(path: &Path) -> Vec<String> {
+/// The programs that open files like this one, by name.
+pub fn programs(path: &Path) -> finder_core::Programs {
     let _com = ComStaGuard::init();
     shell_open::programs(path)
 }

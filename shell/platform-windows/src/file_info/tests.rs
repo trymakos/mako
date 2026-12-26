@@ -1,6 +1,6 @@
 //! None of these opens a window, and what they keep is in folders of their own.
 
-use finder_core::{FileEntry, TagColor, TagStore};
+use finder_core::{FileEntry, Programs, TagColor, TagStore};
 use mako_ui::glass_pane::{GlassPane, PaneLook};
 use mako_ui::scroll::Travel;
 use mako_ui::{Canvas, ClipRect, FontFace};
@@ -158,7 +158,7 @@ fn picture() -> Info {
     info.picture = Some(IconBitmap { width, height, bgra_premul: (0..width * height).map(shade).collect() });
     info.natural = Some((4032, 2688));
     info.more = vec![(t.info_resolution, "72 dpi".into()), (t.info_from, "https://example.com/photo.png".into())];
-    info.programs = vec!["Fotos".into(), "Paint".into()];
+    info.programs = Programs::new(Some("Fotos".into()), ["Paint".into()]);
     info.reading = false;
     info.tags = vec![TagColor::Green, TagColor::Red];
     info.access = Some(access());
@@ -707,13 +707,20 @@ fn a_program_chosen_for_one_file_is_kept_for_it_alone() {
     let room = Room::new("program");
     let (a, b) = (room.file("a.txt"), room.file("b.txt"));
     let mut view = room.view(&[&a], 600);
-    view.info.programs = vec!["Usual".into(), "Other".into()];
+    view.info.programs = Programs::new(Some("Usual".into()), ["Other".into()]);
     view.act(Deed::Program(1));
     assert_eq!(view.info.opens_with().map(String::as_str), Some("Other"));
     assert_eq!((room.store().program_for(&a), room.store().program_for(&b)), (Some("Other"), None));
     view.act(Deed::Program(0));
     assert_eq!(view.info.opens_with().map(String::as_str), Some("Usual"));
     assert_eq!(room.store().program_for(&a), None, "the usual one needs no note");
+    // Of a kind with no usual one, the first is a choice like the others, and can be taken back.
+    view.info.programs = Programs::new(None, ["First".into(), "Other".into()]);
+    assert_eq!(view.info.opens_with(), None);
+    view.act(Deed::Program(0));
+    assert_eq!(room.store().program_for(&a), Some("First"));
+    view.act(Deed::Program(0));
+    assert_eq!((room.store().program_for(&a), view.info.opens_with()), (None, None));
 }
 
 #[test]

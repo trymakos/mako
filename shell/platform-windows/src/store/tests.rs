@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use store_core::{App, Details, Here, Local};
 
+use super::held::Held;
 use super::snapshots::store;
 use super::*;
 use crate::app_menus::testing;
@@ -117,7 +118,7 @@ fn an_app_on_its_way_shows_a_ring_until_it_is_here() {
     store.press(&one);
     assert!(job.stop.load(Ordering::Relaxed));
 
-    store.learn(Told::Done { app: one.clone(), deed: Deed::Get, failure: None });
+    store.learn(Told::Done { app: one.clone(), deed: Deed::Get, failure: None, held: Held::default() });
     assert_eq!(store.shop.button(&one), ButtonFace::Busy(Work::Placing));
     let here = Local { app: app("one"), here: Here::default(), known: true };
     store.learn(Told::Here(vec![here], Vec::new()));
@@ -132,12 +133,34 @@ fn what_the_maker_asks_is_answered_by_the_user() {
     let one = id("one");
     store.press(&one);
     let wanted = vec![store_winget::Agreement { label: "Terms".into(), text: "Be kind.".into(), url: String::new() }];
-    store.learn(Told::Done { app: one.clone(), deed: Deed::Get, failure: Some(Failure::Agreements(wanted)) });
+    store.learn(Told::Done { app: one.clone(), deed: Deed::Get, failure: Some(Failure::Agreements(wanted)), held: Held::default() });
     assert_eq!(store.shop.button(&one), ButtonFace::Get, "nothing is accepted on its own");
     let Some(Modal::Question { text, then: Some(then), .. }) = store.modals.pop_front() else { panic!("it asks") };
     assert!(text.contains("Be kind."));
     store.run(then);
     assert!(store.jobs[&one].accepted);
+}
+
+#[test]
+fn an_installer_that_gives_up_tells_who_is_in_its_way() {
+    let mut store = found(&["one"]);
+    let one = id("one");
+    let mut told = |itself, others: &[&str]| {
+        store.press(&one);
+        let held = Held { itself, others: others.iter().map(|name| name.to_string()).collect() };
+        store.learn(Told::Done { app: one.clone(), deed: Deed::Update, failure: Some(Failure::Installer(6)), held });
+        assert_eq!(store.shop.button(&one), ButtonFace::Get, "it can be tried again");
+        let Some(Modal::Question { text, then: None, .. }) = store.modals.pop_front() else { panic!("it tells") };
+        text
+    };
+    assert!(told(false, &[]).contains('6'), "nobody is: there is only the code");
+    assert_eq!(told(false, &["Editor"]), "“Editor” is using its files.\nClose “Editor” and try again.");
+    assert_eq!(told(true, &[]), "It is open. Close it and try again.");
+    let all = "These programs are using its files:\none, Editor, Chat\nClose them and try again.";
+    assert_eq!(told(true, &["Editor", "Chat"]), all);
+    let crowd = told(false, &["A program with a rather long name"; 9]);
+    let row = crowd.lines().nth(1).expect("a row of names");
+    assert!(row.ends_with(", …") && row.chars().count() <= super::menus::ROW, "{row}");
 }
 
 #[test]
@@ -160,6 +183,8 @@ fn scrolling_moves_what_is_there_and_draws_only_the_rest() {
     store.scroller.set_reduced_motion(true);
     for by in [120.0, 35.0, -60.0, 400.0] {
         store.scroll_by(by);
+        store.scroller.step(0.008);
+        store.scrolled();
         let (moved, rects) = store.draw_page();
         assert_eq!(moved.len(), 1);
         let drawn: i64 = rects.iter().map(|rect| i64::from(rect.width) * i64::from(rect.height)).sum();
@@ -306,9 +331,9 @@ fn a_page_scrolls_while_it_comes_in_and_while_it_comes_back() {
         for by in [90.0, 40.0, -30.0] {
             let before = store.scroll;
             store.scroll_by(by);
-            assert!(store.scroll != before, "it scrolls while it moves");
             now += Duration::from_millis(8);
             store.step(now);
+            assert!(store.scroll != before, "it scrolls while it moves");
             store.draw_passing();
             let whole = store.layer();
             assert!(store.passing.as_ref().is_some_and(|passing| passing.live == whole), "and that is seen, after {by}");

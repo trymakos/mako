@@ -18,6 +18,7 @@ use mako_ui::scroll::Travel;
 use shell_core::app_menus::{AppCommand, AppMenu, AppMenuRow};
 use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 
 use crate::app_menus::Actions;
 use crate::app_window::{
@@ -71,9 +72,11 @@ pub enum FinderWindowEvent {
     Answered(Answer),
     /// A row of the menu bar's menus was chosen.
     BarCommand(FinderCommand),
-    /// More is known of who asks this window, which stood ready, for files. It is seen after the
-    /// first time.
+    /// More is known of who asks this window, which stood ready, for files. It is seen once it
+    /// [`is_ready_to_be_seen`](FinderWindowHandler::is_ready_to_be_seen).
     PickerTold(Box<PickerTold>),
+    /// The window that stood ready is about to be seen, as it is drawn now.
+    AboutToBeSeen,
 }
 
 impl FinderWindowEvent {
@@ -181,6 +184,11 @@ pub trait FinderWindowHandler {
     fn on_event(&mut self, window: &mut FinderWindowCtx<'_>, event: FinderWindowEvent);
     /// The Finder's menus as they are now, for the menu bar.
     fn menus(&mut self) -> Vec<FinderBarMenu>;
+    /// Whether all that a window that stood ready opens on is there. Until then it is not seen: what
+    /// comes piece by piece, the folder, its files, the name, would flash by.
+    fn is_ready_to_be_seen(&self) -> bool {
+        true
+    }
 }
 
 /// The rows of a glass menu as the menu bar takes them.
@@ -286,9 +294,44 @@ struct PendingFinderOps {
 enum Standby {
     /// Nobody asked yet.
     Waits,
-    /// It is where it will show, with nothing of who asks drawn yet.
-    InPlace,
+    /// It is where it will show, and hears of who asks. At `until` it shows with what it has.
+    InPlace { until: Instant },
+    /// All of it is drawn, and on its way to the screen.
+    Drawn,
     Seen,
+}
+
+/// How long the window may wait to be told all, from when somebody asks. That comes as Windows' own
+/// dialog shows, which on a busy computer takes a second or two.
+const TOLD_WITHIN: Duration = Duration::from_secs(4);
+/// How long the files of the folder may take from then on: a disk that sleeps, or another computer's.
+const READ_WITHIN: Duration = Duration::from_millis(300);
+
+impl Standby {
+    /// What comes next `now`, when all the window opens on is there or is not yet.
+    fn next(self, is_ready: bool, now: Instant) -> Self {
+        match self {
+            Self::InPlace { until } if is_ready || now >= until => Self::Drawn,
+            Self::Drawn => Self::Seen,
+            stays => stays,
+        }
+    }
+
+    /// The last that may be waited for, now that all was told.
+    fn told_all(self, now: Instant) -> Self {
+        match self {
+            Self::InPlace { until } => Self::InPlace { until: until.min(now + READ_WITHIN) },
+            stays => stays,
+        }
+    }
+}
+
+/// Has the loop look again after `wait`, at how far the window is on its way to being seen.
+fn look_again(wake: AppWakeHandle, wait: Duration) {
+    let _ = std::thread::Builder::new().name("mako-finder-shows".into()).spawn(move || {
+        std::thread::sleep(wait);
+        wake.wake();
+    });
 }
 
 /// Mutable view of `MakoAppWindow` + Finder modal queues passed into `FinderWindowHandler`.
@@ -450,30 +493,62 @@ struct FinderLoopBridge<'a, H: FinderWindowHandler> {
 
 impl<H: FinderWindowHandler> FinderLoopBridge<'_, H> {
     /// Hears what is told of who asks. The first time the window goes where it will show before
-    /// that, as its size and its scale come from there, and is seen after.
+    /// that, as its size and its scale come from there.
     fn hear_who_asks(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
         let told = self.ops.borrow_mut().told.take()?;
         let hwnd = window.hwnd();
         if self.ops.borrow().standby == Some(Standby::Waits) {
             let ops = Rc::clone(&self.ops);
+            let until = Instant::now() + TOLD_WITHIN;
+            look_again(window.wake_handle(), TOLD_WITHIN);
             return Some(Box::new(move || {
                 crate::picker_ready::put_over(hwnd, told.request.over);
                 let mut ops = ops.borrow_mut();
-                ops.standby = Some(Standby::InPlace);
+                ops.standby = Some(Standby::InPlace { until });
                 // Unless more was told meanwhile.
                 ops.told.get_or_insert(told);
                 Some(Box::new(|window, _| window.wake_handle().wake()))
             }));
         }
+        let is_all = told.is_all;
         let mut ctx = FinderWindowCtx { app: window, ops: &self.ops };
         self.handler.on_event(&mut ctx, FinderWindowEvent::PickerTold(told));
-        let before = self.ops.borrow_mut().standby.replace(Standby::Seen);
-        (before == Some(Standby::InPlace)).then(|| -> ModalTask {
-            Box::new(move || {
-                MakoAppWindow::show_opening(hwnd, false);
+        if is_all {
+            let mut ops = self.ops.borrow_mut();
+            ops.standby = ops.standby.map(|standby| standby.told_all(Instant::now()));
+            look_again(window.wake_handle(), READ_WITHIN);
+        }
+        None
+    }
+
+    /// Shows the window that stood ready, once all it opens on is there: drawn, then on the screen's
+    /// side, then seen. Shown any sooner, it is first seen as it was before.
+    fn come_into_view(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
+        let before = self.ops.borrow().standby?;
+        let now = before.next(self.handler.is_ready_to_be_seen(), Instant::now());
+        if now == before {
+            return None;
+        }
+        self.ops.borrow_mut().standby = Some(now);
+        match now {
+            Standby::Drawn => {
+                let mut ctx = FinderWindowCtx { app: window, ops: &self.ops };
+                self.handler.on_event(&mut ctx, FinderWindowEvent::AboutToBeSeen);
+                // What was drawn leaves for the screen in the turn that the loop takes before this.
+                window.wake_handle().wake();
                 None
-            })
-        })
+            }
+            Standby::Seen => {
+                let hwnd = window.hwnd();
+                Some(Box::new(move || {
+                    // SAFETY: Waits for the next refresh, which takes what was drawn.
+                    let _ = unsafe { DwmFlush() };
+                    MakoAppWindow::show_opening(hwnd, false);
+                    None
+                }))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -534,7 +609,7 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
     }
 
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
-        if let Some(task) = self.hear_who_asks(window) {
+        if let Some(task) = self.hear_who_asks(window).or_else(|| self.come_into_view(window)) {
             return Some(task);
         }
 
@@ -680,5 +755,34 @@ impl PendingFinderMenu {
         glass.with(|monitor_rect, dpi_scale, backdrop| {
             show_glass_menu(anchor, monitor_rect, placement, &theme, dpi_scale, &spec.entries, backdrop)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Instant, READ_WITHIN, Standby, TOLD_WITHIN};
+
+    #[test]
+    fn a_window_that_stood_ready_is_seen_with_all_it_opens_on_or_once_it_waited_enough() {
+        let begins = Instant::now();
+        let waits = Standby::InPlace { until: begins + TOLD_WITHIN };
+        assert_eq!(waits.next(false, begins), waits, "nothing that comes piece by piece is seen");
+        assert_eq!(waits.next(true, begins), Standby::Drawn);
+        assert_eq!(waits.next(false, begins + TOLD_WITHIN), Standby::Drawn);
+        assert_eq!(Standby::Drawn.next(true, begins), Standby::Seen, "once it was drawn");
+        for stays in [Standby::Waits, Standby::Seen] {
+            assert_eq!(stays.next(true, begins + TOLD_WITHIN), stays);
+        }
+    }
+
+    #[test]
+    fn once_all_is_told_only_the_files_are_waited_for_and_not_for_long() {
+        let begins = Instant::now();
+        let told = begins + Duration::from_millis(200);
+        let waits = Standby::InPlace { until: begins + TOLD_WITHIN }.told_all(told);
+        assert_eq!(waits.next(false, told), waits);
+        assert_eq!(waits.next(false, told + READ_WITHIN), Standby::Drawn);
+        let late = Standby::InPlace { until: begins };
+        assert_eq!(late.told_all(told), late, "it is never put off");
     }
 }

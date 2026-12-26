@@ -567,9 +567,10 @@ impl Painter {
                     None => canvas.fill_rounded_rect(icon, 6.5 * s, self.veil(0.1)),
                 }
                 let (x, ends) = (icon.right() + 11.0 * s, rect.right() - pad - 26.0 * s);
-                let usual = if *n == 0 { strings.info_usual } else { "" };
+                let is_usual = info.programs.is_usual(*n);
+                let usual = if is_usual { strings.info_usual } else { "" };
                 let look = (FontFace::Regular, letters(LABEL, s));
-                let beside = self.text.measure_width(usual, look.0, look.1) + if *n == 0 { 9.0 * s } else { 0.0 };
+                let beside = self.text.measure_width(usual, look.0, look.1) + if is_usual { 9.0 * s } else { 0.0 };
                 let wide = self.say_in(canvas, program, (x, stands), ends - x - beside, strong, t.primary);
                 self.say(canvas, usual, (x + wide + 9.0 * s, stands), look, dim);
                 if info.opens_with() == Some(program) {

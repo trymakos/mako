@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use mako_ui::scroll::LINE;
+
 use super::super::place::Side;
 use super::super::pour::{ARROW_PAD, PAD, SMALLEST};
 use super::super::tests::{FRAME, desktop_backdrop, draw_panel_offscreen, render_panel_glass};
@@ -90,7 +92,7 @@ fn it_opens_at_the_faces_and_then_where_it_was_left() {
     assert_eq!(middle(first.cell(0).unwrap()), (36.0, 84.0));
     // A little under the start of the food, with one recent more by then.
     first.go_to(Kind::Group(EmojiGroup::ALL[2]));
-    wheel(&mut first, 6.8);
+    wheel(&mut first, 68.0 / LINE);
     let left = first.left().unwrap();
     assert_eq!(
         left,

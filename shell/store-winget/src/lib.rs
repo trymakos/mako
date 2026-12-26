@@ -82,6 +82,15 @@ pub struct Parcel {
     pub place: PathBuf,
 }
 
+/// Where an app of this PC is, as its installer told Windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// Its folder; empty if that was not told.
+    pub folder: String,
+    /// The command that takes it out, whose program is most often in that folder.
+    pub remover: String,
+}
+
 fn new<T: Interface>(id: &GUID) -> windows::core::Result<T> {
     // SAFETY: A class of another process, by its registered name.
     unsafe { CoCreateInstance(id, None, CLSCTX_LOCAL_SERVER) }
@@ -248,6 +257,17 @@ impl Winget {
             Err(Failure::NotFound) => Ok(None),
             Err(why) => Err(why),
         }
+    }
+
+    /// Where the app is that this PC has by winget's name `id`.
+    pub fn place(&mut self, id: &str) -> Said<Place> {
+        // Without its package, the version answers nothing.
+        let package = Self::by_id(&self.here()?, id)?;
+        let version = package.InstalledVersion()?;
+        Ok(Place {
+            folder: version.GetMetadata(PackageVersionMetadataField::InstalledLocation)?.to_string(),
+            remover: version.GetMetadata(PackageVersionMetadataField::StandardUninstallCommand)?.to_string(),
+        })
     }
 
     /// The file that [`install`](Self::install) is going to need, for it to be there already.
@@ -527,6 +547,7 @@ mod tests {
             }
         }
         for id in ids.split(',').filter(|id| !id.is_empty()) {
+            println!("{id} is at {:?}", winget.place(id));
             for update in [false, true] {
                 let began = std::time::Instant::now();
                 let parcel = winget.parcel(id, update, false);

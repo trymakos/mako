@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use finder_core::TagColor;
+use finder_core::{Programs, TagColor};
 use shell_core::i18n::{DesktopStrings, active_language, desktop_strings, fill, finder_strings, short_name, ui_strings};
 use shell_core::{DesktopPreferences, DesktopSort, DesktopStackBy};
 use shell_ui::glass_menu::{GlassMenuEntry, GlassMenuIcon};
@@ -79,8 +79,8 @@ pub struct MenuFacts {
     pub pasteable: usize,
     pub undo: Option<&'static str>,
     pub redo: Option<&'static str>,
-    /// The programs that open this kind of file, the usual one first.
-    pub open_with: Vec<String>,
+    /// The programs that open this kind of file.
+    pub open_with: Programs,
 }
 
 /// A menu's entries, and what each does.
@@ -329,16 +329,16 @@ impl DesktopMenu {
         self.services(t);
     }
 
-    fn open_with(&mut self, programs: &[String], t: &DesktopStrings) {
+    fn open_with(&mut self, programs: &Programs, t: &DesktopStrings) {
         let mut items = Vec::new();
         for (at, program) in programs.iter().enumerate() {
-            let name = if at == 0 {
+            let name = if programs.is_usual(at) {
                 fill(t.usual_program, &[program])
             } else {
                 program.clone()
             };
             items.push(self.item(MenuAction::OpenWith(at), &name, GlassMenuIcon::None));
-            if at == 0 && programs.len() > 1 {
+            if programs.is_usual(at) && programs.len() > 1 {
                 items.push(GlassMenuEntry::Separator);
             }
         }
@@ -451,7 +451,7 @@ mod tests {
             tags: vec![TagColor::Blue],
         };
         let facts = MenuFacts {
-            open_with: vec!["Bloco de Notas".into(), "Word".into()],
+            open_with: Programs::new(Some("Bloco de Notas".into()), ["Word".into()]),
             ..MenuFacts::default()
         };
         assert_eq!(
@@ -477,6 +477,24 @@ mod tests {
                 "Mostrar Mais Opções",
             ]
         );
+    }
+
+    #[test]
+    fn a_program_is_called_the_usual_one_only_where_somebody_chose_it() {
+        let kind = MenuKind::File { path: PathBuf::from("a.icns"), name: "a.icns".into(), tags: Vec::new() };
+        let offered = |open_with| {
+            let facts = MenuFacts { open_with, ..MenuFacts::default() };
+            let entries = with_language(Language::PtBr, || DesktopMenu::new(&kind, &facts).entries);
+            let items = entries.iter().find_map(|entry| match entry {
+                GlassMenuEntry::Submenu { label, items, .. } if label == "Abrir Com" => Some(labels(items)),
+                _ => None,
+            });
+            items.unwrap()
+        };
+        let others = ["Paint".to_string(), "Word".to_string()];
+        let chosen = offered(Programs::new(Some("Paint".into()), others.clone()));
+        assert_eq!(chosen, ["Paint (padrão)", "-", "Word", "-", "Outro…"]);
+        assert_eq!(offered(Programs::new(None, others)), ["Paint", "Word", "-", "Outro…"]);
     }
 
     #[test]
@@ -555,7 +573,7 @@ mod tests {
             pasteable: 3,
             undo: Some("Undo"),
             redo: Some("Redo"),
-            open_with: vec!["One".into()],
+            open_with: Programs::new(Some("One".into()), []),
             ..MenuFacts::default()
         };
         for language in Language::ALL {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use finder_core::picker::is_valid_windows_filename;
-use finder_core::{FileEntry, TagColor, TagStore};
+use finder_core::{FileEntry, Programs, TagColor, TagStore};
 use mako_ui::scroll::{self, SmoothScroller, Travel};
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::{PillGlide, glass_tabs_inside};
@@ -828,7 +828,7 @@ impl View {
     pub(super) fn look_anew(&mut self) {
         let info = &mut self.info;
         (info.icon, info.picture, info.natural) = (None, None, None);
-        (info.more, info.version, info.programs) = (Vec::new(), Vec::new(), Vec::new());
+        (info.more, info.version, info.programs) = (Vec::new(), Vec::new(), Programs::default());
         info.program_icons = Vec::new();
         self.painter.art += 1;
         self.teller.look(&self.info, self.scale());
@@ -885,11 +885,12 @@ impl View {
         self.teller.aside("mako-info-open", move |_| shell_open::open_folder(&folder, use_finder));
     }
 
-    /// Has the program `n` open these files, and no others of their kind. The first is the one that
-    /// opens all of them, so it needs no note.
+    /// Has the program `n` open these files, and no others of their kind. The one that opens all of them
+    /// needs no note. Where there is no such one, the same again takes the choice back.
     fn choose_program(&mut self, n: usize) {
         let Some(name) = self.info.programs.get(n).cloned() else { return };
-        let name = Some(name).filter(|_| n > 0);
+        let taken_back = self.info.programs.usual().is_none() && self.info.program.as_ref() == Some(&name);
+        let name = Some(name).filter(|_| !self.info.programs.is_usual(n) && !taken_back);
         self.keep(|store, paths| paths.iter().for_each(|path| store.set_program(path, name.as_deref())));
     }
 

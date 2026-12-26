@@ -512,7 +512,7 @@ impl Maker<'_> {
             rect.height
         });
         let kind = info.entries[0].extension.to_uppercase();
-        if !kind.is_empty() && info.programs.len() > 1 {
+        if !kind.is_empty() && info.programs.iter().any(|name| Some(name) != info.programs.usual()) {
             let button = self.across(whole(44.0, self.s));
             self.deed(Deed::Always, button);
             self.add(What::Always(fill(finder_strings().info_always, &[&kind])), button);

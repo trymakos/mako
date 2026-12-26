@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use finder_core::{FinderLocation, FinderModel, GroupBy, PickerFilter, PictureFormat, SearchFilter, SearchKind, SortColumn, TagColor, ViewMode, is_in_the_trash};
+use finder_core::{FinderLocation, FinderModel, GroupBy, PickerFilter, PictureFormat, Programs, SearchFilter, SearchKind, SortColumn, TagColor, ViewMode, is_in_the_trash};
 use shell_core::i18n::{
     active_language, app_menu_strings, desktop_strings, fill, finder_strings, short_name, ui_strings,
 };
@@ -188,8 +188,8 @@ impl Place {
 pub struct MenuFacts {
     /// Whether the clipboard has files.
     pub can_paste: bool,
-    /// The programs that open the file, the usual one first.
-    pub programs: Vec<String>,
+    /// The programs that open the file.
+    pub programs: Programs,
 }
 
 /// The pictures that can be put in a PDF or made into another kind of file.
@@ -444,7 +444,8 @@ impl FinderController {
             }
             C::OpenWith(at) => {
                 let name = facts.programs.get(usize::from(at)).map_or("", String::as_str);
-                own = Some(if at == 0 { fill(d.usual_program, &[&name]) } else { name.to_string() });
+                let is_usual = facts.programs.is_usual(usize::from(at));
+                own = Some(if is_usual { fill(d.usual_program, &[&name]) } else { name.to_string() });
                 ("", Icon::None, None)
             }
             C::OpenWithOther => (d.other_program, Icon::None, None),
@@ -1867,7 +1868,7 @@ mod tests {
                     | FinderEffect::ShowClipboard
             )
         };
-        let facts = MenuFacts { can_paste: true, programs: vec!["One".to_string()] };
+        let facts = MenuFacts { can_paste: true, programs: Programs::new(Some("One".into()), []) };
         for at in 0..2 {
             let prepare = || {
                 let mut ctrl = trash();
@@ -2098,7 +2099,8 @@ mod tests {
                 Vec::new(),
             )
         };
-        let facts = MenuFacts { can_paste: true, programs: vec!["One".to_string(), "Two".to_string()] };
+        let programs = Programs::new(Some("One".into()), ["Two".to_string()]);
+        let facts = MenuFacts { can_paste: true, programs };
         let fresh = |mode: ViewMode| {
             let mut ctrl = window();
             ctrl.model.config.view_mode = mode;

@@ -136,7 +136,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let usual = lines(Notch::Lines(3.0));
-        assert!((usual - 8.95).abs() < 0.01, "{usual}");
+        assert!((usual - 4.19).abs() < 0.01, "{usual}");
         assert_eq!(lines(Notch::Lines(6.0)), usual * 2.0);
         assert_eq!(lines(Notch::Lines(1.0)), usual / 3.0);
         assert_eq!(lines(Notch::Lines(0.0)), 0.0);

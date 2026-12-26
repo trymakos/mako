@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use finder_core::{FileEntry, FileKind, LocalDateTime, TagColor, TagStore, unix_secs_to_local_datetime};
+use finder_core::{FileEntry, FileKind, LocalDateTime, Programs, TagColor, TagStore, unix_secs_to_local_datetime};
 use shell_core::IconBitmap;
 use shell_core::i18n::format::{format_bytes_compact, format_day_month, format_percent, month_in_a_sentence};
 use shell_core::i18n::{Language, active_language, fill, finder_strings, space_strings, ui_strings};
@@ -75,7 +75,7 @@ pub(super) struct Size {
 pub(super) enum Found {
     /// The icon it has of its own, or that it has none any more.
     Icon(Option<IconBitmap>),
-    Programs(Vec<String>),
+    Programs(Programs),
     /// The icon of the program called so.
     Program(String, Option<IconBitmap>),
     Picture(IconBitmap, Option<(u32, u32)>),
@@ -110,8 +110,8 @@ pub(super) struct Info {
     pub(super) natural: Option<(u32, u32)>,
     pub(super) more: Vec<Fact>,
     pub(super) version: Vec<Fact>,
-    /// The programs that open it, the usual one first.
-    pub(super) programs: Vec<String>,
+    /// The programs that open it.
+    pub(super) programs: Programs,
     /// The one chosen for it alone.
     pub(super) program: Option<String>,
     pub(super) program_icons: Vec<(String, IconBitmap)>,
@@ -135,7 +135,7 @@ impl Info {
             natural: None,
             more: Vec::new(),
             version: Vec::new(),
-            programs: Vec::new(),
+            programs: Programs::default(),
             program: None,
             program_icons: Vec::new(),
             size: None,
@@ -174,7 +174,7 @@ impl Info {
     /// What opens it now.
     pub(super) fn opens_with(&self) -> Option<&String> {
         let chosen = self.program.as_ref().filter(|name| self.programs.contains(name));
-        chosen.or(self.programs.first())
+        chosen.or(self.programs.usual())
     }
 
     /// Those of the programs that are told, by their place among all, the one that opens it among them.
@@ -786,9 +786,9 @@ impl Teller {
         self.aside("mako-info-programs", move |teller| {
             let names = shell_open::programs(&path);
             teller.say(Found::Programs(names.clone()));
-            for name in names {
-                let icon = shell_open::program_icon(&path, &name, side);
-                if !teller.say(Found::Program(name, icon)) {
+            for name in names.iter() {
+                let icon = shell_open::program_icon(&path, name, side);
+                if !teller.say(Found::Program(name.clone(), icon)) {
                     break;
                 }
             }
@@ -1002,15 +1002,18 @@ mod tests {
     fn what_opens_it_is_the_usual_program_until_another_is_chosen() {
         let mut info = Info::new(vec![entry_of(Path::new(r"C:\x\photo.png"))], None);
         assert!(info.opens_with().is_none() && info.programs_shown().is_empty());
-        info.programs = vec!["Photos".into(), "Paint".into()];
+        info.programs = Programs::new(Some("Photos".into()), ["Paint".into()]);
         assert_eq!(info.opens_with().map(String::as_str), Some("Photos"));
         info.program = Some("Paint".into());
         assert_eq!(info.opens_with().map(String::as_str), Some("Paint"));
         // One that is no longer there opens nothing.
         info.program = Some("Gone".into());
         assert_eq!(info.opens_with().map(String::as_str), Some("Photos"));
+        // Of a kind that nobody chose one for, the first of them is not it.
+        info.programs = Programs::new(None, ["Paint".into()]);
+        assert!(info.opens_with().is_none() && info.programs_shown() == [0]);
         // Of many, only some are told, and always the one that opens it.
-        info.programs = (0..20).map(|n| n.to_string()).collect();
+        info.programs = Programs::new(None, (0..20).map(|n| n.to_string()));
         info.program = Some("15".into());
         assert_eq!(info.programs_shown(), [0, 1, 2, 3, 4, 5, 15]);
     }

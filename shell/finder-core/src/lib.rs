@@ -10,6 +10,7 @@ pub mod format;
 pub mod group;
 pub mod model;
 pub mod picker;
+pub mod programs;
 pub mod search;
 pub mod sort;
 pub mod state;
@@ -33,6 +34,7 @@ pub use picker::{
     PickerError, PickerFilter, PickerMode, PickerRequest, PickerResult, PickerRule, PickerState,
     is_valid_windows_filename,
 };
+pub use programs::Programs;
 pub use search::{SearchFilter, SearchKind, SearchTerms, name_has};
 pub use sort::{compare_natural, sort_entries};
 pub use state::{

@@ -7613,11 +7613,11 @@ mod tests {
         let max = app.layout.world.as_ref().unwrap().max_scroll;
         assert!(max > 48.0, "{max}");
         // Over the sidebar the wheel does nothing; over the cities it scrolls them.
-        app.wheel(20.0, 300.0, -1.0, Travel::Lines(4.8), false);
+        app.wheel(20.0, 300.0, -1.0, Travel::Lines(48.0 / LINE), false);
         assert_eq!(app.scrollers.world.target(), 0.0);
         assert!(!app.scrollers.world.is_animating());
         let area = app.layout.world.as_ref().unwrap().area;
-        app.wheel(area.center_x(), area.center_y(), -1.0, Travel::Lines(4.8), false);
+        app.wheel(area.center_x(), area.center_y(), -1.0, Travel::Lines(48.0 / LINE), false);
         assert_eq!(app.scrollers.world.target(), 48.0);
         assert_eq!(app.scrollers.world.scrollbar_alpha, 1.0);
         assert!(app.needs_frame(false));
@@ -8777,7 +8777,7 @@ mod tests {
         app.show_section(Section::WorldClock);
         assert!(app.fades.is_empty());
         let area = app.layout.world.as_ref().unwrap().area;
-        app.wheel(area.center_x(), area.center_y(), -1.0, Travel::Lines(4.8), false);
+        app.wheel(area.center_x(), area.center_y(), -1.0, Travel::Lines(48.0 / LINE), false);
         app.step_scrollers(Instant::now());
         assert_eq!(app.scrollers.world.offset(), 48.0);
         assert_eq!(app.scrollers.world.target(), 48.0);

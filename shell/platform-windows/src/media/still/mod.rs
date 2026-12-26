@@ -290,7 +290,7 @@ enum Source {
     /// The frames of one file, as pages.
     Frames,
     Comic(Box<ZipArchive<File>>, Vec<String>),
-    Moves(Moves),
+    Moves(Box<Moves>),
 }
 
 /// A picture that moves, and which of its frames shows.
@@ -785,7 +785,7 @@ fn system(wic: &Wic, kept: Option<Vec<u8>>, path: &Path, frame: u32) -> Option<S
 fn moving(wic: &Wic, path: &Path, film: Film, size: (u32, u32), rounds: u32) -> Option<Sheets> {
     let mut moves = Moves::new(film, size, rounds)?;
     moves.show(wic, path)?;
-    Some((Source::Moves(moves), Shape::Picture, vec![sheet(size)]))
+    Some((Source::Moves(Box::new(moves)), Shape::Picture, vec![sheet(size)]))
 }
 
 fn picture(path: &Path, wic: &Wic) -> Option<Sheets> {

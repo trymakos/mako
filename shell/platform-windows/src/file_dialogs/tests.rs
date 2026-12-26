@@ -203,6 +203,20 @@ fn a_window_is_none_to_mako_only_while_the_finder_answers_it() {
     assert!(!super::is_answered(nobody));
 }
 
+#[test]
+fn what_was_in_sight_is_told_with_how_long_and_nothing_when_nothing_was() {
+    let begins = std::time::Instant::now();
+    let after = |ms: u64| begins + Duration::from_millis(ms);
+    let mut in_sight = super::InSight::default();
+    in_sight.note(None, begins);
+    assert_eq!(in_sight.told(), "");
+    in_sight.note(Some("#32770".into()), after(10));
+    in_sight.note(Some("#32770".into()), after(14));
+    in_sight.note(None, after(18));
+    in_sight.note(None, after(90));
+    assert_eq!(in_sight.told(), ", #32770 in sight for 8 ms");
+}
+
 /// With `MAKO_DIALOG_ASKS`, a command that opens one of Windows' dialogs and says what came of it;
 /// the Finder has to be next to this test. For a desktop nobody sees: `scripts` has none to open it.
 #[test]

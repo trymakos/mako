@@ -123,16 +123,16 @@ fn dot([a, r, g, b]: Fine) -> u32 {
 /// `part` of 256 of the way from one colour to another.
 #[inline]
 fn mix(from: Fine, to: Fine, part: i32) -> Fine {
-    std::array::from_fn(|n| from[n] + ((to[n] - from[n]) * part >> 8))
+    std::array::from_fn(|n| from[n] + (((to[n] - from[n]) * part) >> 8))
 }
 
 /// `over`, premultiplied, on `under`.
 #[inline]
 fn laid(under: u32, over: u32) -> u32 {
     let left = 256 - (over >> 24) - (over >> 31);
-    let less = ((under & 0x00FF_00FF) * left >> 8) & 0x00FF_00FF | ((under >> 8 & 0x00FF_00FF) * left) & 0xFF00_FF00;
+    let less = ((((under & 0x00FF_00FF) * left) >> 8) & 0x00FF_00FF) | ((((under >> 8) & 0x00FF_00FF) * left) & 0xFF00_FF00);
     // What is lost in the rounding may not let through what is behind something solid.
-    over + less | if under >> 24 == 0xFF { 0xFF00_0000 } else { 0 }
+    (over + less) | if under >> 24 == 0xFF { 0xFF00_0000 } else { 0 }
 }
 
 impl Shape {
@@ -367,7 +367,7 @@ mod tests {
         let at = |n: usize| {
             let (x, y) = (n % size.0, n / size.0 + down);
             let word = y / 9 % 2 == 0 && (x / 2 * 31 + y / 9 * 7) % 5 < 2;
-            if word { 0xFFE8_E8E8 } else { 0xFF1E_2832 + (y as u32 / 6 << 16) + (x as u32 / 12) }
+            if word { 0xFFE8_E8E8 } else { 0xFF1E_2832 + ((y as u32 / 6) << 16) + (x as u32 / 12) }
         };
         (0..size.0 * size.1).map(at).collect()
     }

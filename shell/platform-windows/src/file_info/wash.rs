@@ -325,14 +325,14 @@ impl Wash {
 fn lay_row(line: &mut [u32], over: &[u32], part: u32) {
     // Two of its four parts at a time.
     let less = |dot: u32, by: u32| {
-        ((dot & 0x00FF_00FF) * by >> 8) & 0x00FF_00FF | ((dot >> 8 & 0x00FF_00FF) * by) & 0xFF00_FF00
+        ((((dot & 0x00FF_00FF) * by) >> 8) & 0x00FF_00FF) | ((((dot >> 8) & 0x00FF_00FF) * by) & 0xFF00_FF00)
     };
     for (under, &over) in line.iter_mut().zip(over) {
         let over = if part >= 256 { over } else { less(over, part) };
         let alpha = over >> 24;
         // What is lost in the rounding may not let the desktop through.
         let solid = if *under >> 24 == 0xFF { 0xFF00_0000 } else { 0 };
-        *under = if alpha == 0xFF { over } else { over + less(*under, 256 - alpha - (alpha >> 7)) | solid };
+        *under = if alpha == 0xFF { over } else { (over + less(*under, 256 - alpha - (alpha >> 7))) | solid };
     }
 }
 
