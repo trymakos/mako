@@ -625,7 +625,7 @@ impl Control {
     }
 }
 
-use mako_ui::widgets::popup;
+use mako_ui::widgets::{page, popup};
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
 pub(super) use mako_ui::widgets::switch;
 
@@ -1287,15 +1287,15 @@ impl Layout {
                 GlassPreset::Frosted,
                 GlassPreset::WetIce,
             ];
-            let segment_w = (preset_track.width - 4.0) / segments.len() as f32;
+            let segment_w = preset_track.width / segments.len() as f32;
             for (index, preset) in segments.into_iter().enumerate() {
                 presets.push((
                     Control::Preset(preset),
                     RectF::new(
-                        preset_track.x + 2.0 + index as f32 * segment_w,
-                        y + 2.0,
+                        preset_track.x + index as f32 * segment_w,
+                        y,
                         segment_w,
-                        20.0,
+                        preset_track.height,
                     ),
                 ));
             }
@@ -2913,7 +2913,7 @@ fn popup_row(
     let column_w = width * 0.56;
     let column = RectF::new(
         // The chevrons line up with the switches: the capsule around them reaches past.
-        x + width + popup::CHEVRON_PAD - column_w,
+        x + width + page::CHIP_PAD - column_w,
         y + (height - popup::BUTTON_HEIGHT) * 0.5,
         column_w,
         popup::BUTTON_HEIGHT,

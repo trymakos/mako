@@ -4,6 +4,8 @@
 //! - [`audio_ring`]: Lock-free SPSC audio ring buffer and [`media_core::MasterClock`] bridge.
 //! - [`audio_sink`]: Event-driven WASAPI output sink with live default-device hot-swap.
 //! - [`backend`]: Decoder backends (FFmpeg 8.x + `D3D11VA` zero-copy with software fallback).
+//! - `cover`: The cover of a song, and the colours it lends to the window.
+//! - `hud_glass`: The glass the controls are on, over what the display's card just drew.
 //! - `runtime_dll`: Where FFmpeg and libass may be loaded from, and nowhere else.
 //! - [`shader`]: HLSL compilation (`video_present.hlsl`) and YUV/P010/HDR constant-buffer math.
 //! - `still_layer`: Pictures and pages shown by the display's card, under the window's drawing.
@@ -14,6 +16,8 @@ pub mod audio_dsp;
 pub mod audio_ring;
 pub mod audio_sink;
 pub mod backend;
+mod cover;
+mod hud_glass;
 mod runtime_dll;
 pub mod shader;
 pub mod smtc;

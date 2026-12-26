@@ -28,8 +28,9 @@ use shell_core::{Appearance, Language, ScreenRect, UiStrings};
 use shell_ports::SystemFonts;
 
 use mako_ui::widgets::button::{
-    ButtonMotion, ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
+    ButtonMotion, ButtonPhysics, ButtonTone, GlassButtonLook, button_ink,
 };
+use mako_ui::widgets::page::{self, draw_push_button};
 use mako_ui::widgets::popup::{self, PopupButtonLook, PopupItem, PopupList};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::segmented::PillMotion;
@@ -987,10 +988,10 @@ impl Scene {
         }
     }
 
-    /// A Liquid Glass button: it lifts under the pointer, swells like a drop when pressed and
-    /// bounces when it turns on or off. Returns where it was drawn, to centre its label on.
+    /// A button on a card or in a page, flat as macOS 27 has them, lit under the pointer and while
+    /// it is held. Returns where it was drawn, to centre its label on.
     #[allow(clippy::too_many_arguments)]
-    fn glass_button(
+    fn push_button(
         &mut self,
         canvas: &mut Canvas<'_>,
         rect: RectF,
@@ -1003,7 +1004,7 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) -> RectF {
-        draw_glass_button(
+        draw_push_button(
             canvas,
             rect,
             radius,
@@ -1013,7 +1014,6 @@ impl Scene {
                 focused,
                 dimmed,
             },
-            view.state.appearance.glass,
             palette,
             s,
         )
@@ -2808,7 +2808,7 @@ impl Scene {
                         _ => CalendarPopup::Calendar,
                     };
                     let list = view.popup.filter(|list| list.id == popup_id);
-                    popup::draw_button(
+                    page::draw_popup_button(
                         canvas,
                         &mut self.text,
                         rect,
@@ -2847,7 +2847,7 @@ impl Scene {
                             FontFace::Regular,
                         ),
                     };
-                    let drawn = self.glass_button(
+                    let drawn = self.push_button(
                         canvas,
                         rect,
                         rect.height * 0.5,
@@ -3169,7 +3169,7 @@ impl Scene {
                     } else {
                         ButtonTone::Plain
                     };
-                    let drawn = self.glass_button(
+                    let drawn = self.push_button(
                         canvas,
                         rect,
                         rect.width * 0.5,
@@ -3197,7 +3197,7 @@ impl Scene {
                 AlarmField::Sound => {
                     let list = view.popup.filter(|list| list.id == CalendarPopup::Sound);
                     let label = alarm_sound_name(editor.sound, strings);
-                    popup::draw_button(
+                    page::draw_popup_button(
                         canvas,
                         &mut self.text,
                         rect,
@@ -3248,7 +3248,7 @@ impl Scene {
                         }
                         _ => (strings.delete, ButtonTone::Destructive, FontFace::Regular),
                     };
-                    let drawn = self.glass_button(
+                    let drawn = self.push_button(
                         canvas,
                         rect,
                         rect.height * 0.5,

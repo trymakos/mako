@@ -31,24 +31,29 @@ impl Typography {
     pub const MICRO: f32 = 10.0;
 }
 
-/// The glass of toolbar items (`widgets::toolbar`), measured on macOS 27 Finder captures in both
-/// themes: a flat frosted body, a fine light line along the top and a fainter one along the
-/// bottom, a dark hairline outside that is strongest at the sides, and a soft shadow in light.
+/// The glass of toolbar items (`widgets::toolbar`), read off macOS 27 row by row: in light on the
+/// toolbar and the search field of its System Settings, in dark on Safari over a black page and on
+/// the Finder. A body that is nearly clear, one fine line of light inside that is the same along the
+/// top and the bottom and that the round ends do not have, a glow that dies out under it, and a dark
+/// hairline outside, strongest at the ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToolbarTokens {
     /// The body's tint over the blurred toolbar behind it.
     pub tint: u32,
     /// Shadow under the glass (none in dark: the toolbar shows no shade between items).
     pub shadow: u32,
-    /// The light line one point wide along the top, and along the bottom.
-    pub top_line: u32,
-    pub bottom_line: u32,
-    /// The hairline just outside the glass: at the top and bottom, and at the sides.
+    /// The light line one point wide along the top and the bottom, and how much of it its inner
+    /// half has.
+    pub line: u32,
+    pub line_in: f32,
+    /// The hairline just outside the glass, at the top and bottom and at the sides, and how wide it
+    /// is in DIPs.
     pub edge: u32,
     pub edge_side: u32,
-    /// A soft glow a few points in from the top, and from the bottom.
-    pub top_glow: u32,
-    pub bottom_glow: u32,
+    pub edge_width: f32,
+    /// The glow under the lines, and how far in it goes in DIPs.
+    pub glow: u32,
+    pub glow_depth: f32,
     /// The pill under a selected item (and, fainter, under a hovered one).
     pub selected: u32,
     /// The line between two neighbouring items that are not selected.
@@ -56,39 +61,51 @@ pub struct ToolbarTokens {
     /// Glyph ink, and the share of it a disabled item keeps.
     pub ink: u32,
     pub disabled: f32,
+    /// The least and the most light the body has, of 255, so that what lies on it can be read: over
+    /// a darker or a lighter page it is brought to that.
+    pub floor: f32,
+    pub ceiling: f32,
 }
 
 impl ToolbarTokens {
     pub const fn new(dark: bool) -> Self {
         if dark {
             Self {
-                tint: 0x12_FFFFFF,
+                // 32 over black, 48 over a page of 30, 53 over one of 37.
+                tint: 0x72_484848,
                 shadow: 0x00_000000,
-                top_line: 0x47_FFFFFF,
-                bottom_line: 0x2E_FFFFFF,
+                line: 0x38_FFFFFF,
+                line_in: 0.45,
                 edge: 0x21_000000,
                 edge_side: 0x2E_000000,
-                top_glow: 0x18_FFFFFF,
-                bottom_glow: 0x10_FFFFFF,
+                edge_width: 1.0,
+                glow: 0x16_FFFFFF,
+                glow_depth: 7.0,
                 selected: 0x1C_FFFFFF,
-                divider: 0x4C_FFFFFF,
+                divider: 0x3A_FFFFFF,
                 ink: 0xFF_FFFFFF,
                 disabled: 0.3,
+                floor: 0.0,
+                ceiling: 88.0,
             }
         } else {
             Self {
-                tint: 0xEB_FFFFFF,
-                shadow: 0x09_000000,
-                top_line: 0x99_FFFFFF,
-                bottom_line: 0x00_FFFFFF,
-                edge: 0x03_000000,
-                edge_side: 0x04_000000,
-                top_glow: 0x00_FFFFFF,
-                bottom_glow: 0x00_FFFFFF,
+                // 248 over white, 233 over a sidebar of 235.
+                tint: 0x40_E3E3E3,
+                shadow: 0x05_000000,
+                line: 0xE6_FFFFFF,
+                line_in: 0.77,
+                edge: 0x12_000000,
+                edge_side: 0x3F_000000,
+                edge_width: 0.5,
+                glow: 0x94_FFFFFF,
+                glow_depth: 6.0,
                 selected: 0x1A_000000,
                 divider: 0x10_000000,
                 ink: 0xFF_1D1D22,
                 disabled: 0.3,
+                floor: 235.0,
+                ceiling: 255.0,
             }
         }
     }

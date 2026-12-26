@@ -19,7 +19,7 @@ use crate::icons::{ToolbarIconAtlas, ToolbarIconKind};
 use crate::sdf::rounded_rect_sdf;
 use crate::text::{FontFace, TextEngine};
 use crate::tokens::{ThemeTokens, ToolbarTokens, Typography};
-use crate::widgets::button::{ButtonMotion, ButtonTone, GlassButtonLook, draw_glass_button};
+use crate::widgets::button::{ButtonMotion, GlassButtonLook};
 use crate::widgets::segmented::PillMotion;
 use crate::widgets::text_field::{SearchFieldLook, TextField, search_field_contents};
 
@@ -189,18 +189,48 @@ fn draw_toolbar_glass_anew(
     let mut body = glass;
     body.rim_light_intensity = 0.0;
     glass_panel(canvas, rect, radius, s, body, t.tint);
+    keep_legible(canvas, rect, radius, t.floor, t.ceiling);
     // The shadow after the body, which would otherwise blur it in along its edge. Faint and
     // broad for the 9 pt between groups: on the Mac it is about as deep halfway between two
     // groups as beside one. It stays within `SHADOW_REACH`, which a repaint around an item
     // has to cover.
     if t.shadow >> 24 != 0 {
-        canvas.draw_rounded_shadow(rect, radius, SHADOW_SPREAD * s, SHADOW_DROP * s, t.shadow);
+        canvas.draw_shadow_beside(rect, radius, SHADOW_SPREAD * s, SHADOW_DROP * s, t.shadow);
     }
     draw_toolbar_edges(canvas, rect, radius, &t, s);
 }
 
+/// Brings what of the glass over `rect` is darker than `floor` or lighter than `ceiling`, of 255, to
+/// that.
+fn keep_legible(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, floor: f32, ceiling: f32) {
+    let area = ClipRect::from_rect_f(rect)
+        .intersect(canvas.clip)
+        .intersect(ClipRect::from_size(canvas.width, canvas.height));
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
+            let (d, ..) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            let pixel = &mut canvas.pixels[y as usize * canvas.width + x as usize];
+            let [b, g, r, a] = pixel.to_le_bytes().map(f32::from);
+            let light = r * 0.2126 + g * 0.7152 + b * 0.0722;
+            if cover <= 0.0 || (floor..=ceiling).contains(&light) {
+                continue;
+            }
+            // Towards white or black, premultiplied, so that a clear body becomes as solid as it has to.
+            let (to, much) = if light < floor {
+                (255.0, (floor - light) / (255.0 - light))
+            } else {
+                (0.0, (light - ceiling) / light)
+            };
+            let much = much * cover;
+            let go = |part: f32, to: f32| (part + (to - part) * much).round() as u8;
+            *pixel = u32::from_le_bytes([go(b, to), go(g, to), go(r, to), go(a, 255.0)]);
+        }
+    }
+}
+
 /// The lines along a toolbar item's edge: light one point wide inside along the top and the
-/// bottom, with a soft glow under each, and a dark hairline outside, strongest at the sides.
+/// bottom, with a soft glow under it, and a dark hairline outside, strongest at the sides.
 fn draw_toolbar_edges(
     canvas: &mut Canvas<'_>,
     rect: RectF,
@@ -209,8 +239,8 @@ fn draw_toolbar_edges(
     s: f32,
 ) {
     let line = s.max(1.0);
-    let glow = 4.0 * s;
-    let edge = s.max(1.0);
+    let glow = t.glow_depth * s;
+    let edge = t.edge_width * s;
     let reach = edge + 1.0;
     let bounds = ClipRect::from_rect_f(RectF::new(
         rect.x - reach,
@@ -245,34 +275,26 @@ fn draw_toolbar_edges(
                 continue;
             }
             let (d, nx, ny) = rounded_rect_sdf(px, py, rect, radius);
-            let top = (-ny).max(0.0).powi(2);
-            let bottom = ny.max(0.0).powi(2);
-            // Lays `color`'s own hue at opacity `a` over the pixel.
-            let mut paint = |color: u32, a: f32| {
-                if a > 0.002 {
-                    let index = row + x as usize;
-                    canvas.pixels[index] = blend_premul_over(
-                        canvas.pixels[index],
-                        straight_to_premul(with_alpha(color | 0xFF00_0000, a)),
-                    );
-                }
-            };
+            let pixel = &mut canvas.pixels[row + x as usize];
             if d > -0.5 {
-                let outside = band(d, 0.0, edge);
-                if outside > 0.0 {
-                    let side = nx.abs();
-                    let a = alpha(t.edge) * (1.0 - side) + alpha(t.edge_side) * side;
-                    paint(t.edge_side, outside * a);
+                let side = nx.abs();
+                let a = band(d, 0.0, edge) * (alpha(t.edge) * (1.0 - side) + alpha(t.edge_side) * side);
+                if a > 0.002 {
+                    *pixel = blend_premul_over(*pixel, straight_to_premul(with_alpha(t.edge_side | 0xFF00_0000, a)));
                 }
             }
             if d < 0.5 {
                 let depth = -d;
-                let lit = band(depth, 0.0, line);
+                let lit = band(depth, 0.0, line * 0.5) + t.line_in * band(depth, line * 0.5, line);
                 let soft = (1.0 - depth / glow).clamp(0.0, 1.0).powi(2);
-                paint(t.top_line, alpha(t.top_line) * lit * top);
-                paint(t.bottom_line, alpha(t.bottom_line) * lit * bottom);
-                paint(t.top_glow, alpha(t.top_glow) * soft * top);
-                paint(t.bottom_glow, alpha(t.bottom_glow) * soft * bottom);
+                let facing = ny * ny;
+                // One light, laid once: what each part lets through is multiplied.
+                let through = (1.0 - alpha(t.line) * lit * facing) * (1.0 - alpha(t.glow) * soft * facing);
+                if through < 0.998 {
+                    // White over it, whole: a glow this faint would show the steps of a rounded alpha.
+                    let lay = |at: u32| ((*pixel >> at & 0xFF) as f32 * through + 255.0 * (1.0 - through) + 0.5) as u32;
+                    *pixel = lay(24) << 24 | lay(16) << 16 | lay(8) << 8 | lay(0);
+                }
             }
         }
     }
@@ -544,8 +566,8 @@ fn draw_gliding_well(
 }
 
 /// A lone toolbar button over `rect` (a capsule, or a circle when square), with the pill
-/// showing under it while hovered or held. Tinted tones keep their coloured glass. Returns
-/// the rectangle drawn, to centre a label or a glyph on.
+/// showing under it while hovered or held. Returns the rectangle drawn, to centre a label or a
+/// glyph on.
 pub fn draw_toolbar_button(
     canvas: &mut Canvas<'_>,
     rect: RectF,
@@ -554,9 +576,6 @@ pub fn draw_toolbar_button(
     tokens: &ThemeTokens,
     s: f32,
 ) -> RectF {
-    if look.tone != ButtonTone::Plain {
-        return draw_glass_button(canvas, rect, rect.height * 0.5, look, glass, tokens, s);
-    }
     let ButtonMotion { hover, press, .. } = if look.dimmed {
         ButtonMotion::default()
     } else {
@@ -630,46 +649,53 @@ mod tests {
         }
     }
 
-    fn capsule_on(tokens: &ThemeTokens, s: f32) -> (Vec<u32>, usize, RectF) {
-        let w = (160.0 * s) as usize;
-        let h = (60.0 * s) as usize;
-        let mut pixels = vec![straight_to_premul(tokens.background); w * h];
-        let rect = RectF::new(20.0 * s, 12.0 * s, 72.0 * s, 36.0 * s);
-        let mut canvas = Canvas::new(&mut pixels, w, h);
-        draw_toolbar_glass(&mut canvas, rect, rect.height * 0.5, GlassProfile::default(), tokens, s);
-        (pixels, w, rect)
+    /// The rows of a capsule at twice the size, from two outside its edge in, down from its top and up
+    /// from its bottom, and the row through its middle from two outside its left end in.
+    fn capsule_over(page: u32, dark: bool) -> [Vec<i32>; 3] {
+        let (w, h) = (200usize, 104usize);
+        let mut px = vec![page; w * h];
+        let mut canvas = Canvas::new(&mut px, w, h);
+        let rect = RectF::new(28.0, 16.0, 144.0, 72.0);
+        draw_toolbar_glass(&mut canvas, rect, 36.0, GlassProfile::default(), &ThemeTokens::new(dark), 2.0);
+        let red = |x: usize, y: usize| ((px[y * w + x] >> 16) & 0xFF) as i32;
+        [
+            (0..38).map(|n| red(100, 14 + n)).collect(),
+            (0..38).map(|n| red(100, 89 - n)).collect(),
+            (0..38).map(|n| red(26 + n, 52)).collect(),
+        ]
     }
 
-    #[test]
-    fn dark_glass_is_lit_along_the_top_and_bottom_and_shaded_at_the_sides() {
-        let tokens = ThemeTokens::dark();
-        for s in [1.0f32, 2.0] {
-            let (px, w, rect) = capsule_on(&tokens, s);
-            let at = |x: f32, y: f32| luma(px[y as usize * w + x as usize]);
-            let mid = at(rect.center_x(), rect.center_y());
-            let bg = luma(tokens.background);
-            assert!(mid > bg + 8.0 && mid < bg + 24.0, "body {mid} over {bg} at {s}x");
-            let top = at(rect.center_x(), rect.y + 0.5 * s);
-            let bottom = at(rect.center_x(), rect.bottom() - 0.5 * s);
-            assert!(top > mid + 25.0, "top line {top} vs body {mid} at {s}x");
-            assert!(bottom > mid + 12.0 && bottom < top, "bottom line {bottom} at {s}x");
-            let side = at(rect.x - 0.5 * s, rect.center_y());
-            assert!(side < bg - 2.0, "side hairline {side} vs {bg} at {s}x");
-            let above = at(rect.center_x(), rect.y - 4.0 * s);
-            assert!((above - bg).abs() < 1.0, "no shade above in dark: {above} at {s}x");
+    fn near(rows: &[i32], mac: &[i32], by: i32, what: &str) {
+        for (n, (row, mac)) in rows.iter().zip(mac).enumerate() {
+            assert!((row - mac).abs() <= by, "{what}, row {n}: {row}, {mac} on the Mac, of {rows:?}");
         }
     }
 
     #[test]
-    fn light_glass_is_white_with_a_soft_shadow_below() {
-        let tokens = ThemeTokens::light();
-        let (px, w, rect) = capsule_on(&tokens, 1.0);
-        let at = |x: f32, y: f32| luma(px[y as usize * w + x as usize]);
-        assert!(at(rect.center_x(), rect.center_y()) > 252.0);
-        let below = at(rect.center_x(), rect.bottom() + 2.0);
-        let above = at(rect.center_x(), rect.y - 2.0);
-        let bg = luma(tokens.background);
-        assert!(below < above && below < bg - 3.0, "shadow below {below}, above {above}");
+    fn dark_glass_reads_as_safaris_and_the_finders_on_macos_27() {
+        let [top, bottom, end] = capsule_over(0xFF_000000, true);
+        for rows in [&top, &bottom] {
+            near(&rows[2..], &[94, 67, 44, 41, 39, 37, 36, 35, 35, 34, 33, 32, 32, 32], 3, "over black");
+        }
+        near(&end[4..], &[32; 20], 2, "no line at the ends");
+        for (page, body) in [(0xFF_1E1E1E, 48), (0xFF_252525, 53)] {
+            near(&capsule_over(page, true)[0][30..], &[body; 6], 2, "the body over a page");
+        }
+    }
+
+    #[test]
+    fn light_glass_reads_as_system_settings_on_macos_27() {
+        // Its search field, on the sidebar.
+        let [top, bottom, _] = capsule_over(0xFF_EBEBEB, false);
+        for rows in [&top, &bottom] {
+            near(&rows[2..], &[254, 252, 241, 240, 239, 238, 237, 235, 235, 235, 234, 234, 233, 233], 3, "over 235");
+            assert!((212..=224).contains(&rows[1]), "the line outside: {}", rows[1]);
+        }
+        // Its Back and Forward, on the page.
+        let [top, _, end] = capsule_over(0xFF_FFFFFF, false);
+        near(&top[30..], &[248; 6], 2, "the body over white");
+        assert!((186..=196).contains(&end[1]), "the line at the ends: {}", end[1]);
+        assert!(end[2..].iter().all(|&at| at <= 250), "and no light in it: {end:?}");
     }
 
     #[test]

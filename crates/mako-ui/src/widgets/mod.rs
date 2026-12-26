@@ -4,6 +4,7 @@ pub mod button;
 pub mod card;
 pub mod chrome;
 pub mod glide;
+pub mod page;
 pub mod popup;
 pub mod scrollbar;
 pub mod segmented;

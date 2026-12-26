@@ -5,7 +5,8 @@
 
 use mako_ui::motion::spring_step as spring;
 use mako_ui::sdf::rounded_rect_sdf;
-use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant};
+use mako_ui::widgets::page::draw_button;
 use mako_ui::{Canvas, ClipRect, FontFace, TextEngine, ThemeTokens};
 use shell_core::calendar::{Alert, AlertAction, AlertKind, CalendarStrings};
 use shell_ui::RectF;
@@ -407,7 +408,6 @@ pub(crate) fn paint_overlay(
                 focused: false,
                 disabled: false,
             },
-            look.glass,
             &tokens,
             s,
         );

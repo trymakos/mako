@@ -14,11 +14,13 @@ use mako_ui::icons::ToolbarIconAtlas;
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens, Typography};
-use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant};
 use mako_ui::widgets::chrome::{Lights, NavState, draw_nav_pill, draw_traffic_lights};
+use mako_ui::widgets::page::{draw_button, draw_still_segmented};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
-use mako_ui::widgets::segmented::{Segment, draw_segmented};
+use mako_ui::widgets::segmented::Segment;
 use mako_ui::widgets::sidebar::draw_sidebar_material;
+use mako_ui::widgets::toolbar::draw_toolbar_glass;
 use shell_core::i18n::{Language, SpaceStrings, fill, space_strings, ui_strings};
 use shell_core::{Appearance, GlassProfile, IconBitmap};
 use shell_ports::SystemFonts;
@@ -142,7 +144,6 @@ impl Scene {
                         layout,
                         view,
                         &tokens,
-                        glass,
                         strings,
                         &ui.months_short,
                         s,
@@ -154,7 +155,6 @@ impl Scene {
                         layout,
                         view,
                         &tokens,
-                        glass,
                         strings,
                         &ui.months_short,
                         s,
@@ -455,14 +455,13 @@ impl Scene {
                     }
                 })
                 .collect();
-            draw_segmented(canvas, &mut self.text, layout.filter_track, &segs, tokens, s);
+            draw_still_segmented(canvas, &mut self.text, layout.filter_track, &segs, tokens, s);
         }
 
         if layout.search_rect.width > 0.0 {
             let sr = layout.search_rect;
             let rad = (sr.height * 0.5).round();
-            canvas.fill_rounded_rect(sr, rad, tokens.search);
-            canvas.stroke_rounded_rect_specular(sr, rad, tokens.search_rim, tokens.search_rim_low);
+            draw_toolbar_glass(canvas, sr, rad, glass, tokens, s);
             if view.search_focused || view.keyboard_focus == Some(&Control::SearchField) {
                 canvas.focus_ring(sr, rad, with_alpha(tokens.blue, 0.78), s);
             }
@@ -525,7 +524,6 @@ impl Scene {
         layout: &Layout,
         view: &SpaceView<'_>,
         tokens: &ThemeTokens,
-        glass: GlassProfile,
         strings: &SpaceStrings,
         months_short: &[&str; 12],
         s: f32,
@@ -569,7 +567,6 @@ impl Scene {
                         focused: view.keyboard_focus == Some(&ctrl),
                         disabled: false,
                     },
-                    glass,
                     tokens,
                     s,
                 );
@@ -1032,7 +1029,6 @@ impl Scene {
         layout: &Layout,
         view: &SpaceView<'_>,
         tokens: &ThemeTokens,
-        glass: GlassProfile,
         strings: &SpaceStrings,
         months_short: &[&str; 12],
         s: f32,
@@ -1082,7 +1078,6 @@ impl Scene {
                     focused: view.keyboard_focus == Some(&ctrl),
                     disabled: false,
                 },
-                glass,
                 tokens,
                 s,
             );

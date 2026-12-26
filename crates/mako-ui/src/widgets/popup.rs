@@ -27,7 +27,7 @@ use crate::widgets::scrollbar::draw_overlay_scrollbar;
 pub const BUTTON_HEIGHT: f32 = 24.0;
 const BUTTON_PAD: f32 = 9.0;
 const CHEVRON_GAP: f32 = 7.0;
-const CHEVRON_BOX: f32 = 16.0;
+pub(crate) const CHEVRON_BOX: f32 = 16.0;
 /// Space from the chevrons' box to the button's right edge, in DIPs.
 pub const CHEVRON_PAD: f32 = 4.0;
 /// Leading column reserved for the check mark, in DIPs.
@@ -465,8 +465,30 @@ pub fn draw_button(
         size,
         size,
     );
+    draw_button_label(canvas, text, rect, chip.x, label, look.dot, tokens, fade, s);
+    canvas.fill_rounded_rect(
+        chip,
+        (5.0 * s).round(),
+        with_alpha(tokens.primary, 0.1 * fade),
+    );
+    draw_chevrons(canvas, chip, with_alpha(tokens.primary, 0.85 * fade), s);
+}
+
+/// What a pop-up button says, up to `end`, after the dot of its colour where it has one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_button_label(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    rect: RectF,
+    end: f32,
+    label: &str,
+    dot: Option<u32>,
+    tokens: &ThemeTokens,
+    fade: f32,
+    s: f32,
+) {
     let mut x = rect.x + (BUTTON_PAD * s).round();
-    if let Some(dot) = look.dot {
+    if let Some(dot) = dot {
         canvas.fill_circle(
             x + DOT_RADIUS * s,
             rect.center_y(),
@@ -478,21 +500,20 @@ pub fn draw_button(
     text.draw_text_in_rect(
         canvas,
         label,
-        RectF::new(x, rect.y, (chip.x - (CHEVRON_GAP - 2.0) * s - x).max(1.0), rect.height),
+        RectF::new(x, rect.y, (end - (CHEVRON_GAP - 2.0) * s - x).max(1.0), rect.height),
         FontFace::Regular,
         font_px(s),
         with_alpha(tokens.primary, fade),
     );
-    canvas.fill_rounded_rect(
-        chip,
-        (5.0 * s).round(),
-        with_alpha(tokens.primary, 0.1 * fade),
-    );
+}
+
+/// The two chevrons in the middle of `chip`, one up and one down.
+pub(crate) fn draw_chevrons(canvas: &mut Canvas<'_>, chip: RectF, ink: u32, s: f32) {
     let (cx, cy) = (chip.center_x(), chip.center_y());
     let (half_w, rise, gap) = (2.7 * s, 2.6 * s, 1.9 * s);
     canvas.fill_sdf(
         chip,
-        with_alpha(tokens.primary, 0.85 * fade),
+        ink,
         |px, py| {
             let (dx, dy) = ((px - cx).abs(), (py - cy).abs());
             segment(dx, dy, 0.0, gap + rise, half_w, gap) - 0.7 * s

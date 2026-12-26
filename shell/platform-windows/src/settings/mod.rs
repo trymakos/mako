@@ -620,8 +620,10 @@ impl SettingsApp {
             if chrome || language {
                 self.damage = Damage::FULL;
             } else if before.glass != appearance.glass {
-                // The toolbar's pill, the knobs and the pictures are made of it.
+                // The toolbar's pill, the knobs, the pictures and the sidebar's search field are
+                // made of it.
                 self.mark_pane();
+                self.mark_sidebar();
             } else {
                 self.mark_changed_rows(&before);
                 self.mark_list();
@@ -2267,7 +2269,9 @@ impl SettingsApp {
         self.step_motion();
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
-        let mut glass = vec![self.header()];
+        // The search field is of glass, which shows what is round it.
+        let reach = 40.0 * self.layout.scale;
+        let mut glass = vec![self.header(), inflate(self.layout.search, reach)];
         if self.layout.preset_track.width > 0.0 {
             glass.push(inflate(self.layout.preset_track, 16.0 * self.layout.scale));
         }

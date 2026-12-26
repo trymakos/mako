@@ -331,6 +331,8 @@ pub(crate) struct Shown {
     pub percent: u32,
     /// The page that is looked at, and how many there are.
     pub page: Option<(usize, usize)>,
+    /// The frame that shows of a picture that moves, and how many there are.
+    pub frame: Option<(usize, usize)>,
     /// The file goes on after what is shown.
     pub is_cut: bool,
     pub moves: bool,
@@ -366,7 +368,12 @@ pub(crate) struct StillView {
     fit: Fit,
     hand: Option<Hand>,
     over_bar: bool,
-    moves: bool,
+    /// How many frames there are, the one that shows, and the one that was asked for.
+    frames: usize,
+    frame: usize,
+    frame_asked: Option<usize>,
+    /// Where the bar of the controls is held.
+    bar_held: Option<f32>,
     plays: bool,
     /// What the reader was last told: whether it goes on.
     goes_on: bool,
@@ -412,7 +419,10 @@ impl StillView {
             fit: Fit::Whole,
             hand: None,
             over_bar: false,
-            moves: false,
+            frames: 0,
+            frame: 0,
+            frame_asked: None,
+            bar_held: None,
             plays: true,
             goes_on: false,
             ahead: None,
@@ -441,7 +451,7 @@ impl StillView {
         }
     }
 
-    const fn is_opening(&self) -> bool {
+    pub(crate) const fn is_opening(&self) -> bool {
         matches!(self.body, Body::Opening) && self.failure.is_none()
     }
 
@@ -483,8 +493,10 @@ impl StillView {
         Shown {
             percent: (zoom * 100.0).round().max(1.0) as u32,
             page,
+            frame: (self.frames > 0)
+                .then(|| (self.frame_asked.unwrap_or(self.frame) + 1, self.frames)),
             is_cut,
-            moves: self.moves,
+            moves: self.frames > 0,
             plays: self.plays,
         }
     }
@@ -495,7 +507,7 @@ impl StillView {
         while let Some(told) = self.reader.told() {
             match told {
                 Told::Opened(opened) => {
-                    self.moves = opened.moves;
+                    self.frames = opened.frames;
                     self.begin(opened, engine);
                     if self.is_words() {
                         self.before = None;
@@ -516,6 +528,8 @@ impl StillView {
                         continue;
                     };
                     let sheet = tile.want.sheet;
+                    self.frame = tile.frame;
+                    self.frame_asked = self.frame_asked.filter(|&at| at != tile.frame);
                     if sheets.take(tile) {
                         // A picture that moves redraws itself and nothing around it.
                         let place = if self.before.take().is_some() {
@@ -658,7 +672,7 @@ impl StillView {
 
     /// A picture that moves goes on only while somebody sees it.
     pub(crate) fn wakes(&mut self, is_seen: bool) {
-        let goes_on = self.moves && self.plays && is_seen;
+        let goes_on = self.frames > 0 && self.plays && is_seen && self.bar_held.is_none();
         if goes_on != self.goes_on {
             self.goes_on = goes_on;
             self.reader.play(goes_on);
@@ -856,6 +870,89 @@ impl StillView {
         };
         self.scroll.scroll_by(top - self.scroll.target());
         true
+    }
+
+    /// Where the first dot of page `i` is, `0..=1` of the way from the first page to the last.
+    fn page_now(&self, look: &Look) -> f32 {
+        let last = look.len() - 1;
+        let y = self.scroll.offset();
+        if y >= self.scroll.max_offset - 1.0 {
+            return 1.0;
+        }
+        let at = (0..=last).rev().find(|&i| look.top_of(i) <= y).unwrap_or(0);
+        let (top, next) = (look.top_of(at), look.top_of((at + 1).min(last)));
+        let gone = if next > top { (y - top) / (next - top) } else { 0.0 };
+        (at as f32 + gone.clamp(0.0, 1.0)) / last as f32
+    }
+
+    /// Where the bar of the controls is, `0..=1`: at a frame of a picture that moves, at a page, or
+    /// at a size between the smallest and the largest.
+    pub(crate) fn bar(&self) -> f32 {
+        if let Some(held) = self.bar_held {
+            return held;
+        }
+        let Body::Sheets(sheets) = &self.body else {
+            return 0.0;
+        };
+        if self.frames > 0 {
+            let at = self.frame_asked.unwrap_or(self.frame);
+            return at as f32 / (self.frames - 1).max(1) as f32;
+        }
+        if sheets.is_column() {
+            return if sheets.look.len() > 1 { self.page_now(&sheets.look) } else { 0.0 };
+        }
+        let (least, most) = sheets.look.bounds();
+        ((sheets.look.zoom() / least).ln() / (most / least).ln()).clamp(0.0, 1.0)
+    }
+
+    /// Takes the bar to `part` of its length and holds it there. What plays waits meanwhile.
+    pub(crate) fn hold_bar(&mut self, part: f32) {
+        let part = part.clamp(0.0, 1.0);
+        self.bar_held = Some(part);
+        let Body::Sheets(sheets) = &self.body else {
+            return;
+        };
+        if self.frames > 0 {
+            self.wakes(false);
+            self.show_frame((part * (self.frames - 1) as f32).round() as usize);
+        } else if sheets.is_column() {
+            let page = (part * (sheets.look.len() - 1) as f32).round() as usize;
+            let top = sheets.look.top_of(page).min(self.scroll.max_offset);
+            if (top - self.scroll.target()).abs() > 0.5 {
+                self.scroll.jump_to(top);
+                self.follow_scroll();
+            }
+        } else {
+            let (least, most) = sheets.look.bounds();
+            let to = least * (most / least).powf(part);
+            self.send_zoom(to, Fit::Free, self.middle());
+        }
+    }
+
+    pub(crate) fn let_go_of_bar(&mut self) {
+        self.bar_held = None;
+    }
+
+    /// One frame, page or size further on the bar, or back. A picture that moves is held there.
+    pub(crate) fn step_bar(&mut self, forward: bool, engine: &mut TextEngine) {
+        if self.frames > 0 {
+            self.plays = false;
+            self.wakes(false);
+            let at = self.frame_asked.unwrap_or(self.frame);
+            let to = if forward { at + 1 } else { at.saturating_sub(1) };
+            self.show_frame(to.min(self.frames - 1));
+        } else if self.is_picture() {
+            self.zoom_by(if forward { 1.0 } else { -1.0 }, None, engine);
+        } else {
+            self.turn(forward);
+        }
+    }
+
+    fn show_frame(&mut self, at: usize) {
+        if self.frame_asked.unwrap_or(self.frame) != at {
+            self.frame_asked = Some(at);
+            self.reader.go_to(at);
+        }
     }
 
     /// Scrolls sideways. `false` when all of it shows already.
@@ -1124,7 +1221,7 @@ mod tests {
             sheets: sizes,
             words: None,
             in_columns: false,
-            moves: false,
+            frames: 0,
         };
         Sheets::new(opened, (1_000.0, 600.0), 1.0)
     }
@@ -1145,6 +1242,53 @@ mod tests {
         for want in sheets.wants() {
             assert!(sheets.take(tile(want)));
         }
+    }
+
+    /// A view of `sheets` opened from a file that is not there, whose reader says nothing.
+    fn view(
+        shape: Shape,
+        sizes: Vec<(f32, f32)>,
+        frames: usize,
+        engine: &mut TextEngine,
+    ) -> StillView {
+        let path = PathBuf::from("not there.gif");
+        let wake: WakeCallback = std::sync::Arc::new(|| {});
+        let view = StillView::open(path, Kind::Picture, false, false, wake, None);
+        let mut view = view.expect("a reader");
+        view.body = Body::Sheets(Box::new(sheets(shape, sizes)));
+        view.frames = frames;
+        view.settle(RectF::new(0.0, 0.0, 1_000.0, 600.0), 1.0, engine);
+        view
+    }
+
+    #[test]
+    fn the_bar_stands_where_the_file_is_and_takes_it_there() {
+        let mut engine = TextEngine::default();
+        let mut gif = view(Shape::Picture, vec![(480.0, 270.0)], 41, &mut engine);
+        assert_eq!(gif.bar(), 0.0);
+        gif.hold_bar(0.5);
+        assert_eq!((gif.bar(), gif.frame_asked), (0.5, Some(20)));
+        gif.let_go_of_bar();
+        gif.step_bar(true, &mut engine);
+        assert_eq!((gif.bar(), gif.plays), (21.0 / 40.0, false));
+        // Neither end is passed.
+        gif.hold_bar(2.0);
+        gif.let_go_of_bar();
+        gif.step_bar(true, &mut engine);
+        assert_eq!(gif.bar(), 1.0);
+
+        let mut photo = view(Shape::Picture, vec![(6_000.0, 4_000.0)], 0, &mut engine);
+        let before = photo.bar();
+        photo.hold_bar(0.9);
+        assert_eq!(photo.bar(), 0.9);
+        photo.let_go_of_bar();
+        photo.step_bar(false, &mut engine);
+        assert!(before < 0.9 && photo.bar() < 0.95);
+
+        let mut book = view(Shape::Pages, vec![(600.0, 800.0); 24], 0, &mut engine);
+        assert_eq!(book.bar(), 0.0);
+        book.hold_bar(1.0);
+        assert_eq!(book.shown().page, Some((24, 24)));
     }
 
     #[test]
@@ -1287,19 +1431,15 @@ mod tests {
     #[ignore = "asks for files of its own and writes pictures"]
     fn how_it_looks() {
         use mako_ui::widgets::chrome::Lights;
-        use media_core::playback::PlaybackState;
-        use media_core::{PlaybackSpeed, RepeatMode, Volume};
-        use shell_core::i18n::{Language, media_strings_in};
         use shell_ports::FontSourcePort;
 
-        use crate::media::subtitles::SubtitleRenderContent;
-        use crate::media::ui::layout::{Control, Layout, LayoutInput, StillControls};
+        use crate::media::ui::layout::{Control, Layout, LayoutInput, StillControls, StillKind};
+        use crate::media::ui::scene::tests::view;
         use crate::media::ui::scene::{MediaScene, MediaView};
 
         let files = std::env::var("MAKO_MEDIA_SNAPSHOT").unwrap();
         let to = PathBuf::from(std::env::var_os("MAKO_MEDIA_SNAPSHOT_DIR").unwrap());
         let mut scene = MediaScene::new(&crate::finder_fonts::Win32FontSource.load_ui_fonts());
-        let strings = media_strings_in(Language::PtBr);
         for file in files.split(';').map(PathBuf::from) {
             for (dark, scale) in [(true, 1.0f32), (false, 1.0), (false, 2.0)] {
                 let kind = crate::media::still::kind_of_file(&file);
@@ -1317,7 +1457,7 @@ mod tests {
                     still: Some(StillControls {
                         can_previous: false,
                         can_next: true,
-                        moves: false,
+                        kind: StillKind::Picture,
                     }),
                     hud_alpha: 1.0,
                     playlist_progress: 0.0,
@@ -1332,56 +1472,17 @@ mod tests {
                     let waits = news.redraw.is_some() || still.is_opening();
                     quiet = if waits { 0 } else { quiet + 1 };
                 }
-                let tokens = ThemeTokens::new(dark);
+                let (tokens, lights) = (ThemeTokens::new(dark), Lights::default());
                 let mut pixels = vec![0u32; (width * height) as usize];
                 let title = file.file_name().unwrap().to_string_lossy();
-                scene.paint(
-                    &mut pixels,
-                    width as usize,
-                    height as usize,
-                    &layout,
-                    &MediaView {
-                        strings,
-                        tokens: &tokens,
-                        lights: &Lights::default(),
-                        title: &title,
-                        subtitle_caption: None,
-                        state: &PlaybackState::Idle,
-                        has_media: false,
-                        has_video: false,
-                        still: Some(&still),
-                        still_below: false,
-                        position_us: 0,
-                        duration_us: None,
-                        volume: Volume::FULL,
-                        muted: false,
-                        speed: PlaybackSpeed::NORMAL,
-                        full_screen: false,
-                        subtitles_active: false,
-                        repeat: RepeatMode::Off,
-                        shuffle: false,
-                        hud_alpha: 1.0,
-                        seek_knob_scale: 0.0,
-                        vol_knob_scale: 0.0,
-                        playlist_progress: 0.0,
-                        playlist_titles: &[],
-                        playlist_current: None,
-                        chapters: &[],
-                        hovered: Some(Control::ZoomIn),
-                        pressed: None,
-                        focused: None,
-                        scrub_hover_fraction: None,
-                        scrub_hover_pts_us: 0,
-                        scrub_chapter_title: None,
-                        scrub_thumbnail: None,
-                        scrub_thumbnail_size: (0, 0),
-                        status_banner: None,
-                        audio_artist_album: None,
-                        audio_codec_badge: None,
-                        subtitle_style: &Default::default(),
-                        subtitle_content: &SubtitleRenderContent::Empty,
-                    },
-                );
+                let view = MediaView {
+                    title: &title,
+                    still: Some(&still),
+                    hovered: Some(Control::ZoomIn),
+                    ..view(&tokens, &lights)
+                };
+                let size = (width as usize, height as usize);
+                scene.paint(&mut pixels, size, &layout, &view);
                 // The glass behind the window, as one colour.
                 let behind = if dark { 40 } else { 225 };
                 let rgb: Vec<u8> = pixels

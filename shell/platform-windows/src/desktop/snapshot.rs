@@ -411,7 +411,6 @@ fn quick_look_and_drag_snapshot() {
             let mut painter = Painter::new(
                 TextEngine::from_system_fonts(&fonts),
                 ThemeTokens::new(dark),
-                shell_core::GlassProfile::default(),
                 scale,
             );
             let text = "fn main() {\n    println!(\"Olá\");\n}".lines();

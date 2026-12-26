@@ -20,11 +20,12 @@ use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::pill_overlap;
 use mako_ui::icons::ToolbarIconAtlas;
 use mako_ui::tokens::{ThemeTokens, Typography};
-use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant};
+use mako_ui::widgets::page::{draw_button, draw_still_segmented};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
 use mako_ui::widgets::scrollbar::{draw_overlay_scrollbar, draw_overlay_scrollbar_horizontal};
 use mako_ui::widgets::segmented::{
-    Segment, draw_segmented,
+    Segment,
 };
 use mako_ui::widgets::sidebar::SidebarPills;
 use mako_ui::widgets::text_field::{FieldStyle, TextField, TextInputLook, draw_text_input};
@@ -985,7 +986,6 @@ impl FinderRenderer {
                         focused: false,
                         disabled: button.deed == StripDeed::EmptyTrash && model.active_tab().visible_len() == 0,
                     },
-                    model.appearance.glass,
                     &Self::tokens_for(model),
                     s,
                 );
@@ -2128,7 +2128,6 @@ impl FinderRenderer {
                     focused: false,
                     disabled: false,
                 },
-                ctrl.model.appearance.glass,
                 tokens,
                 s,
             );
@@ -2348,7 +2347,6 @@ impl FinderRenderer {
                 focused: false,
                 disabled: gtf.text().trim().is_empty(),
             },
-            ctrl.model.appearance.glass,
             &tokens,
             s,
         );
@@ -2483,7 +2481,7 @@ impl FinderRenderer {
                 dimmed: false,
             },
         ];
-        draw_segmented(canvas, &mut self.text, br_layout.mode_track, &mode_segments, &tokens, s);
+        draw_still_segmented(canvas, &mut self.text, br_layout.mode_track, &mode_segments, &tokens, s);
 
         // Primary label & input
         let primary_label = match br.mode {
@@ -2557,7 +2555,7 @@ impl FinderRenderer {
                     dimmed: false,
                 },
             ];
-            draw_segmented(canvas, &mut self.text, pt, &pos_segments, &tokens, s);
+            draw_still_segmented(canvas, &mut self.text, pt, &pos_segments, &tokens, s);
         }
 
         // Live Example Preview or validation warning
@@ -2600,7 +2598,6 @@ impl FinderRenderer {
                 focused: false,
                 disabled: false,
             },
-            ctrl.model.appearance.glass,
             &tokens,
             s,
         );
@@ -2620,7 +2617,6 @@ impl FinderRenderer {
                 focused: false,
                 disabled: !can_apply,
             },
-            ctrl.model.appearance.glass,
             &tokens,
             s,
         );
@@ -2742,7 +2738,6 @@ impl FinderRenderer {
         };
         let theme = &model.theme;
         let tokens = Self::tokens_for(model);
-        let glass = model.appearance.glass;
         let s = ctrl.layout.scale;
         let t = finder_strings();
 
@@ -2799,7 +2794,6 @@ impl FinderRenderer {
                     focused: false,
                     disabled: !can_mkdir,
                 },
-                glass,
                 &tokens,
                 s,
             );
@@ -2832,7 +2826,6 @@ impl FinderRenderer {
                     focused: false,
                     disabled: picker.filters.len() <= 1,
                 },
-                glass,
                 &tokens,
                 s,
             );
@@ -2868,7 +2861,6 @@ impl FinderRenderer {
                 focused: false,
                 disabled: false,
             },
-            glass,
             &tokens,
             s,
         );
@@ -2895,7 +2887,6 @@ impl FinderRenderer {
                 focused: false,
                 disabled: !can_confirm,
             },
-            glass,
             &tokens,
             s,
         );
@@ -2973,7 +2964,6 @@ impl FinderRenderer {
                         focused: false,
                         disabled: false,
                     },
-                    ctrl.model.appearance.glass,
                     &tokens,
                     s,
                 );
@@ -3031,7 +3021,6 @@ impl FinderRenderer {
                         focused: false,
                         disabled: false,
                     },
-                    ctrl.model.appearance.glass,
                     &tokens,
                     s,
                 );

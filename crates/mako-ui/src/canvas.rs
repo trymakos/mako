@@ -552,6 +552,42 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// The shadow a piece over `rect` casts round it, `drop` further down: none of it under the
+    /// piece, which may be clear, and no gap where the drop leaves the piece's edge.
+    pub fn draw_shadow_beside(&mut self, rect: RectF, radius: f32, spread: f32, drop: f32, argb: u32) {
+        let base = ((argb >> 24) & 0xFF) as f32 / 255.0;
+        if base <= 1e-3 || spread <= 0.5 {
+            return;
+        }
+        let color = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
+        let reach = spread + drop.abs();
+        let round = RectF::new(rect.x - reach, rect.y - reach, rect.width + reach * 2.0, rect.height + reach * 2.0);
+        let bounds = ClipRect::from_rect_f(round).intersect(self.clip);
+        let (cx, half_h) = (rect.center_x(), rect.height * 0.5);
+        let straight = (rect.width * 0.5 - radius - 1.0).max(0.0);
+        for y in bounds.y0..bounds.y1 {
+            let fy = y as f32 + 0.5;
+            let within = (fy - rect.center_y()).abs() < half_h - 1.0;
+            for x in bounds.x0..bounds.x1 {
+                let fx = x as f32 + 0.5;
+                if within && (fx - cx).abs() < straight {
+                    continue;
+                }
+                let beside = (rounded_rect_sdf(fx, fy, rect, radius).0 + 0.5).clamp(0.0, 1.0);
+                if beside <= 0.0 {
+                    continue;
+                }
+                let far = rounded_rect_sdf(fx, fy - drop, rect, radius).0.max(0.0);
+                let near = (1.0 - far / spread).clamp(0.0, 1.0);
+                let much = base * near * near * beside;
+                if much > 1e-3 {
+                    let at = y as usize * self.width + x as usize;
+                    self.pixels[at] = blend_premul_over(self.pixels[at], pack_premul_argb(color, much));
+                }
+            }
+        }
+    }
+
     /// Renders a soft macOS drop shadow behind a rounded rectangle (skips interior pixels).
     pub fn draw_rounded_shadow(
         &mut self,

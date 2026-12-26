@@ -811,14 +811,11 @@ impl<'a> PanelCanvas<'a> {
         }
     }
 
-    /// Delegates to `mako_ui::widgets::slider::draw_slider_track_and_knob` using a centered rail:
-    /// its rail is a little ink over the glass and not a grey of its own.
+    /// Every other slider of Mako's, `mako_ui::widgets::page::draw_slider`, on the middle of `track`.
     pub(super) fn draw_thin_slider(&mut self, track: UiRect, value: f32, grow: f32) {
         let s = self.scale;
-        let mut tokens = self.tokens();
-        let ink = if self.dark { 0.20 } else { 0.13 };
-        tokens.track = mako_ui::color::with_alpha(tokens.primary, ink);
-        let rail_h = 4.0 * s;
+        let tokens = self.tokens();
+        let rail_h = (mako_ui::widgets::page::RAIL * s).round();
         let rail = mako_ui::RectF::new(
             self.ox + track.x,
             self.oy + track.cy() - rail_h * 0.5,
@@ -835,7 +832,7 @@ impl<'a> PanelCanvas<'a> {
             ticks: 0,
         };
         let mut canvas = self.ui_canvas();
-        mako_ui::widgets::slider::draw_slider_track_and_knob(
+        mako_ui::widgets::page::draw_slider(
             &mut canvas,
             rail,
             look,

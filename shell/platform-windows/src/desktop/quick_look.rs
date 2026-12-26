@@ -27,11 +27,12 @@ use mako_chrome::{
 };
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::scroll::{LINE, SmoothScroller};
-use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant};
+use mako_ui::widgets::page::draw_button;
 use mako_ui::{Canvas, FontFace, RectF, TextEngine, ThemeTokens};
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
 use shell_core::{
-    Appearance, DockConfig, GlassProfile, IconBitmap, ScreenRect, set_active_language,
+    Appearance, DockConfig, IconBitmap, ScreenRect, set_active_language,
 };
 use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
@@ -182,7 +183,6 @@ pub(super) struct Painter {
     toolbar_icons: ToolbarIconAtlas,
     tl_cache: TrafficLightRasterCache,
     tokens: ThemeTokens,
-    glass: GlassProfile,
     scale: f32,
 }
 
@@ -190,7 +190,6 @@ impl Painter {
     pub(super) fn new(
         text: TextEngine,
         tokens: ThemeTokens,
-        glass: GlassProfile,
         scale: f32,
     ) -> Self {
         Self {
@@ -199,7 +198,6 @@ impl Painter {
             toolbar_icons: ToolbarIconAtlas::new(),
             tl_cache: TrafficLightRasterCache::new(),
             tokens,
-            glass,
             scale,
         }
     }
@@ -326,7 +324,6 @@ impl Painter {
                 &label,
                 ButtonVariant::Secondary,
                 look,
-                self.glass,
                 &t,
                 s,
             );
@@ -420,7 +417,6 @@ impl Painter {
                             "",
                             ButtonVariant::Secondary,
                             look,
-                            self.glass,
                             &t,
                             s,
                         );
@@ -1035,7 +1031,6 @@ pub(super) fn run(args: &[OsString]) -> bool {
         painter: Painter::new(
             TextEngine::from_system_fonts(&fonts),
             tokens,
-            appearance.glass,
             scale,
         ),
         chrome_layout,
@@ -1127,7 +1122,7 @@ mod tests {
         let mut view = View::new(entry_of(Path::new("demo.mp4")), false);
         view.seen = Seen::Picture { bitmap: picture(0xFF_2040C0), natural_width: 200, natural_height: 100 };
         let mut painter =
-            Painter::new(TextEngine::default(), ThemeTokens::new(false), GlassProfile::default(), 1.0);
+            Painter::new(TextEngine::default(), ThemeTokens::new(false), 1.0);
         let size = (420, 260);
         let layout = compute_chrome_layout(420.0, 260.0, 1.0);
         let state = WindowChromeState::new(QUICK_LOOK_CAPABILITIES);

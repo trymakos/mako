@@ -7,24 +7,25 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use shell_ui::RectF;
-use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
     D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
-    D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+    ID3D11PixelShader, ID3D11RasterizerState, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice3, IDXGIFactory2,
-    IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT,
+    IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::core::{Error, Interface, Result, s};
 
@@ -32,6 +33,7 @@ use crate::app_window::MakoAppWindow;
 use crate::comp_backdrop::SwapChainLayer;
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::gpu::Gpu;
+use crate::media::hud_glass::{Hud, HudLook, Paper};
 use crate::media::still::{Dots, Piece, Tile};
 
 pub(super) const STILL_LAYER_HLSL: &str = include_str!("still_layer.hlsl");
@@ -44,7 +46,6 @@ pub(crate) const LONGEST: u32 = 16_384;
 pub(crate) struct Ground {
     pub top: u32,
     pub bottom: u32,
-    pub window_height: f32,
 }
 
 /// `cbuffer Piece` of the shader.
@@ -141,19 +142,23 @@ impl OnCard {
 pub(crate) struct StillLayer {
     // It leaves the window before what it shows goes.
     layer: Option<SwapChainLayer>,
-    target: Option<ID3D11RenderTargetView>,
+    paper: Option<Paper>,
     vertices: ID3D11VertexShader,
     dots: ID3D11PixelShader,
     numbers: ID3D11Buffer,
     between: ID3D11SamplerState,
     over: ID3D11BlendState,
+    /// Nothing goes out of the part of the window that is looked at.
+    cut: ID3D11RasterizerState,
     chain: IDXGISwapChain1,
     gpu: Gpu,
     size: (u32, u32),
     /// What it shows: the same again is not drawn again.
     shows: Vec<(Quad, u64)>,
-    /// Where it is in the window, while it is seen.
-    seen_at: Option<RectF>,
+    area: RectF,
+    /// The glass over it.
+    hud: Hud,
+    is_seen: bool,
 }
 
 impl StillLayer {
@@ -177,7 +182,7 @@ impl StillLayer {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -215,8 +220,14 @@ impl StillLayer {
             BlendOpAlpha: D3D11_BLEND_OP_ADD,
             RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
         };
+        let cut_is = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            ScissorEnable: true.into(),
+            ..Default::default()
+        };
         let (mut vertices, mut dots, mut numbers) = (None, None, None);
-        let (mut between, mut over) = (None, None);
+        let (mut between, mut over, mut cut) = (None, None, None);
         let device = gpu.device();
         // SAFETY: Each call makes one object of a live device from a description that outlives it.
         let chain = unsafe {
@@ -225,62 +236,69 @@ impl StillLayer {
             device.CreateBuffer(&numbers_are, None, Some(&mut numbers))?;
             device.CreateSamplerState(&between_is, Some(&mut between))?;
             device.CreateBlendState(&over_is, Some(&mut over))?;
+            device.CreateRasterizerState(&cut_is, Some(&mut cut))?;
             let factory: IDXGIFactory2 = gpu.adapter()?.GetParent()?;
             factory.CreateSwapChainForComposition(device, &chain, None)?
         };
         Ok(Self {
             layer: None,
-            target: None,
+            paper: None,
             vertices: vertices.ok_or_else(missing)?,
             dots: dots.ok_or_else(missing)?,
             numbers: numbers.ok_or_else(missing)?,
             between: between.ok_or_else(missing)?,
             over: over.ok_or_else(missing)?,
+            cut: cut.ok_or_else(missing)?,
             chain,
             gpu,
             size,
             shows: Vec::new(),
-            seen_at: None,
+            area: RectF::new(0.0, 0.0, 0.0, 0.0),
+            hud: Hud::default(),
+            is_seen: false,
         })
     }
 
-    /// Shows `pieces`, the first of them at the bottom, in the part `area` of the window. After an
-    /// error it is of no more use: the card may have gone.
-    pub(crate) fn show(&mut self, area: RectF, ground: Ground, pieces: &[Piece<'_>]) -> Result<()> {
-        let left_top = (area.x.round(), area.y.round());
-        let size = (
-            (area.right().round() - left_top.0).max(1.0),
-            (area.bottom().round() - left_top.1).max(1.0),
-        );
-        let quads = quads(left_top, size, ground, pieces);
-        let shows = || {
-            quads
-                .iter()
-                .map(|(quad, tile)| (*quad, tile.map_or(0, |t| t.id)))
-        };
-        let is_new = self.resize((size.0 as u32, size.1 as u32))?;
-        if is_new || !shows().eq(self.shows.iter().copied()) {
+    /// Shows `pieces`, the first of them at the bottom, in the part `area` of a window of `size`, whose
+    /// ground is behind them, and the glass of `hud` over everything. After an error it is of no more
+    /// use: the card may have gone.
+    pub(crate) fn show(
+        &mut self,
+        size: (u32, u32),
+        area: RectF,
+        ground: Ground,
+        pieces: &[Piece<'_>],
+        hud: Option<HudLook>,
+    ) -> Result<()> {
+        let quads = quads(size, ground, pieces);
+        let shows = || quads.iter().map(|(quad, tile)| (*quad, tile.map_or(0, |t| t.id)));
+        let is_other = self.hud.set(hud) | self.resize(size)? | (self.area != area);
+        if is_other || !shows().eq(self.shows.iter().copied()) {
+            self.area = area;
             self.draw(&quads)?;
             self.shows = shows().collect();
         }
-        let at = RectF::new(left_top.0, left_top.1, size.0, size.1);
         if let Some(layer) = &self.layer
-            && self.seen_at != Some(at)
+            && !self.is_seen
         {
-            layer.set_bounds(at.x, at.y, at.width, at.height)?;
             layer.set_visible(true)?;
-            self.seen_at = Some(at);
+            self.is_seen = true;
         }
         Ok(())
     }
 
+    /// Whether the card draws the glass over it.
+    pub(crate) fn has_glass(&self) -> bool {
+        self.hud.can_be_drawn()
+    }
+
     /// Makes room for `size`. Tells whether what it showed is gone with that.
     fn resize(&mut self, size: (u32, u32)) -> Result<bool> {
-        if size == self.size && self.target.is_some() {
+        if size == self.size && self.paper.is_some() {
             return Ok(false);
         }
-        self.target = None;
-        // SAFETY: Nothing is bound at the start of a turn, and the one view of the chain is gone.
+        self.paper = None;
+        // SAFETY: Nothing is bound at the start of a turn, and the views of the chain are gone.
         unsafe {
             let turn = self.gpu.turn();
             turn.OMSetRenderTargets(None, None);
@@ -295,11 +313,10 @@ impl StillLayer {
                 )?;
             }
             let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-            let mut target = None;
-            self.gpu
-                .device()
-                .CreateRenderTargetView(&back, None, Some(&mut target))?;
-            self.target = target;
+            self.paper = Some(Paper::new(self.gpu.device(), &back, size)?);
+        }
+        if let Some(layer) = &self.layer {
+            layer.set_bounds(0.0, 0.0, size.0 as f32, size.1 as f32)?;
         }
         self.size = size;
         Ok(true)
@@ -317,7 +334,16 @@ impl StillLayer {
                 Some(_) => return Err(missing()),
             });
         }
-        let target = self.target.clone().ok_or_else(missing)?;
+        self.hud.prepare(self.gpu.device());
+        let paper = self.paper.as_ref().ok_or_else(missing)?;
+        let target = paper.target.clone();
+        let side = |at: f32, most: u32| at.round().clamp(0.0, most as f32) as i32;
+        let looked_at = RECT {
+            left: side(self.area.x, self.size.0),
+            top: side(self.area.y, self.size.1),
+            right: side(self.area.right(), self.size.0),
+            bottom: side(self.area.bottom(), self.size.1),
+        };
         let all = D3D11_VIEWPORT {
             Width: self.size.0 as f32,
             Height: self.size.1 as f32,
@@ -330,6 +356,8 @@ impl StillLayer {
             unsafe {
                 turn.ClearRenderTargetView(&target, &[0.0; 4]);
                 turn.OMSetRenderTargets(Some(&[Some(target)]), None);
+                turn.RSSetState(None);
+                turn.RSSetScissorRects(Some(&[looked_at]));
                 turn.OMSetBlendState(&self.over, None, u32::MAX);
                 turn.RSSetViewports(Some(&[all]));
                 turn.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -344,9 +372,13 @@ impl StillLayer {
                     turn.UpdateSubresource(&self.numbers, 0, None, quad.cast::<c_void>(), 0, 0);
                     turn.PSSetShaderResources(0, Some(&[view]));
                     turn.Draw(4, 0);
+                    // The ground is the first, and is everywhere.
+                    turn.RSSetState(&self.cut);
                 }
+                turn.RSSetState(None);
                 turn.PSSetShaderResources(0, Some(&[None]));
             }
+            self.hud.lay(&turn, paper);
         }
         // SAFETY: Out of the turn, so that nobody waits for this.
         unsafe { self.chain.Present(0, DXGI_PRESENT(0)) }.ok()
@@ -354,7 +386,8 @@ impl StillLayer {
 
     /// Has the display's driver give back what it keeps for the next frame, when there is none for a
     /// while: it makes that again by itself.
-    pub(crate) fn rest(&self) {
+    pub(crate) fn rest(&mut self) {
+        self.hud.rest();
         let _turn = self.gpu.turn();
         if let Ok(device) = self.gpu.device().cast::<IDXGIDevice3>() {
             // SAFETY: Plain call on a live device, with nothing bound since the turn began.
@@ -364,7 +397,7 @@ impl StillLayer {
 
     /// Out of sight.
     pub(crate) fn hide(&mut self) {
-        if self.seen_at.take().is_some()
+        if std::mem::take(&mut self.is_seen)
             && let Some(layer) = &self.layer
         {
             let _ = layer.set_visible(false);
@@ -373,32 +406,31 @@ impl StillLayer {
     }
 }
 
-/// What is told to the card of each piece, the ground first. Places are from the top left of the
-/// area.
+/// What is told to the card of each piece, the ground of a window of `size` first.
 fn quads<'a>(
-    (left, top): (f32, f32),
-    (width, height): (f32, f32),
+    size: (u32, u32),
     ground: Ground,
     pieces: &[Piece<'a>],
 ) -> Vec<(Quad, Option<&'a Tile>)> {
+    let (width, height) = (size.0 as f32, size.1 as f32);
     let quad = |place: [f32; 4], kind: f32, (first, other): (u32, u32), side: f32| Quad {
         place,
-        area: [width, height, top, ground.window_height.max(1.0)],
+        area: [width, height, 0.0, height],
         first: straight(first),
         other: straight(other),
         kind,
         side: side.max(1.0),
         unused: [0.0; 2],
     };
-    let from_area = |at: &RectF| [at.x - left, at.y - top, at.width, at.height];
+    let at = |at: &RectF| [at.x, at.y, at.width, at.height];
     let colours = (ground.top, ground.bottom);
     let mut quads = vec![(quad([0.0, 0.0, width, height], GROUND, colours, 1.0), None)];
     quads.extend(pieces.iter().map(|piece| match piece {
-        Piece::Plain(at, colour) => (quad(from_area(at), PLAIN, (*colour, 0), 1.0), None),
-        Piece::Squares { at, side, colours } => {
-            (quad(from_area(at), SQUARES, *colours, *side), None)
+        Piece::Plain(place, colour) => (quad(at(place), PLAIN, (*colour, 0), 1.0), None),
+        Piece::Squares { at: place, side, colours } => {
+            (quad(at(place), SQUARES, *colours, *side), None)
         }
-        Piece::Tile(at, tile) => (quad(from_area(at), DOTS, (0, 0), 1.0), Some(*tile)),
+        Piece::Tile(place, tile) => (quad(at(place), DOTS, (0, 0), 1.0), Some(*tile)),
     }));
     quads
 }
@@ -409,7 +441,7 @@ fn straight(argb: u32) -> [f32; 4] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::media) mod tests {
     use std::time::{Duration, Instant};
 
     use media_core::look::Part;
@@ -425,7 +457,6 @@ mod tests {
     const GREY: Ground = Ground {
         top: 0xFF_202020,
         bottom: 0xFF_606060,
-        window_height: 100.0,
     };
 
     fn tile(width: u32, height: u32, dot: impl Fn(u32, u32) -> u32) -> Tile {
@@ -485,7 +516,7 @@ mod tests {
     /// showed cannot be read again.
     fn drawn(layer: &mut StillLayer, size: (u32, u32), pieces: &[Piece<'_>]) -> Vec<u32> {
         let area = RectF::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        layer.show(area, GREY, pieces).unwrap();
+        layer.show(size, area, GREY, pieces, None).unwrap();
         let paper_is = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
@@ -496,22 +527,19 @@ mod tests {
                 Count: 1,
                 Quality: 0,
             },
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..Default::default()
         };
-        let (mut paper, mut target) = (None, None);
-        // SAFETY: Makes a texture and a view of it on the layer's own live device.
+        let mut paper = None;
+        // SAFETY: Makes a texture on the layer's own live device.
         unsafe {
             let device = layer.gpu.device().clone();
             device
                 .CreateTexture2D(&paper_is, None, Some(&mut paper))
                 .unwrap();
             let paper = paper.unwrap();
-            device
-                .CreateRenderTargetView(&paper, None, Some(&mut target))
-                .unwrap();
-            layer.target = target;
-            let quads = quads((0.0, 0.0), (area.width, area.height), GREY, pieces);
+            layer.paper = Some(Paper::new(&device, &paper, size).unwrap());
+            let quads = quads(size, GREY, pieces);
             layer.draw(&quads).unwrap();
             read_back(&layer.gpu, &paper).1
         }
@@ -569,6 +597,28 @@ mod tests {
     }
 
     #[test]
+    fn what_is_looked_at_stays_in_its_part_of_the_window() {
+        let Ok(mut layer) = StillLayer::new((1, 1)) else {
+            return;
+        };
+        let green = tile(8, 8, |_, _| 0xFF_00FF00);
+        let pieces = [Piece::Tile(RectF::new(0.0, 0.0, 64.0, 100.0), &green)];
+        let _ = drawn(&mut layer, (64, 100), &pieces);
+        layer.area = RectF::new(0.0, 40.0, 50.0, 60.0);
+        let quads = quads((64, 100), GREY, &pieces);
+        layer.draw(&quads).unwrap();
+        let paper = layer.paper.as_ref().unwrap();
+        // SAFETY: The view is of a texture.
+        let picture = unsafe { paper.target.GetResource() }.unwrap();
+        let dots = read_back(&layer.gpu, &picture.cast().unwrap()).1;
+        let at = |x: usize, y: usize| dots[y * 64 + x];
+        assert_eq!([at(0, 40), at(49, 99)], [0xFF_00FF00; 2]);
+        for (x, y) in [(0, 39), (50, 60), (63, 0)] {
+            assert_eq!(at(x, y) >> 8 & 0xFF, at(x, y) & 0xFF, "{x} {y}: the grey of the ground");
+        }
+    }
+
+    #[test]
     fn nothing_is_drawn_again_at_rest() {
         let Ok(mut layer) = StillLayer::new((1, 1)) else {
             return;
@@ -580,7 +630,7 @@ mod tests {
         let area = RectF::new(0.0, 40.0, 64.0, 60.0);
         let show = |layer: &mut StillLayer, tile: &Tile, side: f32| {
             let at = RectF::new(0.0, 40.0, side, side);
-            layer.show(area, GREY, &[Piece::Tile(at, tile)]).unwrap();
+            layer.show((64, 100), area, GREY, &[Piece::Tile(at, tile)], None).unwrap();
         };
         // How often it drew is told by the chain itself.
         // SAFETY: Asks a live chain for a number.
@@ -606,7 +656,7 @@ mod tests {
         let too_long = tile(1, LONGEST + 1, |_, _| 0xFF_00FF00);
         assert!(matches!(too_long.dots, Dots::Here(_)));
         let area = RectF::new(0.0, 0.0, 64.0, 60.0);
-        let shown = layer.show(area, GREY, &[Piece::Tile(area, &too_long)]);
+        let shown = layer.show((64, 60), area, GREY, &[Piece::Tile(area, &too_long)], None);
         assert!(shown.is_err());
     }
 
@@ -623,7 +673,7 @@ mod tests {
             let at = RectF::new(-100.0 * by, 32.0 - 50.0 * by, 1_572.0 * by, 1_048.0 * by);
             let from = Instant::now();
             layer
-                .show(area, GREY, &[Piece::Tile(at, &picture)])
+                .show((1_920, 1_080), area, GREY, &[Piece::Tile(at, &picture)], None)
                 .unwrap();
             took.push(from.elapsed());
             std::thread::sleep(Duration::from_millis(4));

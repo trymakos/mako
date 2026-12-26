@@ -46,6 +46,10 @@ const PAGE_HEAD: u64 = 64 << 10;
 const RESTS_AFTER: Duration = Duration::from_secs(4);
 /// How many drawn parts may wait for the window.
 const WAITING: usize = 3;
+/// While somebody goes back and forth through a picture that moves, so many places of it are kept
+/// to start from, as long as they take no more than so many bytes.
+const PLACES: usize = 8;
+const MOST_PLACES: usize = 32 << 20;
 
 /// How it is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +74,8 @@ pub(crate) struct Opened {
     pub words: Option<Arc<Text>>,
     /// Its letters stand in columns, all as wide as each other.
     pub in_columns: bool,
-    pub moves: bool,
+    /// How many there are of a picture that moves, and of one that does not, none.
+    pub frames: usize,
 }
 
 /// A part of a sheet to be drawn, when the sheet is `whole` dots large.
@@ -88,6 +93,8 @@ pub(crate) struct Tile {
     pub dots: Dots,
     /// Told of those that are a whole sheet.
     pub through: Through,
+    /// Which one of a picture that moves.
+    pub frame: usize,
 }
 
 /// Where the dots of a part are: on the display's card if that shows them, or here for the window
@@ -117,6 +124,7 @@ impl Tile {
             want,
             dots,
             through,
+            frame: 0,
         }
     }
 }
@@ -145,6 +153,8 @@ struct Asked {
     /// Told anew: what was asked before is of no use any more.
     wants: Option<Vec<Want>>,
     plays: bool,
+    /// The frame to go to, of a picture that moves.
+    frame: Option<usize>,
     ends: bool,
 }
 
@@ -224,6 +234,11 @@ impl StillReader {
     /// Lets a picture that moves go on, or holds it.
     pub(crate) fn play(&self, plays: bool) {
         self.shared.ask(|asked| asked.plays = plays);
+    }
+
+    /// Has a picture that moves show its frame `at`, and no other that was asked for before.
+    pub(crate) fn go_to(&self, at: usize) {
+        self.shared.ask(|asked| asked.frame = Some(at));
     }
 }
 
@@ -307,6 +322,8 @@ struct Moves {
     /// The stage on the display's card, once that shows it, and whether it is as the stage is.
     there: Option<Box<Photo>>,
     is_there: bool,
+    /// As it was after some of the frames, for whoever goes back to one of them.
+    kept: Vec<(usize, Stage)>,
 }
 
 enum Film {
@@ -338,6 +355,7 @@ impl Moves {
             due: Instant::now(),
             there: None,
             is_there: false,
+            kept: Vec::new(),
         })
     }
 
@@ -413,8 +431,42 @@ impl Moves {
         self.due = (self.due + self.lasts).max(Instant::now());
     }
 
+    /// Goes to frame `to`. A frame is drawn over the ones before it, so that they are gone through
+    /// too, from the nearest place there is.
+    fn go_to(&mut self, to: usize, wic: &Wic, path: &Path) {
+        let to = to.min(self.film.len() - 1);
+        let is_apart = matches!(self.film, Film::Whole(_));
+        if to != self.at && is_apart {
+            self.at = to;
+            let _ = self.show(wic, path);
+        } else if to != self.at {
+            let from = if to > self.at { self.at + 1 } else { 0 };
+            let near = self.kept.iter().filter(|(at, _)| (from..=to).contains(at));
+            let from = match near.max_by_key(|(at, _)| *at) {
+                Some((at, stage)) => {
+                    self.stage.clone_from(stage);
+                    self.is_there = false;
+                    at + 1
+                }
+                None => from,
+            };
+            let apart = (self.film.len() / PLACES).max(4);
+            let is_small = self.stage.shows.pixels.len() * 4 * PLACES <= MOST_PLACES;
+            for at in from..=to {
+                self.at = at;
+                let _ = self.show(wic, path);
+                if is_small && at % apart == apart - 1 && !self.kept.iter().any(|(k, _)| *k == at) {
+                    self.kept.push((at, self.stage.clone()));
+                }
+            }
+            self.at = to;
+        }
+        self.due = Instant::now() + self.lasts;
+    }
+
     /// Goes on from where it was held or, once it ended, from the start.
     fn starts(&mut self, wic: &Wic, path: &Path) {
+        self.kept = Vec::new();
         if self.has_ended() {
             (self.at, self.gone) = (0, 0);
             let _ = self.show(wic, path);
@@ -455,7 +507,7 @@ fn work(path: &Path, kind: Kind, beside: bool, shared: &Shared, tell: &Tell) -> 
                 sheets: Vec::new(),
                 words: Some(Arc::new(text)),
                 in_columns,
-                moves: false,
+                frames: 0,
             }),
             None => Told::Failed(failed(path)),
         })?;
@@ -495,7 +547,10 @@ fn work(path: &Path, kind: Kind, beside: bool, shared: &Shared, tell: &Tell) -> 
         let now = (!queue.is_empty() || looks_around).then(Instant::now);
         let until = [now, due, rests].into_iter().flatten().min();
         let mut asked = shared.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        while asked.wants.is_none() && asked.plays == plays && !asked.ends {
+        let is_same = |asked: &Asked| {
+            asked.wants.is_none() && asked.plays == plays && asked.frame.is_none() && !asked.ends
+        };
+        while is_same(&asked) {
             let Some(until) = until else {
                 asked = shared
                     .news
@@ -520,9 +575,20 @@ fn work(path: &Path, kind: Kind, beside: bool, shared: &Shared, tell: &Tell) -> 
         }
         let starts = asked.plays && !plays;
         plays = asked.plays;
+        let frame = asked.frame.take();
         drop(asked);
-        if starts && let Source::Moves(moves) = &mut reads.source {
-            moves.starts(&reads.wic, &reads.path);
+        if let Source::Moves(moves) = &mut reads.source {
+            if let Some(frame) = frame {
+                moves.go_to(frame, &reads.wic, &reads.path);
+                rests = Some(Instant::now() + RESTS_AFTER);
+                // What it is drawn in may be about to change too: that is done just after.
+                if queue.is_empty() {
+                    queue.extend(view);
+                }
+            }
+            if starts {
+                moves.starts(&reads.wic, &reads.path);
+            }
         }
 
         let now = Instant::now();
@@ -567,6 +633,7 @@ fn work(path: &Path, kind: Kind, beside: bool, shared: &Shared, tell: &Tell) -> 
                 && !plays
             {
                 moves.there = None;
+                moves.kept = Vec::new();
             }
             tell.say(Told::Rests)?;
         }
@@ -596,7 +663,10 @@ impl Reads {
             sheets,
             words: None,
             in_columns: false,
-            moves: matches!(source, Source::Moves(_)),
+            frames: match &source {
+                Source::Moves(moves) => moves.film.len(),
+                _ => 0,
+            },
         };
         let reads = Self {
             path: path.to_path_buf(),
@@ -610,14 +680,17 @@ impl Reads {
     fn draw(&mut self, want: Want, on_card: bool) -> Option<Tile> {
         let Want { sheet, whole, part } = want;
         let is_whole = part == Part::whole(whole);
+        let mut frame = 0;
         let picture = match &mut self.source {
             Source::Lines(drawing, draws) => self.wic.draw(draws, drawing, whole, part)?,
             Source::Calls(metafile) => metafile.draw(whole, part)?,
             Source::Paper(pages) => self.wic.page(pages, sheet as u32, whole, part)?,
             Source::Moves(moves) => {
+                frame = moves.at;
                 if on_card && let Some((made, through)) = moves.part(whole, part) {
                     let through = if is_whole { through } else { Through::No };
-                    return Some(Tile::new(want, Dots::OnCard(made), through));
+                    let tile = Tile::new(want, Dots::OnCard(made), through);
+                    return Some(Tile { frame, ..tile });
                 }
                 pictures::scaled(&moves.stage.shows, whole, part)?
             }
@@ -675,7 +748,7 @@ impl Reads {
                 },
                 Dots::OnCard,
             );
-        Some(Tile::new(want, dots, through))
+        Some(Tile { frame, ..Tile::new(want, dots, through) })
     }
 
     /// All of a sheet. A large one is on the display's card, when that shows them, and never here.

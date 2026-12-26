@@ -53,6 +53,7 @@ const SHADERS: &[(&str, &str, &[Entry])] = &[
         "src/media/video_present.hlsl",
         &[("video_vs", "vs_4_0"), ("video_ps", "ps_4_0")],
     ),
+    ("hud_glass.hlsl", "src/media/hud_glass.hlsl", &[("room_ps", "ps_4_0")]),
     (
         "still_layer.hlsl",
         "src/media/still_layer.hlsl",

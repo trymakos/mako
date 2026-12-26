@@ -23,9 +23,8 @@ use shell_core::i18n::fill;
 use shell_core::{ActivityStrings, Appearance, IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 
-use mako_ui::widgets::button::{
-    ButtonPhysics, ButtonTone, GlassButtonLook, button_ink, draw_glass_button,
-};
+use mako_ui::widgets::button::{ButtonPhysics, ButtonTone, GlassButtonLook, button_ink};
+use mako_ui::widgets::page::draw_push_button;
 use mako_ui::widgets::segmented::PillMotion;
 use mako_ui::widgets::toolbar::{
     SHADOW_REACH, SegmentFace, ToolbarCell, ToolbarSegment, draw_toolbar_button, draw_toolbar_cells,
@@ -1038,7 +1037,7 @@ impl Scene {
         } else {
             view.strings.btn_cancel
         };
-        let drawn = draw_glass_button(
+        let drawn = draw_push_button(
             canvas,
             qd.cancel_btn,
             qd.cancel_btn.height * 0.5,
@@ -1048,7 +1047,6 @@ impl Scene {
                 focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogCancel),
                 dimmed: false,
             },
-            view.appearance.glass,
             palette,
             s,
         );
@@ -1062,7 +1060,7 @@ impl Scene {
         );
 
         if let Some(quit_rect) = qd.quit_btn {
-            let drawn = draw_glass_button(
+            let drawn = draw_push_button(
                 canvas,
                 quit_rect,
                 quit_rect.height * 0.5,
@@ -1072,7 +1070,6 @@ impl Scene {
                     focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogQuit),
                     dimmed: false,
                 },
-                view.appearance.glass,
                 palette,
                 s,
             );
@@ -1086,7 +1083,7 @@ impl Scene {
             );
         }
         if let Some(force_rect) = qd.force_btn {
-            let drawn = draw_glass_button(
+            let drawn = draw_push_button(
                 canvas,
                 force_rect,
                 force_rect.height * 0.5,
@@ -1096,7 +1093,6 @@ impl Scene {
                     focused: view.focused && view.keyboard_focus == Some(Hit::QuitDialogForce),
                     dimmed: false,
                 },
-                view.appearance.glass,
                 palette,
                 s,
             );
@@ -1149,7 +1145,7 @@ impl Scene {
                 (Typography::BODY * s).round(),
                 palette.secondary,
             );
-            let close_drawn = draw_glass_button(
+            let close_drawn = draw_push_button(
                 canvas,
                 ins.close_btn,
                 ins.close_btn.height * 0.5,
@@ -1159,7 +1155,6 @@ impl Scene {
                     focused: view.focused && view.keyboard_focus == Some(Hit::InspectClose),
                     dimmed: false,
                 },
-                view.appearance.glass,
                 palette,
                 s,
             );
@@ -1279,7 +1274,7 @@ impl Scene {
         );
 
         let has_path = proc.exe_path.is_some();
-        let copy_drawn = draw_glass_button(
+        let copy_drawn = draw_push_button(
             canvas,
             ins.copy_path_btn,
             ins.copy_path_btn.height * 0.5,
@@ -1291,7 +1286,6 @@ impl Scene {
                     && view.keyboard_focus == Some(Hit::InspectCopyPath),
                 dimmed: !has_path,
             },
-            view.appearance.glass,
             palette,
             s,
         );
@@ -1303,7 +1297,7 @@ impl Scene {
             (Typography::MICRO * s).round(),
             button_ink(ButtonTone::Plain, palette, !has_path),
         );
-        let rev_drawn = draw_glass_button(
+        let rev_drawn = draw_push_button(
             canvas,
             ins.reveal_btn,
             ins.reveal_btn.height * 0.5,
@@ -1315,7 +1309,6 @@ impl Scene {
                     && view.keyboard_focus == Some(Hit::InspectReveal),
                 dimmed: !has_path,
             },
-            view.appearance.glass,
             palette,
             s,
         );
@@ -1433,7 +1426,7 @@ impl Scene {
 
         // Bottom actions: Quit Process... + Close.
         let quit_dimmed = proc.is_kernel_pseudo();
-        let quit_drawn = draw_glass_button(
+        let quit_drawn = draw_push_button(
             canvas,
             ins.quit_btn,
             ins.quit_btn.height * 0.5,
@@ -1445,7 +1438,6 @@ impl Scene {
                     && view.keyboard_focus == Some(Hit::InspectQuit),
                 dimmed: quit_dimmed,
             },
-            view.appearance.glass,
             palette,
             s,
         );
@@ -1458,7 +1450,7 @@ impl Scene {
             button_ink(ButtonTone::Destructive, palette, quit_dimmed),
         );
 
-        let close_drawn = draw_glass_button(
+        let close_drawn = draw_push_button(
             canvas,
             ins.close_btn,
             ins.close_btn.height * 0.5,
@@ -1468,7 +1460,6 @@ impl Scene {
                 focused: view.focused && view.keyboard_focus == Some(Hit::InspectClose),
                 dimmed: false,
             },
-            view.appearance.glass,
             palette,
             s,
         );

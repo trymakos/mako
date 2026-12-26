@@ -8,19 +8,19 @@ use mako_ui::geom::{RectF, inflate, pill_overlap};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens as Palette};
-use mako_ui::widgets::button::{
-    ButtonPhysics, ButtonTone, GlassButtonLook, draw_glass_label_button,
-};
+use mako_ui::widgets::button::{ButtonPhysics, ButtonTone, GlassButtonLook};
 use mako_ui::widgets::chrome::{draw_nav_pill, draw_traffic_lights};
 pub(super) use mako_ui::widgets::chrome::{Lights, NavState};
+use mako_ui::widgets::page;
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
-use mako_ui::widgets::segmented::{GlassSegment, PillMotion, draw_glass_segmented_sized};
+use mako_ui::widgets::segmented::{GlassSegment, PillMotion};
 pub(super) use mako_ui::widgets::sidebar::SidebarMotion;
 use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
-use mako_ui::widgets::slider::{SliderLook, draw_slider_track_and_knob};
+use mako_ui::widgets::slider::SliderLook;
 use mako_ui::widgets::swatch::{draw_swatch, draw_thumbnail_ring};
 use mako_ui::widgets::switch::{SwitchLook, draw_switch};
-use mako_ui::widgets::text_field::{SearchFieldLook, TextField, draw_search_field};
+use mako_ui::widgets::text_field::{SearchFieldLook, TextField};
+use mako_ui::widgets::toolbar::{draw_toolbar_glass, draw_toolbar_search_field};
 use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
@@ -236,7 +236,7 @@ impl Scene {
     pub fn fit_popups(&mut self, layout: &mut Layout, appearance: &Appearance, general: GeneralState) {
         let s = layout.scale;
         layout.fit_popups_with(appearance, general, |label| {
-            popup::button_width(popup::label_width(&mut self.text, label, s), s)
+            page::popup_button_width(popup::label_width(&mut self.text, label, s), s)
         });
     }
 
@@ -358,13 +358,7 @@ impl Scene {
         let search = layout.search;
         if layout.compact {
             let radius = search.height * 0.5;
-            canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
-            canvas.stroke_rounded_rect_specular(
-                search,
-                radius,
-                palette.search_rim,
-                palette.search_rim_low,
-            );
+            draw_toolbar_glass(canvas, search, radius, view.appearance.glass, palette, s);
             let icon_size = (14.0 * s).round() as u32;
             self.blit_toolbar(
                 canvas,
@@ -376,7 +370,7 @@ impl Scene {
             );
             return;
         }
-        draw_search_field(
+        draw_toolbar_search_field(
             canvas,
             &mut self.text,
             &mut self.icons,
@@ -389,6 +383,7 @@ impl Scene {
                 clear_pressed: view.search.pressed_clear,
                 dimmed: false,
             },
+            view.appearance.glass,
             palette,
             s,
         );
@@ -1209,7 +1204,7 @@ impl Scene {
                     _ => None,
                 })
                 .collect();
-            draw_glass_segmented_sized(
+            page::draw_segmented(
                 canvas,
                 &mut self.text,
                 layout.preset_track,
@@ -1224,11 +1219,10 @@ impl Scene {
         for &(control, rect) in &layout.presets {
             if control == Control::Reset && canvas.is_visible(inflate(rect, pad)) {
                 let focused = view.focused && view.keyboard_focus == Some(control);
-                draw_glass_label_button(
+                page::draw_label_button(
                     canvas,
                     &mut self.text,
                     rect,
-                    rect.height * 0.5,
                     self.strings.reset,
                     GlassButtonLook {
                         tone: ButtonTone::Plain,
@@ -1236,7 +1230,6 @@ impl Scene {
                         focused,
                         dimmed: false,
                     },
-                    view.appearance.glass,
                     palette,
                     s,
                 );
@@ -1276,7 +1269,7 @@ impl Scene {
         let button = Some(Control::Popup(row.id));
         let choice = row.chosen_with(&view.appearance, view.general);
         let list = view.list.as_ref().filter(|list| list.id == row.id);
-        popup::draw_button(
+        page::draw_popup_button(
             canvas,
             &mut self.text,
             row.button,
@@ -1582,11 +1575,10 @@ impl Scene {
                 Control::Clips(_) => !view.appearance.clipboard.win_v,
                 _ => false,
             };
-            draw_glass_label_button(
+            page::draw_label_button(
                 canvas,
                 &mut self.text,
                 rect,
-                rect.height * 0.5,
                 label,
                 GlassButtonLook {
                     tone: ButtonTone::Plain,
@@ -1594,7 +1586,6 @@ impl Scene {
                     focused,
                     dimmed,
                 },
-                view.appearance.glass,
                 palette,
                 s,
             );
@@ -1825,7 +1816,7 @@ impl Scene {
             Some(motion) if motion.id == row.id => (motion.morph, motion.stretch),
             _ => (0.0, 0.0),
         };
-        let rail_h = (4.0 * s).round().max(2.0);
+        let rail_h = (page::RAIL * s).round();
         let rail = RectF::new(
             track.x,
             (track.y - rail_h * 0.5).round(),
@@ -1851,7 +1842,7 @@ impl Scene {
             (11.0 * s).round(),
             caption_color,
         );
-        draw_slider_track_and_knob(
+        page::draw_slider(
             canvas,
             rail,
             SliderLook {

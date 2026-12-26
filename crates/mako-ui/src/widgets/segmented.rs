@@ -1,5 +1,6 @@
-//! Golden Gate segmented control: both Liquid Glass gliding-lens controls (`PillGlide`,
-//! `draw_glass_segmented`, `draw_glass_icon_segmented`) and static capsule tracks.
+//! What a segmented control is made of and the springs of its pill (`PillGlide`), which
+//! `widgets::page` and `widgets::toolbar` draw; the glass tab bar (`draw_glass_tabs`); and the
+//! capsule track Sonari's still are (`draw_segmented_sized`).
 
 use std::time::Instant;
 
@@ -9,8 +10,7 @@ use crate::canvas::{Canvas, ClipRect as RenderClip};
 use crate::color::{mix_rgb, with_alpha};
 use crate::geom::{RectF, inset_rect};
 use crate::glass_pane::{GlassPane, PaneLook};
-use crate::glass_surface::{LensSource, glass_capsule, glass_rim, liquid_lens};
-use crate::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use crate::glass_surface::{LensSource, liquid_lens};
 use crate::motion::spring_step;
 use crate::text::{FontFace, TextEngine};
 use crate::tokens::{ThemeTokens, Typography};
@@ -28,7 +28,7 @@ pub struct Segment<'a> {
     pub dimmed: bool,
 }
 
-/// One text segment in a Liquid Glass segmented control.
+/// One text segment of a segmented control whose pill glides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassSegment<'a> {
     pub rect: RectF,
@@ -38,17 +38,6 @@ pub struct GlassSegment<'a> {
     /// Keyboard focus (draws unified outer focus ring).
     pub focused: bool,
     /// Unavailable right now.
-    pub dimmed: bool,
-}
-
-/// One monochrome icon segment in a Liquid Glass segmented control (e.g. Finder view switcher).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassIconSegment {
-    pub rect: RectF,
-    pub icon: ToolbarIconKind,
-    /// `0..=1`: how lit the segment is under the pointer.
-    pub hover: f32,
-    pub focused: bool,
     pub dimmed: bool,
 }
 
@@ -278,19 +267,6 @@ impl<K: Copy + PartialEq> PillGlide<K> {
     }
 }
 
-fn draw_glass_track(
-    canvas: &mut Canvas<'_>,
-    track: RectF,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    let radius = track.height * 0.5;
-    canvas.draw_rounded_shadow(track, radius, 4.0 * s, 1.0 * s, tokens.panel_shadow);
-    glass_capsule(canvas, track, s, glass, tokens.glass_tint);
-    glass_rim(canvas, track, radius, tokens.panel_rim, tokens.panel_rim_low);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_gliding_pill<F: FnOnce(&mut Canvas<'_>, RectF, f32)>(
     canvas: &mut Canvas<'_>,
@@ -341,47 +317,6 @@ fn draw_gliding_pill<F: FnOnce(&mut Canvas<'_>, RectF, f32)>(
     );
 }
 
-/// Draws a Liquid Glass text segmented control at standard 12pt caption size.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_glass_segmented(
-    canvas: &mut Canvas<'_>,
-    text: &mut TextEngine,
-    track: RectF,
-    segments: &[GlassSegment<'_>],
-    pill: Option<PillMotion>,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    draw_glass_segmented_sized(
-        canvas,
-        text,
-        track,
-        segments,
-        pill,
-        Typography::CAPTION,
-        glass,
-        tokens,
-        s,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_glass_segments_core(
-    canvas: &mut Canvas<'_>,
-    track: RectF,
-    pill: Option<PillMotion>,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-    count: usize,
-    meta: impl Fn(usize) -> (RectF, f32, bool, bool),
-    draw_item: impl FnMut(&mut Canvas<'_>, usize, bool, f32),
-) {
-    draw_glass_track(canvas, track, glass, tokens, s);
-    draw_segments_on_track(canvas, pill, glass, tokens, s, count, meta, draw_item);
-}
-
 /// What is on the glass: the segments, the pill gliding over them, and the ring of the keyboard.
 #[allow(clippy::too_many_arguments)]
 fn draw_segments_on_track(
@@ -430,89 +365,6 @@ fn draw_segments_on_track(
             canvas.focus_ring(rect, rect.height * 0.5, with_alpha(tokens.blue, 0.75), s);
         }
     }
-}
-
-/// Draws a Liquid Glass text segmented control with an explicit DIP font size.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_glass_segmented_sized(
-    canvas: &mut Canvas<'_>,
-    text: &mut TextEngine,
-    track: RectF,
-    segments: &[GlassSegment<'_>],
-    pill: Option<PillMotion>,
-    font_dip: f32,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    let size = (font_dip * s).round();
-    draw_glass_segments_core(
-        canvas,
-        track,
-        pill,
-        glass,
-        tokens,
-        s,
-        segments.len(),
-        |i| {
-            let seg = segments[i];
-            (seg.rect, seg.hover, seg.focused, seg.dimmed)
-        },
-        |dst, i, on_pill, alpha| {
-            let seg = segments[i];
-            let face = if on_pill { FontFace::Semibold } else { FontFace::Regular };
-            let fg = if on_pill { alpha } else { alpha.min(0.88) };
-            text.draw_text_centered(dst, seg.label, seg.rect, face, size, with_alpha(tokens.primary, fg));
-        },
-    );
-}
-
-/// Draws a Liquid Glass icon segmented control with gliding lens pill and focus rings.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_glass_icon_segmented(
-    canvas: &mut Canvas<'_>,
-    icons: &mut ToolbarIconAtlas,
-    track: RectF,
-    segments: &[GlassIconSegment],
-    pill: Option<PillMotion>,
-    icon_dip: f32,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    let icon_px = (icon_dip * s).round().max(10.0) as u32;
-    draw_glass_segments_core(
-        canvas,
-        track,
-        pill,
-        glass,
-        tokens,
-        s,
-        segments.len(),
-        |i| {
-            let seg = segments[i];
-            (seg.rect, seg.hover, seg.focused, seg.dimmed)
-        },
-        |dst, i, on_pill, alpha| {
-            let seg = segments[i];
-            let fg = if on_pill {
-                alpha
-            } else if seg.dimmed {
-                0.35
-            } else {
-                0.72
-            };
-            blit_toolbar_icon(
-                dst,
-                icons,
-                seg.icon,
-                icon_px,
-                seg.rect.center_x(),
-                seg.rect.center_y(),
-                with_alpha(tokens.primary, fg),
-            );
-        },
-    );
 }
 
 /// The part of a tab bar on `track` that changes while only its pill or a light under the pointer
@@ -583,26 +435,6 @@ pub fn draw_glass_tabs(
             let under = RectF::new(rect.x, middle + 5.0 * s, rect.width, 15.0 * s);
             text.draw_text_centered(dst, label, under, FontFace::Semibold, size, ink);
         },
-    );
-}
-
-/// Draws a Golden Gate static text segmented control at the standard 12pt caption size.
-pub fn draw_segmented(
-    canvas: &mut Canvas<'_>,
-    text: &mut TextEngine,
-    track: RectF,
-    segments: &[Segment<'_>],
-    tokens: &ThemeTokens,
-    s: f32,
-) {
-    draw_segmented_sized(
-        canvas,
-        text,
-        track,
-        segments,
-        Typography::CAPTION,
-        tokens,
-        s,
     );
 }
 
@@ -754,60 +586,5 @@ mod tests {
             paint(&mut whole, all, 160.0, 1.0);
             assert!(parts == whole);
         }
-    }
-
-    #[test]
-    fn glass_icon_segmented_renders_icons_pill_and_focus_ring() {
-        let (w, h) = (140usize, 48usize);
-        let mut pixels = vec![0xFF_FBFBFBu32; w * h];
-        let mut canvas = Canvas::new(&mut pixels, w, h);
-        let mut icons = ToolbarIconAtlas::new();
-        let tokens = ThemeTokens::light();
-        let track = RectF::new(10.0, 10.0, 120.0, 28.0);
-        let segments = [
-            GlassIconSegment {
-                rect: RectF::new(13.0, 13.0, 38.0, 22.0),
-                icon: ToolbarIconKind::ViewIcons,
-                hover: 0.0,
-                focused: false,
-                dimmed: false,
-            },
-            GlassIconSegment {
-                rect: RectF::new(51.0, 13.0, 38.0, 22.0),
-                icon: ToolbarIconKind::ViewList,
-                hover: 0.5,
-                focused: true,
-                dimmed: false,
-            },
-            GlassIconSegment {
-                rect: RectF::new(89.0, 13.0, 38.0, 22.0),
-                icon: ToolbarIconKind::ViewColumns,
-                hover: 0.0,
-                focused: false,
-                dimmed: false,
-            },
-        ];
-        let pill = Some(PillMotion {
-            center: segments[0].rect.center_x(),
-            width: segments[0].rect.width,
-            morph: 0.0,
-            stretch: 0.0,
-        });
-        draw_glass_icon_segmented(
-            &mut canvas,
-            &mut icons,
-            track,
-            &segments,
-            pill,
-            13.0,
-            GlassProfile::default(),
-            &tokens,
-            1.0,
-        );
-        // Focus ring right above middle segment should carry accent blue.
-        let sample = pixels[11 * w + 70];
-        let b = (sample & 0xFF) as i32;
-        let r = ((sample >> 16) & 0xFF) as i32;
-        assert!(b - r > 20, "expected focus ring blue over middle icon segment: {sample:08X}");
     }
 }

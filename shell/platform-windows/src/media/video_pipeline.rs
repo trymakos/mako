@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
@@ -27,7 +27,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIDevice3, IDXGIFactory2,
+    IDXGISwapChain1, IDXGISwapChain2,
 };
 use windows::core::{Error, Interface, Result};
 
@@ -35,6 +36,7 @@ use crate::app_window::MakoAppWindow;
 use crate::comp_backdrop::SwapChainLayer;
 use crate::dock_glass::blob_bytes;
 use crate::gpu::Gpu;
+use crate::media::hud_glass::{Hud, HudLook, Paper};
 use crate::media::shader::{
     VideoShaderParams, compile_video_pixel_shader, compile_video_vertex_shader,
 };
@@ -43,9 +45,9 @@ use crate::media::shader::{
 pub enum VideoFrameSurface<'a> {
     /// Zero-copy hardware surface decoded on the presenter's D3D11 device (`NV12` or `P010`).
     ///
-    /// When `texture` is a multi-slice D3D11VA decode pool (`ArraySize > 1`), the active
-    /// `array_slice` is copied GPU-to-GPU into a single-slice staging texture so the decoder can
-    /// immediately recycle its DPB slot and paused frames stay valid across window resizes.
+    /// The active `array_slice` is copied GPU-to-GPU into a texture of the presenter's own, so the
+    /// decoder can recycle its slot at once, and a paused film can be drawn again: at another size,
+    /// or with the glass over it on its way in or out.
     HardwareTexture {
         texture: &'a ID3D11Texture2D,
         array_slice: u32,
@@ -136,7 +138,9 @@ struct LastPresentedFrame {
 pub struct VideoPresenter {
     // Drop the compositor visual layer before tearing down the swapchain and D3D11 device.
     layer: Option<SwapChainLayer>,
-    rtv: Option<ID3D11RenderTargetView>,
+    paper: Option<Paper>,
+    /// The glass over the film.
+    hud: Hud,
     hw_scratch: Option<HardwareScratch>,
     sw_planes: [Option<PlaneTexture>; 3],
     last_frame: Option<LastPresentedFrame>,
@@ -190,7 +194,7 @@ impl VideoPresenter {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
             BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -264,11 +268,12 @@ impl VideoPresenter {
         }
         let sampler = sampler.ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
 
-        let rtv = create_backbuffer_rtv(gpu.device(), &swap_chain)?;
+        let paper = backbuffer_paper(gpu.device(), &swap_chain, (w, h))?;
 
         Ok(Self {
             layer: None,
-            rtv: Some(rtv),
+            paper: Some(paper),
+            hud: Hud::default(),
             hw_scratch: None,
             sw_planes: [None, None, None],
             last_frame: None,
@@ -303,7 +308,8 @@ impl VideoPresenter {
 
     /// Has the display's driver give back what it keeps for the next frame, when there is none for
     /// a while: it makes that again by itself.
-    pub fn rest(&self) {
+    pub fn rest(&mut self) {
+        self.hud.rest();
         let _turn = self.gpu.turn();
         if let Ok(device) = self.gpu.device().cast::<IDXGIDevice3>() {
             // SAFETY: Plain call on a live device, with nothing bound since the turn began.
@@ -359,6 +365,27 @@ impl VideoPresenter {
         self.sar_den = sar_den.max(1);
     }
 
+    /// The glass over the film is as `hud` has it from the next frame on, its places from the corner of
+    /// the film's part of the window. Tells whether that is another look than now.
+    pub(crate) fn set_hud(&mut self, hud: Option<HudLook>) -> bool {
+        self.hud.set(hud)
+    }
+
+    /// There is a frame to be seen, or was one until the film ended.
+    pub(crate) fn shows_film(&self) -> bool {
+        self.last_frame.is_some()
+    }
+
+    /// How large it is drawn, before the layer stretches it to the window.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.output_width, self.output_height)
+    }
+
+    /// Whether the card draws the glass over the film.
+    pub(crate) fn has_glass(&self) -> bool {
+        self.hud.can_be_drawn()
+    }
+
     /// Computes the active letterboxed/pillarboxed/cropped video viewport inside the swapchain.
     pub fn active_viewport(&self) -> VideoViewport {
         self.aspect_mode.compute_viewport(
@@ -379,7 +406,7 @@ impl VideoPresenter {
             return Ok(());
         }
         // Release all backbuffer references before `ResizeBuffers`.
-        self.rtv = None;
+        self.paper = None;
         {
             let turn = self.gpu.turn();
             // SAFETY: Unbinds any stale RTV before resizing the swapchain.
@@ -397,7 +424,7 @@ impl VideoPresenter {
         }
         self.output_width = w;
         self.output_height = h;
-        self.rtv = Some(create_backbuffer_rtv(self.gpu.device(), &self.swap_chain)?);
+        self.paper = Some(backbuffer_paper(self.gpu.device(), &self.swap_chain, (w, h))?);
         Ok(())
     }
 
@@ -416,7 +443,7 @@ impl VideoPresenter {
                 height,
                 format,
             } => {
-                let (tw, th, y_srv, uv_srv, in_scratch) =
+                let (tw, th, y_srv, uv_srv) =
                     self.prepare_hardware_srvs(texture, *array_slice, *format)?;
                 (
                     *width,
@@ -425,7 +452,7 @@ impl VideoPresenter {
                     tw,
                     th,
                     [Some(y_srv), Some(uv_srv), None],
-                    in_scratch.then_some(LastFrameSource::HardwareScratch),
+                    LastFrameSource::HardwareScratch,
                 )
             }
             VideoFrameSurface::SoftwarePlanes {
@@ -455,7 +482,7 @@ impl VideoPresenter {
                     *width,
                     *height,
                     srvs,
-                    Some(LastFrameSource::SoftwarePlanes),
+                    LastFrameSource::SoftwarePlanes,
                 )
             }
         };
@@ -463,8 +490,8 @@ impl VideoPresenter {
         self.video_width = video_w;
         self.video_height = video_h;
         self.color = color;
-        self.last_frame = last_source.map(|source| LastPresentedFrame {
-            source,
+        self.last_frame = Some(LastPresentedFrame {
+            source: last_source,
             format,
             tex_width: tex_w,
             tex_height: tex_h,
@@ -474,10 +501,11 @@ impl VideoPresenter {
     }
 
     /// Re-renders and presents the most recently uploaded frame directly from GPU textures
-    /// (`sw_planes` or `hw_scratch`) after a swapchain resize or aspect-ratio change.
+    /// (`sw_planes` or `hw_scratch`) after a swapchain resize, an aspect-ratio change or one of the
+    /// glass over it.
     ///
     /// Returns `Ok(true)` if a retained GPU frame was redrawn, or `Ok(false)` when idle/cleared.
-    pub fn re_present_last(&self) -> Result<bool> {
+    pub fn re_present_last(&mut self) -> Result<bool> {
         let Some(last) = self.last_frame else {
             return Ok(false);
         };
@@ -511,7 +539,7 @@ impl VideoPresenter {
     }
 
     fn draw_srvs_and_present(
-        &self,
+        &mut self,
         srvs: &[Option<ID3D11ShaderResourceView>; 3],
         format: PixelFormat,
         tex_w: u32,
@@ -536,10 +564,12 @@ impl VideoPresenter {
             MaxDepth: 1.0,
         };
 
-        let rtv = self
-            .rtv
+        self.hud.prepare(self.gpu.device());
+        let paper = self
+            .paper
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let rtv = &paper.target;
         {
             let turn = self.gpu.turn();
             // SAFETY: Single-owner context turn; all resources are live on `self.gpu.device()`.
@@ -565,6 +595,7 @@ impl VideoPresenter {
                 // Release SRV bindings immediately so D3D11VA textures are never retained past draw.
                 turn.PSSetShaderResources(0, Some(&[None, None, None]));
             }
+            self.hud.lay(&turn, paper);
         }
 
         // SAFETY: Present outside the context turn so VSync wait never blocks device access.
@@ -574,10 +605,11 @@ impl VideoPresenter {
     /// Clears the swapchain to opaque black and presents once (used when idle/closed).
     pub fn clear_to_black(&mut self) -> Result<()> {
         self.last_frame = None;
-        let rtv = self
-            .rtv
+        let rtv = &self
+            .paper
             .as_ref()
-            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?
+            .target;
         {
             let turn = self.gpu.turn();
             // SAFETY: Clears the live backbuffer RTV to opaque black.
@@ -599,7 +631,6 @@ impl VideoPresenter {
         u32,
         ID3D11ShaderResourceView,
         ID3D11ShaderResourceView,
-        bool,
     )> {
         let (dxgi_format, y_fmt, uv_fmt) = match format {
             PixelFormat::Nv12 => (
@@ -619,14 +650,7 @@ impl VideoPresenter {
         // SAFETY: Plain metadata query on a live D3D11 texture.
         unsafe { texture.GetDesc(&mut desc) };
 
-        if desc.ArraySize <= 1 && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
-            let y_srv = create_2d_srv(self.gpu.device(), texture, y_fmt)?;
-            let uv_srv = create_2d_srv(self.gpu.device(), texture, uv_fmt)?;
-            return Ok((desc.Width, desc.Height, y_srv, uv_srv, false));
-        }
-
-        // Multi-slice D3D11VA decode pool (or non-SRV decoder output): copy the active slice
-        // GPU-to-GPU into a reusable single-slice texture.
+        // The active slice of the decoder's pool goes GPU-to-GPU into a texture that is ours to keep.
         let needs_alloc = match &self.hw_scratch {
             Some(s) => {
                 s.width != desc.Width || s.height != desc.Height || s.dxgi_format != dxgi_format
@@ -694,7 +718,6 @@ impl VideoPresenter {
             scratch.height,
             scratch.y_srv.clone(),
             scratch.uv_srv.clone(),
-            true,
         ))
     }
 
@@ -872,18 +895,14 @@ impl VideoSink for VideoPresenter {
     }
 }
 
-fn create_backbuffer_rtv(
+fn backbuffer_paper(
     device: &ID3D11Device,
     swap_chain: &IDXGISwapChain1,
-) -> Result<ID3D11RenderTargetView> {
+    size: (u32, u32),
+) -> Result<Paper> {
     // SAFETY: Fetches backbuffer 0 of the live flip-model swapchain.
     let backbuffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
-    let mut rtv = None;
-    // SAFETY: Creates an RTV covering backbuffer 0; backbuffer COM ref drops at function end.
-    unsafe {
-        device.CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))?;
-    }
-    rtv.ok_or_else(|| Error::from_hresult(E_INVALIDARG))
+    Paper::new(device, &backbuffer, size)
 }
 
 fn create_2d_srv(

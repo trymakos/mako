@@ -10,7 +10,8 @@ use mako_ui::geom::inflate;
 use mako_ui::sdf::segment;
 use mako_ui::text::FontFace;
 use mako_ui::tokens::ThemeTokens as Palette;
-use mako_ui::widgets::text_field::{FieldStyle, SearchFieldLook, draw_search_field};
+use mako_ui::widgets::text_field::{FieldStyle, SearchFieldLook};
+use mako_ui::widgets::toolbar::draw_toolbar_search_field;
 use shell_core::calendar::cities::find_city;
 use shell_core::calendar::clocks::{
     format_countdown, format_duration, format_offset, format_stopwatch,
@@ -306,7 +307,7 @@ impl Scene {
             (rect.height * 0.5).round()
         };
         let color = tone_color(tone, palette);
-        let drawn = self.glass_button(
+        let drawn = self.push_button(
             canvas,
             rect,
             radius,
@@ -871,7 +872,7 @@ impl Scene {
             let dark = view.state.dark();
             let red = palette.destructive;
             let toward = view.motion(remove).hover.clamp(0.0, 1.0);
-            let drawn = self.glass_button(
+            let drawn = self.push_button(
                 canvas,
                 rect,
                 rect.width * 0.5,
@@ -933,7 +934,7 @@ impl Scene {
         );
 
         // The search field: unified Golden Gate capsule with caret, magnifier, and clear button.
-        let _ = draw_search_field(
+        let _ = draw_toolbar_search_field(
             canvas,
             &mut self.text,
             &mut self.icons,
@@ -946,6 +947,7 @@ impl Scene {
                 clear_pressed: view.pressed(Hit::World(WorldHit::SearchClear)),
                 dimmed: false,
             },
+            state.appearance.glass,
             palette,
             s,
         );

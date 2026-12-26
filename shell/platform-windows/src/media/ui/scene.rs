@@ -1,43 +1,56 @@
-//! Liquid Glass Golden Gate scene renderer for Mako Media (`mako-media.exe`).
+//! What Mako Media (`mako-media.exe`) draws itself, into `MakoAppWindow`'s premultiplied BGRA buffer.
 //!
-//! Renders the empty state, audio-only album stage, transparent video overlay with auto-hiding
-//! cinema glass top bar & floating transport capsule, hover thumbnail scrub popover, status/error
-//! banner, and collapsible playlist drawer into `MakoAppWindow`'s premultiplied BGRA buffer.
+//! The controls lie on loose pieces of Liquid Glass (`plates`) over what plays or is looked at. The
+//! display's card draws that glass over a film or a picture, which it shows under this; over the
+//! rest it is drawn here. What lies on it is drawn here always.
 //!
 //! Every user-visible string comes strictly from [`shell_core::i18n::MediaStrings`].
 
 use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect};
+use mako_ui::color::{lerp_premul, mix_argb, with_alpha};
+use mako_ui::glass_pane::{GlassPane, PaneLook};
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::text::{FontFace, TextEngine};
-use mako_ui::tokens::{CornerRadius, ThemeTokens, Typography};
+use mako_ui::tokens::{ThemeTokens, Typography};
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
+use mako_ui::widgets::page;
 use media_core::{
     Chapter, PlaybackSpeed, PlaybackState, RepeatMode, SubtitleStyle, ThumbnailImage, Volume,
 };
-use shell_core::ScreenRect;
-use shell_core::i18n::MediaStrings;
+use shell_core::i18n::{MediaStrings, fill};
+use shell_core::{GlassProfile, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
-use super::layout::{Control, Layout, format_speed, format_time_us};
+use super::layout::{Control, ControlRect, Layout, PLAYLIST_RADIUS, Slab, format_speed, format_time_us};
+use super::plates::{Of, Plate, There, plates};
+use super::signs::Sign;
 use super::still::StillView;
+use crate::media::cover::Cover;
 use crate::media::subtitles::{SubtitleCompositor, SubtitleRenderContent};
 
-/// Read-only view snapshot passed to [`MediaScene::paint`].
+/// Read-only view snapshot passed to [`MediaScene::paint_rects`].
 pub(crate) struct MediaView<'a> {
     pub strings: &'a MediaStrings,
     pub tokens: &'a ThemeTokens,
+    pub glass: GlassProfile,
     pub lights: &'a Lights,
     pub title: &'a str,
     pub subtitle_caption: Option<&'a str>,
     pub state: &'a PlaybackState,
     pub has_media: bool,
+    /// A film, or what is being opened as one.
     pub has_video: bool,
+    /// The film shows, under this.
+    pub film_below: bool,
     /// What shows and does not play.
     pub still: Option<&'a StillView>,
     /// The display's card shows it, under this: what is drawn here leaves its place free.
     pub still_below: bool,
+    /// The card also draws the glass, over what it shows.
+    pub glass_below: bool,
     pub position_us: i64,
     pub duration_us: Option<i64>,
     pub volume: Volume,
@@ -47,27 +60,44 @@ pub(crate) struct MediaView<'a> {
     pub subtitles_active: bool,
     pub repeat: RepeatMode,
     pub shuffle: bool,
-    pub hud_alpha: f32,
+    pub there: There,
     pub seek_knob_scale: f32,
     pub vol_knob_scale: f32,
-    pub playlist_progress: f32,
+    pub still_knob_scale: f32,
     pub playlist_titles: &'a [String],
     pub playlist_current: Option<usize>,
     pub chapters: &'a [Chapter],
     pub hovered: Option<Control>,
     pub pressed: Option<Control>,
     pub focused: Option<Control>,
-    pub scrub_hover_fraction: Option<f64>,
-    pub scrub_hover_pts_us: i64,
-    pub scrub_chapter_title: Option<&'a str>,
-    pub scrub_thumbnail: Option<&'a ThumbnailImage>,
-    /// What the previews of this film measure, known before the first of them is there.
-    pub scrub_thumbnail_size: (u32, u32),
+    pub scrub: Option<Preview<'a>>,
     pub status_banner: Option<&'a str>,
     pub audio_artist_album: Option<&'a str>,
     pub audio_codec_badge: Option<&'a str>,
+    pub cover: Option<&'a Cover>,
     pub subtitle_style: &'a SubtitleStyle,
     pub subtitle_content: &'a SubtitleRenderContent<'a>,
+}
+
+/// What shows over a place of the timeline.
+#[derive(Clone, Copy)]
+pub(crate) struct Preview<'a> {
+    pub pts_us: i64,
+    pub chapter: Option<&'a str>,
+    pub picture: Option<&'a ThumbnailImage>,
+    /// What the pictures of this film measure, known before the first of them is there.
+    pub size: (u32, u32),
+}
+
+/// Who draws the glass of the controls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Glass {
+    /// The display's card, under this.
+    Card,
+    /// The window, over what it drew itself.
+    Window,
+    /// Nobody can: what is behind is not in the window, and the card does not do it, or not yet.
+    Nobody,
 }
 
 impl MediaView<'_> {
@@ -76,9 +106,41 @@ impl MediaView<'_> {
         self.full_screen && self.still.is_some_and(|still| !still.is_words())
     }
 
+    fn is_film(&self) -> bool {
+        self.still.is_none() && self.has_media && self.has_video
+    }
+
     fn ground(&self) -> (u32, u32) {
+        if self.is_film() {
+            return (0xFF_000000, 0xFF_000000);
+        }
         ground(self.tokens.dark, self.is_on_black())
     }
+
+    /// The controls go when nobody needs them.
+    fn hides(&self) -> bool {
+        self.is_film() || self.still.is_some()
+    }
+
+    fn glass(&self) -> Glass {
+        if self.is_film() || self.still_below {
+            if self.glass_below { Glass::Card } else { Glass::Nobody }
+        } else if self.is_on_black() {
+            Glass::Nobody
+        } else {
+            Glass::Window
+        }
+    }
+
+    /// Whether what lies on the glass is light.
+    fn is_dark(&self) -> bool {
+        is_glass_dark(self.tokens.dark, self.is_film(), self.is_on_black())
+    }
+}
+
+/// Over a film, and a picture on all of the display, the glass is the dark one.
+pub(crate) const fn is_glass_dark(dark: bool, film: bool, on_black: bool) -> bool {
+    dark || film || on_black
 }
 
 /// The colours behind everything, at the top of the window and at its bottom. The alpha is that of
@@ -91,11 +153,63 @@ pub(crate) const fn ground(dark: bool, on_black: bool) -> (u32, u32) {
     }
 }
 
-/// Stateful CPU canvas renderer holding cached font glyphs and traffic-light rasters.
+/// The colours of what lies on the glass.
+#[derive(Clone, Copy)]
+struct Inks {
+    main: u32,
+    soft: u32,
+    /// The rail of a slider, what is under the pointer and what is held.
+    rail: u32,
+    lit: u32,
+    held: u32,
+    /// What is on.
+    on: u32,
+    focus: u32,
+}
+
+impl Inks {
+    fn of(dark: bool, tokens: &ThemeTokens) -> Self {
+        let blue = tokens.blue;
+        if dark {
+            Self {
+                main: 0xF2_FFFFFF,
+                soft: 0xB8_FFFFFF,
+                rail: 0x3D_FFFFFF,
+                lit: 0x22_FFFFFF,
+                held: 0x3C_FFFFFF,
+                on: mix_argb(blue, 0xFF_FFFFFF, 0.5),
+                focus: with_alpha(blue, 0.9),
+            }
+        } else {
+            Self {
+                main: with_alpha(0xFF_000000, 0.80),
+                soft: with_alpha(0xFF_000000, 0.56),
+                rail: 0x24_000000,
+                lit: 0x14_000000,
+                held: 0x28_000000,
+                on: mix_argb(blue, 0xFF_000000, 0.12),
+                focus: with_alpha(blue, 0.9),
+            }
+        }
+    }
+}
+
+/// How far from a pane of glass what it shows bent and blurred may be, with the glass turned all
+/// the way up.
+const SEEN_DIP: f32 = 40.0;
+
+/// Room around a piece of glass that its shadow, or the ring of what has the focus, may take.
+const ROUND_DIP: f32 = 31.0;
+
+/// Stateful CPU canvas renderer holding cached font glyphs, traffic-light rasters and glass.
 pub(crate) struct MediaScene {
     text: TextEngine,
     lights_cache: TrafficLightRasterCache,
     subtitles: SubtitleCompositor,
+    /// The glass the window draws, each piece of it with what it keeps.
+    panes: Vec<(Of, GlassPane)>,
+    /// What was there under something of which only a part shows.
+    before: Vec<u32>,
 }
 
 impl MediaScene {
@@ -104,6 +218,8 @@ impl MediaScene {
             text: TextEngine::from_system_fonts(fonts),
             lights_cache: TrafficLightRasterCache::default(),
             subtitles: SubtitleCompositor::new_shared(),
+            panes: Vec::new(),
+            before: Vec::new(),
         }
     }
 
@@ -115,19 +231,25 @@ impl MediaScene {
         self.subtitles.invalidate();
     }
 
-    /// Paints the complete Mako Media overlay into `pixels` (`width x height` premultiplied BGRA).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// How wide a message is.
+    pub(crate) fn message_width(&mut self, message: &str, scale: f32) -> f32 {
+        self.text.measure_width(message, FontFace::Medium, (Typography::CAPTION * scale).round())
+    }
+
+    /// Lets go of what is kept of the glass and of what faded.
+    pub(crate) fn rest(&mut self) {
+        (self.panes, self.before) = (Vec::new(), Vec::new());
+    }
+
+    /// Paints the complete overlay into `pixels` (`width x height` premultiplied BGRA).
+    #[cfg(test)]
     pub(crate) fn paint(
         &mut self,
         pixels: &mut [u32],
-        width: usize,
-        height: usize,
+        (width, height): (usize, usize),
         layout: &Layout,
         view: &MediaView<'_>,
     ) {
-        if width == 0 || height == 0 {
-            return;
-        }
         let full = [ScreenRect::new(0, 0, width as i32, height as i32)];
         self.paint_rects(pixels, width, height, layout, view, &full);
     }
@@ -143,52 +265,14 @@ impl MediaScene {
         view: &MediaView<'_>,
         dirty_rects: &[ScreenRect],
     ) {
-        if dirty_rects.is_empty()
-            || width == 0
-            || height == 0
-            || pixels.len() < width.saturating_mul(height)
-        {
+        if width == 0 || height == 0 || pixels.len() < width.saturating_mul(height) {
             return;
         }
-        let s = layout.scale;
-        let tokens = view.tokens;
-        let full_clip = ClipRect::from_size(width, height);
-        let bg_rect = RectF::new(0.0, 0.0, width as f32, height as f32);
-        let sub_vp = layout.subtitle_viewport();
-        let sub_vp_clip =
-            ClipRect::from_rect_f(RectF::new(sub_vp.x, sub_vp.y, sub_vp.width, sub_vp.height));
-        let hud_alpha = if view.still.is_none() && !(view.has_media && view.has_video) {
-            1.0
-        } else {
-            view.hud_alpha.clamp(0.0, 1.0)
-        };
-        // Over what does not play, the title stays unless it fills the display.
-        let top_alpha = if view.still.is_some() && !view.full_screen {
-            1.0
-        } else {
-            hud_alpha
-        };
-        let empty_bounds = empty_card_bounds(layout);
-        let audio_bounds = audio_stage_bounds(layout);
-        let top_bounds = top_bar_bounds(layout);
-        let hud_bounds = hud_capsule_bounds(layout);
-        let banner_bounds = status_banner_band(layout);
-        let scrub_bounds = view.scrub_hover_fraction.map(|frac| {
-            let (tw, th) = if view.has_video {
-                view.scrub_thumbnail_size
-            } else {
-                (0, 0)
-            };
-            scrub_popover_bounds(
-                layout,
-                frac,
-                view.has_video,
-                tw,
-                th,
-                view.scrub_chapter_title.is_some(),
-            )
-        });
-
+        let pixels = &mut pixels[..width * height];
+        let plates = plates(layout, &view.there);
+        if view.glass() != Glass::Window {
+            self.panes = Vec::new();
+        }
         for dirty in dirty_rects {
             let clip = ClipRect {
                 x0: dirty.x,
@@ -196,353 +280,210 @@ impl MediaScene {
                 x1: dirty.x.saturating_add(dirty.width),
                 y1: dirty.y.saturating_add(dirty.height),
             }
-            .intersect(full_clip);
+            .intersect(ClipRect::from_size(width, height));
             if clip.is_empty() {
                 continue;
             }
-
-            // 1. Base background inside the dirty rect:
-            //    - Active video: transparent (0x0000_0000) so the hardware D3D11 SwapChainLayer
-            //      below shines through with zero overdraw.
-            //    - Empty / Audio-only: translucent Golden Gate tinted canvas over HostBackdrop.
             for y in clip.y0..clip.y1 {
                 let row = (y as usize) * width;
                 pixels[row + clip.x0 as usize..row + clip.x1 as usize].fill(0);
             }
-            if !view.has_video || !view.has_media {
-                let mut full = Canvas::new(&mut pixels[..width * height], width, height);
-                let mut bg_canvas = full.with_clip(clip);
-                let (bg_top, bg_bot) = view.ground();
-                bg_canvas.fill_rounded_gradient(bg_rect, 0.0, bg_top, bg_bot);
+            self.paint_ground(&mut Canvas::new(pixels, width, height).with_clip(clip), layout, view);
+            // Subtitles are on the film, before the controls, and clipped like all the rest so that
+            // no part of them is blended twice.
+            if view.is_film() && !matches!(view.subtitle_content, SubtitleRenderContent::Empty) {
+                self.paint_subtitles(pixels, (width, height), layout, view, clip, &plates);
             }
-            if view.still_below
-                && let Some(still) = view.still
-            {
-                let free = ClipRect::from_rect_f(still.area()).intersect(clip);
-                for y in free.y0..free.y1.max(free.y0) {
-                    let row = (y as usize) * width;
-                    pixels[row + free.x0 as usize..row + free.x1 as usize].fill(0);
-                }
-            }
-
-            // 2. Subtitles painted over the video stage BEFORE floating HUD chrome, clipped to the
-            //    dirty rect so untouched subtitle regions are never double-blended.
-            if view.has_video
-                && view.has_media
-                && !matches!(view.subtitle_content, SubtitleRenderContent::Empty)
-                && !sub_vp_clip.intersect(clip).is_empty()
-            {
-                self.subtitles.paint_clipped_with_text(
-                    &mut self.text,
-                    pixels,
-                    width,
-                    height,
-                    layout.subtitle_place(view.subtitle_content),
-                    s,
-                    view.subtitle_style,
-                    view.subtitle_content,
-                    clip,
-                );
-            }
-
-            let mut full = Canvas::new(&mut pixels[..width * height], width, height);
+            let mut full = Canvas::new(pixels, width, height);
             let mut canvas = full.with_clip(clip);
-
-            // 3. Stage hero (empty state or audio-only album stage).
-            if let Some(still) = view.still {
-                if canvas.is_visible(still.area()) {
-                    still.paint(&mut canvas, &mut self.text, tokens, view.still_below);
-                }
-            } else if !view.has_media {
-                if canvas.is_visible(empty_bounds) {
-                    self.paint_empty_state(&mut canvas, layout, view);
-                }
-            } else if !view.has_video && canvas.is_visible(audio_bounds) {
-                self.paint_audio_stage(&mut canvas, layout, view);
-            }
-
-            // 4. Collapsible playlist drawer.
-            if view.playlist_progress > 0.01 && canvas.is_visible(layout.playlist_drawer) {
-                self.paint_playlist_drawer(&mut canvas, layout, view);
-            }
-
-            // 5. Auto-hiding top bar (always visible when empty or audio-only).
-            if top_alpha > 0.02 && canvas.is_visible(top_bounds) {
-                self.paint_top_bar(&mut canvas, layout, view, top_alpha);
-            }
-
-            // 6. Auto-hiding floating Liquid Glass transport HUD + hover scrub popover.
-            if view.still.is_some() {
-                if hud_alpha > 0.02 && canvas.is_visible(hud_bounds) {
-                    self.paint_still_hud(&mut canvas, layout, view, hud_alpha);
-                }
-            } else if view.has_media && hud_alpha > 0.02 {
-                if canvas.is_visible(hud_bounds) {
-                    self.paint_transport_hud(&mut canvas, layout, view, hud_alpha);
-                }
-                if let (Some(frac), Some(pop_bounds)) = (view.scrub_hover_fraction, scrub_bounds)
-                    && canvas.is_visible(pop_bounds)
-                {
-                    self.paint_scrub_popover(&mut canvas, layout, view, frac, hud_alpha);
-                }
-            }
-
-            // 7. Transient status / error banner (always visible when present).
-            if let Some(msg) = view.status_banner
-                && !msg.is_empty()
-                && canvas.is_visible(banner_bounds)
-            {
-                self.paint_status_banner(&mut canvas, layout, view, msg);
+            self.paint_stage(&mut canvas, layout, view);
+            self.paint_top(&mut canvas, layout, view);
+            for plate in &plates {
+                self.paint_plate(&mut canvas, layout, view, plate);
             }
         }
     }
 
-    fn paint_empty_state(
+    /// What is behind everything, unless the display's card shows it.
+    fn paint_ground(&self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
+        if view.still_below || (view.is_film() && view.film_below) {
+            return;
+        }
+        let all = RectF::new(0.0, 0.0, layout.width, layout.height);
+        let (top, bottom) = view.ground();
+        match view.cover.filter(|_| view.has_media && view.still.is_none() && !view.has_video) {
+            Some(cover) => {
+                let much = if view.tokens.dark { 0.46 } else { 0.42 };
+                cover.wash.fill(canvas, all, with_alpha(top | 0xFF00_0000, 0.94), much);
+            }
+            None => canvas.fill_rounded_gradient(all, 0.0, top, bottom),
+        }
+    }
+
+    fn paint_subtitles(
         &mut self,
-        canvas: &mut Canvas<'_>,
+        pixels: &mut [u32],
+        (width, height): (usize, usize),
         layout: &Layout,
         view: &MediaView<'_>,
+        clip: ClipRect,
+        plates: &[Plate],
     ) {
-        let s = layout.scale;
-        let tokens = view.tokens;
-        let card = layout.empty_card;
-        let radius = (CornerRadius::SHEET * s).round();
-
-        canvas.drop_shadow(
-            card,
-            radius,
-            (18.0 * s).round(),
-            (6.0 * s).round(),
-            if tokens.dark {
-                0x55_000000
-            } else {
-                0x22_000000
-            },
+        let place = layout.subtitle_viewport();
+        let place = RectF::new(place.x, place.y, place.width, place.height);
+        if ClipRect::from_rect_f(place).intersect(clip).is_empty() {
+            return;
+        }
+        self.subtitles.paint_clipped_with_text(
+            &mut self.text,
+            pixels,
+            width,
+            height,
+            layout.subtitle_place(view.subtitle_content),
+            layout.scale,
+            view.subtitle_style,
+            view.subtitle_content,
+            clip,
         );
-        let card_fill = if tokens.dark {
-            0xCC_242428
-        } else {
-            0xD8_FFFFFF
+        // Those with a place of their own do not make way: they would lie on the glass.
+        let mut full = Canvas::new(pixels, width, height);
+        let mut canvas = full.with_clip(clip);
+        for plate in plates.iter().filter(|plate| plate.shown > 0.5) {
+            canvas.clear_rounded_rect(plate.rect, plate.radius);
+        }
+    }
+
+    fn paint_stage(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
+        if let Some(still) = view.still {
+            if canvas.is_visible(still.area()) {
+                still.paint(canvas, &mut self.text, view.tokens, view.still_below);
+            }
+        } else if !view.has_media {
+            self.paint_empty(canvas, layout, view);
+        } else if !view.has_video {
+            self.paint_song(canvas, layout, view);
+        }
+    }
+
+    fn paint_empty(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
+        let (s, tokens, card) = (layout.scale, view.tokens, layout.empty_card);
+        if !canvas.is_visible(card) {
+            return;
+        }
+        let snap = |dip: f32| (dip * s).round();
+        let middle = (card.center_x(), card.y + snap(48.0));
+        canvas.fill_circle(middle.0, middle.1, snap(34.0), with_alpha(tokens.primary, 0.07));
+        Sign::Play.draw(canvas, middle, snap(28.0), with_alpha(tokens.primary, 0.62));
+        let line = |y: f32, high: f32| {
+            RectF::new(card.x, (middle.1 + snap(y)).round(), card.width, snap(high))
         };
-        canvas.fill_rounded_rect(card, radius, card_fill);
-        canvas.stroke_rounded_rect_specular(
-            card,
-            radius,
-            if tokens.dark {
-                0x36_FFFFFF
-            } else {
-                0x80_FFFFFF
-            },
-            if tokens.dark {
-                0x16_FFFFFF
-            } else {
-                0x22_000000
-            },
-        );
-
-        // Hero play-in-circle emblem.
-        let icon_r = (26.0 * s).round();
-        let icon_cx = card.center_x();
-        let icon_cy = card.y + (54.0 * s).round();
-        canvas.fill_circle(icon_cx, icon_cy, icon_r, with_alpha(tokens.blue, 0.16));
-        draw_play_triangle(
-            canvas,
-            icon_cx + (2.0 * s),
-            icon_cy,
-            (11.0 * s).round(),
-            tokens.blue,
-        );
-
-        // Title and hint text (from MediaStrings).
-        let title_rect = RectF::new(
-            card.x + (20.0 * s).round(),
-            icon_cy + icon_r + (12.0 * s).round(),
-            card.width - (40.0 * s).round(),
-            (24.0 * s).round(),
-        );
-        self.text.draw_text_centered(
-            canvas,
-            view.strings.empty_title,
-            title_rect,
-            FontFace::Semibold,
-            (Typography::PAGE_TITLE * s).round(),
-            tokens.primary,
-        );
-
-        let hint_rect = RectF::new(
-            card.x + (20.0 * s).round(),
-            title_rect.bottom() + (4.0 * s).round(),
-            card.width - (40.0 * s).round(),
-            (20.0 * s).round(),
-        );
-        self.text.draw_text_centered(
-            canvas,
-            view.strings.empty_hint,
-            hint_rect,
-            FontFace::Regular,
-            (Typography::CAPTION * s).round(),
-            tokens.secondary,
-        );
-
-        // Primary "Open File..." pill button with hover / pressed / focus states.
-        if let Some(btn) = layout.rect_of(Control::OpenFile) {
-            let hovered = view.hovered == Some(Control::OpenFile);
-            let pressed = view.pressed == Some(Control::OpenFile);
-            let focused = view.focused == Some(Control::OpenFile);
-            let fill = if pressed {
-                darken_argb(tokens.blue, 0.16)
-            } else if hovered {
-                tokens.blue_hover
-            } else {
-                tokens.blue
+        let (title, hint) = (view.strings.empty_title, view.strings.empty_hint);
+        let size = snap(Typography::PAGE_TITLE);
+        let face = FontFace::Semibold;
+        self.text.draw_text_centered(canvas, title, line(48.0, 24.0), face, size, tokens.primary);
+        let size = snap(Typography::CAPTION);
+        let face = FontFace::Regular;
+        self.text.draw_text_centered(canvas, hint, line(74.0, 20.0), face, size, tokens.secondary);
+        if let Some(open) = layout.rect_of(Control::OpenFile) {
+            let is = |control: Option<Control>| control == Some(Control::OpenFile);
+            let look = ButtonLook {
+                hovered: is(view.hovered),
+                pressed: is(view.pressed),
+                focused: is(view.focused),
+                disabled: false,
             };
-            let btn_r = btn.rect.height * 0.5;
-            canvas.fill_rounded_rect(btn.rect, btn_r, fill);
-            self.text.draw_text_centered(
+            page::draw_button(
                 canvas,
+                &mut self.text,
+                open.rect,
                 view.strings.open_file,
-                btn.rect,
-                FontFace::Semibold,
-                (Typography::BODY * s).round(),
-                0xFF_FFFFFF,
+                ButtonVariant::Primary,
+                look,
+                tokens,
+                s,
             );
-            if focused {
-                canvas.focus_ring(btn.rect, btn_r, tokens.blue, s);
-            }
         }
     }
 
-    fn paint_audio_stage(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        layout: &Layout,
-        view: &MediaView<'_>,
-    ) {
-        let s = layout.scale;
-        let tokens = view.tokens;
-        let med = layout.audio_medallion;
-        let radius = (22.0 * s).round();
-
-        canvas.drop_shadow(
-            med,
-            radius,
-            (22.0 * s).round(),
-            (8.0 * s).round(),
-            if tokens.dark {
-                0x60_000000
-            } else {
-                0x26_000000
-            },
-        );
-        let top_col = if tokens.dark {
-            mix_argb(0xFF_26262C, tokens.blue, 0.24)
+    fn paint_song(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
+        let (s, tokens) = (layout.scale, view.tokens);
+        let snap = |dip: f32| (dip * s).round();
+        let place = layout.cover;
+        // As the cover is, which not always is a square.
+        let at = view.cover.map_or(place, |cover| {
+            let (w, h) = (cover.art.width as f32, cover.art.height as f32);
+            let by = place.width / w.max(h).max(1.0);
+            let (w, h) = ((w * by).round(), (h * by).round());
+            RectF::new(
+                (place.center_x() - w * 0.5).round(),
+                (place.bottom() - h).round(),
+                w,
+                h,
+            )
+        });
+        let radius = snap(14.0).min(at.height * 0.2);
+        let shade = with_alpha(0xFF_000000, if tokens.dark { 0.42 } else { 0.22 });
+        canvas.drop_shadow(at, radius, snap(30.0), snap(10.0), shade);
+        if let Some(cover) = view.cover {
+            canvas.blit_bitmap_rounded(&cover.art, at, radius, 1.0);
+            let (light, low) = if tokens.dark { (0x24_FFFFFF, 0x0E_FFFFFF) } else { (0x30_FFFFFF, 0x14_000000) };
+            canvas.stroke_rounded_rect_specular(at, radius, light, low);
         } else {
-            mix_argb(0xFF_FFFFFF, tokens.blue, 0.12)
-        };
-        let bot_col = if tokens.dark {
-            0xFF_1B1B20
-        } else {
-            0xFF_E6E8EE
-        };
-        canvas.fill_rounded_gradient(med, radius, top_col, bot_col);
-        canvas.stroke_rounded_rect_specular(
-            med,
-            radius,
-            if tokens.dark {
-                0x3C_FFFFFF
+            let (top, bottom) = if tokens.dark {
+                (mix_argb(0xFF_3A3A42, tokens.blue, 0.34), mix_argb(0xFF_202026, tokens.blue, 0.14))
             } else {
-                0x90_FFFFFF
-            },
-            if tokens.dark {
-                0x16_FFFFFF
-            } else {
-                0x22_000000
-            },
-        );
-
-        // Stylized music note glyph inside medallion.
-        draw_music_emblem(
-            canvas,
-            med.center_x(),
-            med.center_y(),
-            med.width * 0.26,
-            tokens.blue,
-        );
+                (mix_argb(0xFF_FFFFFF, tokens.blue, 0.10), mix_argb(0xFF_E2E4EC, tokens.blue, 0.16))
+            };
+            canvas.fill_rounded_gradient(at, radius, top, bottom);
+            let ink = if tokens.dark { 0xD8_FFFFFF } else { with_alpha(tokens.blue, 0.86) };
+            Sign::Note.draw(canvas, (at.center_x(), at.center_y()), (at.width * 0.42).round(), ink);
+        }
 
         let meta = layout.audio_meta_rect;
-        let title_r = RectF::new(meta.x, meta.y, meta.width, (26.0 * s).round());
-        self.text.draw_text_centered(
-            canvas,
-            view.title,
-            title_r,
-            FontFace::Semibold,
-            (Typography::PAGE_TITLE * s).round(),
-            tokens.primary,
-        );
-        if let Some(sub) = view.audio_artist_album {
-            let sub_r = RectF::new(
-                meta.x,
-                title_r.bottom() + (4.0 * s).round(),
-                meta.width,
-                (20.0 * s).round(),
-            );
-            self.text.draw_text_centered(
-                canvas,
-                sub,
-                sub_r,
-                FontFace::Regular,
-                (Typography::BODY * s).round(),
-                tokens.secondary,
-            );
+        let mut y = meta.y;
+        let mut line = |canvas: &mut Canvas<'_>, words: &str, face, dip: f32, high: f32, ink| {
+            let rect = RectF::new(meta.x, y, meta.width, snap(high));
+            self.text.draw_text_centered(canvas, words, rect, face, snap(dip), ink);
+            y += snap(high);
+        };
+        line(canvas, view.title, FontFace::Semibold, Typography::PAGE_TITLE, 26.0, tokens.primary);
+        if let Some(words) = view.audio_artist_album {
+            let ink = with_alpha(tokens.primary, 0.7);
+            line(canvas, words, FontFace::Regular, Typography::BODY, 20.0, ink);
         }
-        if let Some(badge) = view.audio_codec_badge {
-            let badge_r = RectF::new(
-                meta.x,
-                title_r.bottom() + (26.0 * s).round(),
-                meta.width,
-                (18.0 * s).round(),
-            );
-            self.text.draw_text_centered(
-                canvas,
-                badge,
-                badge_r,
-                FontFace::Regular,
-                (Typography::FOOTNOTE * s).round(),
-                tokens.muted,
-            );
+        if let Some(words) = view.audio_codec_badge {
+            line(canvas, words, FontFace::Regular, Typography::MICRO, 18.0, tokens.muted);
         }
     }
 
-    fn paint_top_bar(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        layout: &Layout,
-        view: &MediaView<'_>,
-        alpha: f32,
-    ) {
+    /// The title and the Marbles.
+    fn paint_top(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
+        // Over what does not play, the title stays unless it fills the display.
+        let stays = !view.hides() || (view.still.is_some() && !view.full_screen);
+        let shown = if stays { 1.0 } else { view.there.controls };
+        let bounds = top_bar_bounds(layout);
+        let mut before = std::mem::take(&mut self.before);
+        faded(canvas, bounds, shown, &mut before, |canvas| self.paint_title(canvas, layout, view));
+        self.before = before;
+    }
+
+    fn paint_title(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
         let s = layout.scale;
-        let over_words = view.full_screen && view.still.is_some_and(StillView::is_words);
-        let cinema = (view.has_video && view.has_media) || view.is_on_black();
-        let dark_surface = cinema || view.tokens.dark;
-
-        if over_words {
-            let paper = if view.tokens.dark {
-                0xFF_18181B
-            } else {
-                0xFF_F5F5F7
-            };
-            canvas.fill_rect(layout.top_bar, with_alpha(paper, 0.94 * alpha));
+        let bar = top_bar_bounds(layout);
+        if view.full_screen && view.still.is_some_and(StillView::is_words) {
+            let paper = if view.tokens.dark { 0xF0_18181B } else { 0xF0_F5F5F7 };
+            canvas.fill_rect(layout.top_bar, paper);
+        } else if view.is_film() || view.is_on_black() {
+            // The title is read on it, whatever the film is there: darkest at the top and gone at
+            // the bottom. Row by row, for a gradient of the canvas keeps the top's alpha.
+            let rows = bar.height.ceil() as i32;
+            for row in 0..rows {
+                // Held where the title is, then let go: it is read over a white film too.
+                let down = (row as f32 + 0.5) / rows as f32;
+                let line = RectF::new(bar.x, bar.y + row as f32, bar.width, 1.0);
+                canvas.fill_rect(line, with_alpha(0xFF_000000, 0.6 * (1.0 - down * down)));
+            }
         }
-
-        if cinema {
-            canvas.fill_rounded_gradient(
-                layout.top_bar,
-                0.0,
-                with_alpha(0xFF_0A0A0C, 0.72 * alpha),
-                with_alpha(0xFF_0A0A0C, 0.0),
-            );
-        }
-
         if !view.full_screen {
             draw_traffic_lights(
                 canvas,
@@ -552,1601 +493,830 @@ impl MediaScene {
                 &mut self.lights_cache,
             );
         }
-
-        let title_col = if dark_surface {
-            with_alpha(0xFF_FFFFFF, 0.94 * alpha)
-        } else {
-            with_alpha(view.tokens.primary, alpha)
+        let inks = Inks::of(view.is_dark(), view.tokens);
+        let title = layout.title_rect;
+        let size = (Typography::BODY * s).round();
+        let Some(caption) = view.subtitle_caption else {
+            let face = FontFace::Semibold;
+            self.text.draw_text_centered(canvas, view.title, title, face, size, inks.main);
+            return;
         };
-        let sub_col = if dark_surface {
-            with_alpha(0xFF_D0D0D6, 0.74 * alpha)
-        } else {
-            with_alpha(view.tokens.secondary, alpha)
-        };
-
-        if let Some(caption) = view.subtitle_caption {
-            let t_rect = RectF::new(
-                layout.title_rect.x,
-                layout.title_rect.y + (4.0 * s).round(),
-                layout.title_rect.width,
-                (20.0 * s).round(),
-            );
-            let c_rect = RectF::new(
-                layout.title_rect.x,
-                t_rect.bottom(),
-                layout.title_rect.width,
-                (16.0 * s).round(),
-            );
-            self.text.draw_text_centered(
-                canvas,
-                view.title,
-                t_rect,
-                FontFace::Semibold,
-                (Typography::BODY * s).round(),
-                title_col,
-            );
-            self.text.draw_text_centered(
-                canvas,
-                caption,
-                c_rect,
-                FontFace::Regular,
-                (Typography::FOOTNOTE * s).round(),
-                sub_col,
-            );
-        } else {
-            self.text.draw_text_centered(
-                canvas,
-                view.title,
-                layout.title_rect,
-                FontFace::Semibold,
-                (Typography::BODY * s).round(),
-                title_col,
-            );
-        }
-
-        for ctrl in [
-            Control::PlaylistToggle,
-            Control::TopSubtitlesMenu,
-            Control::TopOptionsMenu,
-        ] {
-            if let Some(entry) = layout.rect_of(ctrl) {
-                let selected = (ctrl == Control::PlaylistToggle && view.playlist_progress > 0.5)
-                    || (ctrl == Control::TopSubtitlesMenu && view.subtitles_active);
-                self.paint_icon_button(
-                    canvas,
-                    entry.rect,
-                    ctrl,
-                    entry.enabled,
-                    selected,
-                    dark_surface,
-                    alpha,
-                    layout.scale,
-                    view,
-                );
-            }
-        }
+        let name = RectF::new(title.x, title.y + (4.0 * s).round(), title.width, (20.0 * s).round());
+        let under = RectF::new(title.x, name.bottom(), title.width, (16.0 * s).round());
+        self.text.draw_text_centered(canvas, view.title, name, FontFace::Semibold, size, inks.main);
+        let size = (Typography::FOOTNOTE * s).round();
+        self.text.draw_text_centered(canvas, caption, under, FontFace::Regular, size, inks.soft);
     }
 
-    /// The controls of what does not play.
-    fn paint_still_hud(
+    /// Draws a piece of glass, unless the display's card does, and what lies on it.
+    fn paint_plate(
         &mut self,
         canvas: &mut Canvas<'_>,
         layout: &Layout,
         view: &MediaView<'_>,
-        alpha: f32,
+        plate: &Plate,
     ) {
-        let s = layout.scale;
-        let cap = layout.hud_capsule;
-        let dark_surface = view.tokens.dark || view.is_on_black();
-        paint_capsule(canvas, cap, cap.height * 0.5, dark_surface, alpha, s);
-        for ctrl in [
-            Control::Previous,
-            Control::ZoomOut,
-            Control::ZoomLevel,
-            Control::ZoomIn,
-            Control::PlayPause,
-            Control::Next,
-            Control::Fullscreen,
-        ] {
-            if let Some(entry) = layout.rect_of(ctrl) {
-                self.paint_icon_button(
-                    canvas,
-                    entry.rect,
-                    ctrl,
-                    entry.enabled,
-                    false,
-                    dark_surface,
-                    alpha,
-                    s,
-                    view,
-                );
+        let bounds = plate_bounds(plate.rect, layout.scale);
+        if !canvas.is_visible(bounds) {
+            return;
+        }
+        let mut before = std::mem::take(&mut self.before);
+        faded(canvas, bounds, plate.shown, &mut before, |canvas| {
+            self.paint_glass(canvas, layout.scale, view, plate);
+            match plate.of {
+                Of::Controls(i) => self.paint_slab(canvas, layout, view, &layout.slabs[i]),
+                Of::List => self.paint_list(canvas, layout, view),
+                Of::Preview => self.paint_preview(canvas, layout.scale, view, plate.rect),
+                Of::Message => self.paint_message(canvas, layout.scale, view, plate.rect),
+            }
+        });
+        self.before = before;
+    }
+
+    fn paint_glass(&mut self, canvas: &mut Canvas<'_>, s: f32, view: &MediaView<'_>, plate: &Plate) {
+        let Plate { of, rect, radius, .. } = *plate;
+        let tokens = view.tokens;
+        match view.glass() {
+            Glass::Card => {}
+            Glass::Window => {
+                let at = self.panes.iter().position(|(pane, _)| *pane == of).unwrap_or_else(|| {
+                    self.panes.push((of, GlassPane::default()));
+                    self.panes.len() - 1
+                });
+                // Words go by under it, which have to be no more than colours there.
+                let blur = Some(view.glass.blur_radius.unwrap_or(1.2).max(2.6));
+                let shade = with_alpha(0xFF_000000, if tokens.dark { 0.34 } else { 0.15 });
+                let look = PaneLook {
+                    radius,
+                    scale: s,
+                    glass: GlassProfile { blur_radius: blur, ..view.glass },
+                    tint: tokens.glass_tint,
+                    shadows: (shade, tokens.panel_shadow),
+                    rim: (tokens.panel_rim, tokens.panel_rim_low),
+                };
+                self.panes[at].1.draw(canvas, rect, look);
+            }
+            Glass::Nobody => {
+                let dark = view.is_dark();
+                let shade = with_alpha(0xFF_000000, if dark { 0.40 } else { 0.16 });
+                canvas.drop_shadow(rect, radius, (20.0 * s).round(), (6.0 * s).round(), shade);
+                let (top, bottom, light, low) = if dark {
+                    (0xC8_26262B, 0xD2_1B1B20, 0x34_FFFFFF, 0x14_FFFFFF)
+                } else {
+                    (0xDB_FFFFFF, 0xE4_F0F0F4, 0xD8_FFFFFF, 0x1E_000000)
+                };
+                canvas.fill_rounded_gradient(rect, radius, top, bottom);
+                canvas.stroke_rounded_rect_specular(rect, radius, light, low);
             }
         }
     }
 
-    fn paint_transport_hud(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        layout: &Layout,
-        view: &MediaView<'_>,
-        alpha: f32,
-    ) {
-        let s = layout.scale;
-        let cap = layout.hud_capsule;
-        let radius = (18.0 * s).round();
-        let cinema = view.has_video;
-        let dark_surface = cinema || view.tokens.dark;
-
-        paint_capsule(canvas, cap, radius, dark_surface, alpha, s);
-
-        // 1. Seekbar track, chapter ticks, accent progress, and spring-swelling knob.
-        let frac = match view.duration_us {
-            Some(dur) if dur > 0 => (view.position_us as f64 / dur as f64).clamp(0.0, 1.0) as f32,
-            _ => 0.0,
-        };
-        let track = layout.seek_track;
-        let track_r = track.height * 0.5;
-        let track_bg = if dark_surface {
-            with_alpha(0xFF_FFFFFF, 0.22 * alpha)
-        } else {
-            with_alpha(0xFF_000000, 0.14 * alpha)
-        };
-        canvas.fill_rounded_rect(track, track_r, track_bg);
-
-        let filled_w = (track.width * frac).max(0.0);
-        if filled_w >= 1.0 {
-            canvas.fill_rounded_rect(
-                RectF::new(track.x, track.y, filled_w.max(track.height), track.height),
-                track_r,
-                with_alpha(view.tokens.blue, alpha),
+    /// The controls on `slab`.
+    fn paint_slab(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>, slab: &Slab) {
+        let inks = Inks::of(view.is_dark(), view.tokens);
+        for entry in &layout.controls {
+            let (x, y) = (entry.rect.center_x(), entry.rect.center_y());
+            let is_of_list = matches!(
+                entry.control,
+                Control::PlaylistRow(_)
+                    | Control::PlaylistAdd
+                    | Control::PlaylistRepeat
+                    | Control::PlaylistShuffle
             );
-        }
-
-        // Chapter notch markers along the seekbar.
-        if let Some(dur) = view.duration_us
-            && dur > 0
-        {
-            for chapter in view.chapters {
-                if chapter.start_us <= 0 || chapter.start_us >= dur {
-                    continue;
+            if is_of_list || !slab.rect.contains(x, y) {
+                continue;
+            }
+            match entry.control {
+                Control::SeekBar => self.paint_timeline(canvas, layout, view, &inks),
+                Control::VolumeSlider => {
+                    let part = if view.muted { 0.0 } else { view.volume.as_f32() };
+                    let look = Slide { part, grown: view.vol_knob_scale, dimmed: false };
+                    paint_slider(canvas, layout.volume_track, look, &inks, layout.scale);
+                    paint_slider_focus(canvas, layout.volume_hit, view, entry.control, &inks, layout.scale);
                 }
-                let cf = (chapter.start_us as f64 / dur as f64).clamp(0.0, 1.0) as f32;
-                let cx = (track.x + track.width * cf).round();
-                canvas.fill_rect(
-                    RectF::new(
-                        cx,
-                        track.y - (1.0 * s),
-                        (1.5 * s).max(1.0),
-                        track.height + (2.0 * s),
-                    ),
-                    with_alpha(0xFF_FFFFFF, 0.65 * alpha),
-                );
+                Control::StillBar => {
+                    let part = view.still.map_or(0.0, StillView::bar);
+                    let look = Slide { part, grown: view.still_knob_scale, dimmed: false };
+                    paint_slider(canvas, layout.still_track, look, &inks, layout.scale);
+                    paint_slider_focus(canvas, entry.rect, view, entry.control, &inks, layout.scale);
+                }
+                _ => self.paint_button(canvas, layout.scale, view, entry, Some(slab), &inks),
             }
         }
-
-        // Liquid knob swells smoothly with hover/drag spring.
-        let knob_r = ((5.0 + 3.0 * view.seek_knob_scale.clamp(0.0, 1.2)) * s).round();
-        let knob_cx = track.x + filled_w;
-        let knob_cy = track.center_y();
-        canvas.fill_circle(
-            knob_cx,
-            knob_cy + (1.0 * s),
-            knob_r,
-            with_alpha(0xFF_000000, 0.26 * alpha),
-        );
-        canvas.fill_circle(knob_cx, knob_cy, knob_r, with_alpha(0xFF_FFFFFF, alpha));
-        if view.focused == Some(Control::SeekBar) {
-            canvas.focus_ring(layout.seek_hit, (6.0 * s).round(), view.tokens.blue, s);
-        }
-
-        // Elapsed and total duration labels.
-        let time_col = if dark_surface {
-            with_alpha(0xFF_E6E6EC, 0.88 * alpha)
-        } else {
-            with_alpha(view.tokens.secondary, alpha)
-        };
-        let elapsed_str = format_time_us(view.position_us);
-        let total_str = format_time_us(view.duration_us.unwrap_or(0));
-        self.text.draw_tabular(
-            canvas,
-            &elapsed_str,
-            layout.time_elapsed_rect,
-            FontFace::Regular,
-            (Typography::FOOTNOTE * s).round(),
-            time_col,
-            0.0,
-        );
-        self.text.draw_tabular(
-            canvas,
-            &total_str,
-            layout.time_total_rect,
-            FontFace::Regular,
-            (Typography::FOOTNOTE * s).round(),
-            time_col,
-            1.0,
-        );
-
-        // 2. Volume slider.
-        let vol_frac = if view.muted {
-            0.0
-        } else {
-            view.volume.as_f32()
-        };
-        let vtrack = layout.volume_track;
-        let v_r = vtrack.height * 0.5;
-        canvas.fill_rounded_rect(vtrack, v_r, track_bg);
-        let vfill_w = (vtrack.width * vol_frac).max(0.0);
-        if vfill_w >= 1.0 {
-            canvas.fill_rounded_rect(
-                RectF::new(
-                    vtrack.x,
-                    vtrack.y,
-                    vfill_w.max(vtrack.height),
-                    vtrack.height,
-                ),
-                v_r,
-                with_alpha(
-                    if dark_surface {
-                        0xFF_FFFFFF
-                    } else {
-                        view.tokens.blue
-                    },
-                    alpha,
-                ),
-            );
-        }
-        let vknob_r = ((4.5 + 2.0 * view.vol_knob_scale.clamp(0.0, 1.2)) * s).round();
-        canvas.fill_circle(
-            vtrack.x + vfill_w,
-            vtrack.center_y(),
-            vknob_r,
-            with_alpha(0xFF_FFFFFF, alpha),
-        );
-        if view.focused == Some(Control::VolumeSlider) {
-            canvas.focus_ring(layout.volume_hit, (6.0 * s).round(), view.tokens.blue, s);
-        }
-
-        // 3. Transport & utility buttons.
-        for ctrl in [
-            Control::Mute,
-            Control::Previous,
-            Control::StepBack,
-            Control::PlayPause,
-            Control::StepForward,
-            Control::Next,
-            Control::SpeedMenu,
-            Control::SubtitlesMenu,
-            Control::Fullscreen,
-        ] {
-            if let Some(entry) = layout.rect_of(ctrl) {
-                let selected = (ctrl == Control::SubtitlesMenu && view.subtitles_active)
-                    || (ctrl == Control::Fullscreen && view.full_screen)
-                    || (ctrl == Control::SpeedMenu && !view.speed.is_normal());
-                self.paint_icon_button(
-                    canvas,
-                    entry.rect,
-                    ctrl,
-                    entry.enabled,
-                    selected,
-                    dark_surface,
-                    alpha,
-                    s,
-                    view,
-                );
-            }
+        if slab.rect.contains(layout.still_text.center_x(), layout.still_text.center_y())
+            && let Some(still) = view.still
+        {
+            let shown = still.shown();
+            let words = match (shown.frame, shown.page) {
+                (Some((frame, of)), _) => fill(view.strings.frame_of, &[&frame, &of]),
+                (None, Some((page, of))) => fill(view.strings.number_of, &[&page, &of]),
+                _ => return,
+            };
+            let size = (Typography::CAPTION * layout.scale).round();
+            let rect = layout.still_text;
+            self.text.draw_tabular(canvas, &words, rect, FontFace::Regular, size, inks.main, 0.5);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_icon_button(
+    fn paint_timeline(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>, inks: &Inks) {
+        let s = layout.scale;
+        let long = view.duration_us.unwrap_or(0).max(0);
+        let part = if long > 0 {
+            (view.position_us as f64 / long as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let rail = layout.seek_track;
+        let look = Slide { part, grown: view.seek_knob_scale, dimmed: long == 0 };
+        paint_rail(canvas, rail, part, inks);
+        // Where a chapter begins the rail is cut.
+        for chapter in view.chapters.iter().filter(|c| c.start_us > 0 && c.start_us < long) {
+            let x = rail.x + rail.width * (chapter.start_us as f64 / long as f64) as f32;
+            let wide = (2.0 * s).round();
+            let cut = RectF::new((x - wide * 0.5).round(), rail.y, wide, rail.height);
+            canvas.fill_rect(cut, if view.is_dark() { 0x99_000000 } else { 0xCC_FFFFFF });
+        }
+        paint_knob(canvas, rail, look, s);
+        paint_slider_focus(canvas, layout.seek_hit, view, Control::SeekBar, inks, s);
+
+        let size = (Typography::FOOTNOTE * s).round();
+        let face = FontFace::Medium;
+        let gone = format_time_us(view.position_us);
+        let place = layout.time_elapsed_rect;
+        self.text.draw_tabular(canvas, &gone, place, face, size, inks.main, 0.0);
+        if long > 0 {
+            let left = format!("\u{2212}{}", format_time_us(long - view.position_us));
+            let place = layout.time_total_rect;
+            self.text.draw_tabular(canvas, &left, place, face, size, inks.main, 1.0);
+        }
+    }
+
+    /// A button with its sign, and the light on it while the pointer is there.
+    fn paint_button(
         &mut self,
         canvas: &mut Canvas<'_>,
-        rect: RectF,
-        ctrl: Control,
-        enabled: bool,
-        selected: bool,
-        dark_surface: bool,
-        hud_alpha: f32,
         s: f32,
         view: &MediaView<'_>,
+        entry: &ControlRect,
+        slab: Option<&Slab>,
+        inks: &Inks,
     ) {
-        let hovered = enabled && view.hovered == Some(ctrl);
-        let pressed = enabled && view.pressed == Some(ctrl);
-        let focused = enabled && view.focused == Some(ctrl);
-        let radius = if ctrl == Control::PlayPause {
-            rect.height * 0.5
-        } else {
-            (CornerRadius::ROW_PILL * s).round()
-        };
-
-        let bg = if ctrl == Control::PlayPause {
-            if pressed {
-                with_alpha(darken_argb(view.tokens.blue, 0.16), hud_alpha)
-            } else if hovered {
-                with_alpha(view.tokens.blue_hover, hud_alpha)
-            } else {
-                with_alpha(view.tokens.blue, hud_alpha)
+        let (control, rect) = (entry.control, entry.rect);
+        let is = |other: Option<Control>| entry.enabled && other == Some(control);
+        // All of a round one, a pill in a capsule, and a circle elsewhere.
+        let (place, radius) = match slab {
+            Some(slab) if slab.button.is_some() => (slab.rect, slab.radius),
+            Some(slab) if rect.height >= slab.rect.height => {
+                let (x, y) = ((1.0 * s).round(), (4.0 * s).round());
+                let pill = RectF::new(rect.x + x, rect.y + y, rect.width - x * 2.0, rect.height - y * 2.0);
+                (pill, pill.height * 0.5)
             }
-        } else if pressed {
-            with_alpha(
-                if dark_surface {
-                    0xFF_FFFFFF
-                } else {
-                    0xFF_000000
-                },
-                (if dark_surface { 0.24 } else { 0.14 }) * hud_alpha,
-            )
-        } else if hovered {
-            with_alpha(
-                if dark_surface {
-                    0xFF_FFFFFF
-                } else {
-                    0xFF_000000
-                },
-                (if dark_surface { 0.15 } else { 0.08 }) * hud_alpha,
-            )
-        } else if selected {
-            with_alpha(view.tokens.blue, 0.24 * hud_alpha)
+            _ => (rect, rect.width.min(rect.height) * 0.5),
+        };
+        let light = if is(view.pressed) {
+            inks.held
+        } else if is(view.hovered) {
+            inks.lit
         } else {
             0
         };
-        if (bg >> 24) > 0 {
-            canvas.fill_rounded_rect(rect, radius, bg);
+        if light != 0 {
+            canvas.fill_rounded_rect(place, radius, light);
         }
-
-        let ink_alpha = if enabled { 1.0 } else { 0.34 } * hud_alpha;
-        let ink = if ctrl == Control::PlayPause {
-            with_alpha(0xFF_FFFFFF, ink_alpha)
-        } else if selected {
-            with_alpha(
-                if dark_surface {
-                    0xFF_7EC0FF
-                } else {
-                    view.tokens.blue
-                },
-                ink_alpha,
-            )
-        } else if dark_surface {
-            with_alpha(0xFF_FFFFFF, 0.92 * ink_alpha)
-        } else {
-            with_alpha(view.tokens.primary, ink_alpha)
+        let is_on = match control {
+            Control::SubtitlesMenu => view.subtitles_active,
+            Control::SpeedMenu => !view.speed.is_normal(),
+            Control::PlaylistToggle => view.there.list > 0.5,
+            Control::Shuffle | Control::PlaylistShuffle => view.shuffle,
+            Control::PlaylistRepeat => view.repeat != RepeatMode::Off,
+            _ => false,
         };
-
-        let cx = rect.center_x();
-        let cy = rect.center_y();
-        let r = (7.0 * s).round();
-
-        match ctrl {
+        let ink = if is_on { inks.on } else { inks.main };
+        let ink = if entry.enabled { ink } else { with_alpha(ink, 0.34) };
+        let words = |scene: &mut Self, canvas: &mut Canvas<'_>, words: &str, rect: RectF, dip: f32| {
+            let size = (dip * s * 2.0).round() * 0.5;
+            scene.text.draw_text_centered(canvas, words, rect, FontFace::Semibold, size, ink);
+        };
+        let middle = (rect.center_x(), rect.center_y());
+        let sign = |canvas: &mut Canvas<'_>, sign: Sign, side: f32| {
+            sign.draw(canvas, middle, (side * s).round(), ink);
+        };
+        let high = rect.height / s;
+        let is_still = view.still.is_some();
+        match control {
             Control::PlayPause => {
                 let plays = view.still.map_or_else(
                     || matches!(view.state, PlaybackState::Playing),
                     |still| still.shown().plays,
                 );
-                if plays {
-                    draw_pause_bars(canvas, cx, cy, (6.5 * s).round(), ink);
+                let side = if high > 60.0 {
+                    32.0
+                } else if high > 40.0 {
+                    23.0
                 } else {
-                    draw_play_triangle(canvas, cx + (1.5 * s), cy, (7.5 * s).round(), ink);
-                }
+                    14.0
+                };
+                sign(canvas, if plays { Sign::Pause } else { Sign::Play }, side);
             }
-            Control::Previous => draw_skip_icon(canvas, cx, cy, r, false, ink),
-            Control::Next => draw_skip_icon(canvas, cx, cy, r, true, ink),
-            Control::StepBack => draw_step_icon(canvas, cx, cy, r, false, ink),
-            Control::StepForward => draw_step_icon(canvas, cx, cy, r, true, ink),
-            Control::Mute => draw_volume_icon(
-                canvas,
-                cx,
-                cy,
-                r,
-                view.muted || view.volume.as_f32() < 0.01,
-                ink,
-            ),
-            Control::SpeedMenu => {
-                let label = format_speed(view.speed);
-                self.text.draw_text_centered(
-                    canvas,
-                    &label,
-                    rect,
-                    FontFace::Semibold,
-                    (Typography::FOOTNOTE * s).round(),
-                    ink,
-                );
+            Control::Previous | Control::Next if is_still => {
+                let back = control == Control::Previous;
+                let side = if slab.is_some_and(|slab| slab.button.is_some()) { 19.0 } else { 15.0 };
+                sign(canvas, if back { Sign::PageBack } else { Sign::PageOn }, side);
             }
-            Control::SubtitlesMenu | Control::TopSubtitlesMenu => {
-                draw_subtitles_icon(canvas, cx, cy, r, ink);
+            Control::Previous => sign(canvas, Sign::Previous, 21.0),
+            Control::Next => sign(canvas, Sign::Next, 21.0),
+            Control::BackTen | Control::ForwardTen => {
+                let back = control == Control::BackTen;
+                sign(canvas, if back { Sign::Back } else { Sign::Forward }, 29.0);
+                let inside = RectF::new(rect.x, rect.y + (1.0 * s).round(), rect.width, rect.height);
+                words(self, canvas, "10", inside, 9.5);
             }
-            Control::Fullscreen => draw_fullscreen_icon(canvas, cx, cy, r, view.full_screen, ink),
-            Control::PlaylistToggle => draw_playlist_icon(canvas, cx, cy, r, ink),
-            Control::TopOptionsMenu => draw_more_dots_icon(canvas, cx, cy, (1.8 * s).max(1.5), ink),
-            Control::PlaylistRepeat => draw_repeat_icon(
-                canvas,
-                cx,
-                cy,
-                (6.0 * s).round(),
-                view.repeat == RepeatMode::One,
-                ink,
-            ),
-            Control::PlaylistShuffle => draw_shuffle_icon(canvas, cx, cy, (6.0 * s).round(), ink),
-            Control::PlaylistAdd | Control::ZoomIn => {
-                draw_plus_icon(canvas, cx, cy, (5.5 * s).round(), ink);
+            Control::Mute => {
+                let is_silent = view.muted || view.volume.as_f32() < 0.01;
+                let loud = Sign::Volume(view.volume.as_f32());
+                sign(canvas, if is_silent { Sign::Muted } else { loud }, 18.0);
             }
-            Control::ZoomOut => draw_minus_icon(canvas, cx, cy, (5.5 * s).round(), ink),
+            Control::SpeedMenu if is_on => words(self, canvas, &format_speed(view.speed), rect, 11.0),
+            Control::SpeedMenu => sign(canvas, Sign::Speed, 17.0),
+            Control::SubtitlesMenu => sign(canvas, Sign::Subtitles, 18.0),
+            Control::Fullscreen => {
+                sign(canvas, if view.full_screen { Sign::Shrink } else { Sign::Enlarge }, 15.0);
+            }
+            Control::PlaylistToggle => sign(canvas, Sign::List, 17.0),
+            Control::OptionsMenu => sign(canvas, Sign::More, 17.0),
+            Control::Shuffle => sign(canvas, Sign::Shuffle, 18.0),
+            Control::PlaylistShuffle => sign(canvas, Sign::Shuffle, 16.0),
+            Control::PlaylistRepeat => {
+                let one = view.repeat == RepeatMode::One;
+                sign(canvas, if one { Sign::RepeatOne } else { Sign::Repeat }, 16.0);
+            }
+            Control::PlaylistAdd => sign(canvas, Sign::Plus, 15.0),
+            // Of words, the letters are made larger or smaller.
+            Control::ZoomOut if view.still.is_some_and(StillView::is_words) => {
+                words(self, canvas, "A", rect, 11.0);
+            }
+            Control::ZoomIn if view.still.is_some_and(StillView::is_words) => {
+                words(self, canvas, "A", rect, 17.0);
+            }
+            Control::ZoomOut => sign(canvas, Sign::Minus, 15.0),
+            Control::ZoomIn => sign(canvas, Sign::Plus, 15.0),
+            Control::ZoomMenu => sign(canvas, Sign::Magnifier, 16.0),
             Control::ZoomLevel => {
                 let percent = view.still.map_or(100, |still| still.shown().percent);
-                self.text.draw_text_centered(
-                    canvas,
-                    &format!("{percent}%"),
-                    rect,
-                    FontFace::Semibold,
-                    (Typography::CAPTION * s).round(),
-                    ink,
-                );
+                words(self, canvas, &format!("{percent}%"), rect, Typography::CAPTION);
             }
-            _ => {}
+            Control::OpenFile
+            | Control::SeekBar
+            | Control::VolumeSlider
+            | Control::StillBar
+            | Control::PlaylistRow(_) => {}
         }
-
-        if focused {
-            canvas.focus_ring(rect, radius, view.tokens.blue, s);
+        if is(view.focused) {
+            canvas.focus_ring(place, radius, inks.focus, s);
         }
     }
 
-    fn paint_scrub_popover(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        layout: &Layout,
-        view: &MediaView<'_>,
-        fraction: f64,
-        alpha: f32,
-    ) {
-        let s = layout.scale;
-        let (tw, th) = if view.has_video {
-            view.scrub_thumbnail_size
-        } else {
-            (0, 0)
+    /// What is on the preview over the timeline: a picture of the film, the time and the chapter.
+    fn paint_preview(&mut self, canvas: &mut Canvas<'_>, s: f32, view: &MediaView<'_>, at: RectF) {
+        let Some(scrub) = view.scrub.as_ref() else {
+            return;
         };
-        let pop = layout.scrub_popover_rect(
-            fraction,
-            view.has_video,
-            tw,
-            th,
-            view.scrub_chapter_title.is_some(),
-        );
-        let dark_surface = view.has_video || view.tokens.dark;
-        let radius = if view.has_video {
-            (CornerRadius::CARD * s).round()
-        } else {
-            (pop.height * 0.5).min((CornerRadius::CARD * s).round())
-        };
-
-        canvas.drop_shadow(
-            pop,
-            radius,
-            (16.0 * s).round(),
-            (6.0 * s).round(),
-            with_alpha(
-                0xFF_000000,
-                (if dark_surface { 0.45 } else { 0.16 }) * alpha,
-            ),
-        );
-        let fill = if dark_surface {
-            with_alpha(0xFF_18181C, 0.94 * alpha)
-        } else {
-            with_alpha(0xFF_FFFFFF, 0.94 * alpha)
-        };
-        canvas.fill_rounded_rect(pop, radius, fill);
-        canvas.stroke_rounded_rect_specular(
-            pop,
-            radius,
-            with_alpha(
-                0xFF_FFFFFF,
-                (if dark_surface { 0.28 } else { 0.90 }) * alpha,
-            ),
-            with_alpha(
-                if dark_surface {
-                    0xFF_FFFFFF
-                } else {
-                    0xFF_000000
-                },
-                (if dark_surface { 0.08 } else { 0.12 }) * alpha,
-            ),
-        );
-
-        let ts_color = if dark_surface {
-            with_alpha(0xFF_FFFFFF, 0.94 * alpha)
-        } else {
-            with_alpha(view.tokens.primary, alpha)
-        };
-        let ch_color = if dark_surface {
-            with_alpha(0xFF_C4C4CC, 0.85 * alpha)
-        } else {
-            with_alpha(view.tokens.secondary, alpha)
-        };
-        let ts = format_time_us(view.scrub_hover_pts_us);
-
-        if view.has_video {
-            let pad = (6.0 * s).round();
-            let label_h = if view.scrub_chapter_title.is_some() {
-                (36.0 * s).round()
-            } else {
-                (22.0 * s).round()
-            };
-            let img_h = (pop.height - label_h - pad * 2.0).max(8.0);
-            let img_w = if tw > 0 {
-                tw as f32
-            } else {
-                (pop.width - pad * 2.0).max(8.0)
-            };
-            let img_rect = RectF::new(
-                (pop.x + (pop.width - img_w) * 0.5).round(),
-                pop.y + pad,
-                img_w,
-                img_h,
-            );
-            let img_radius = (6.0 * s).round();
-            if let Some(thumb) = view.scrub_thumbnail {
-                blit_thumbnail_into_canvas(canvas, thumb, img_rect, img_radius, alpha);
-            } else {
-                canvas.fill_rounded_rect(img_rect, img_radius, with_alpha(0xFF_28282E, alpha));
+        let snap = |dip: f32| (dip * s).round();
+        let inks = Inks::of(view.is_dark(), view.tokens);
+        let pad = snap(6.0);
+        let label = snap(if scrub.chapter.is_some() { 36.0 } else { 22.0 });
+        let mut y = at.y + ((at.height - label) * 0.5).round() + snap(2.0);
+        if view.is_film() {
+            let high = (at.height - label - pad * 2.0).max(8.0);
+            let wide = if scrub.size.0 > 0 { scrub.size.0 as f32 } else { at.width - pad * 2.0 };
+            let x = (at.x + (at.width - wide) * 0.5).round();
+            let picture = RectF::new(x, at.y + pad, wide.max(8.0), high);
+            let round = snap(9.0);
+            match scrub.picture {
+                Some(thumb) => blit_thumbnail(canvas, thumb, picture, round),
+                None => canvas.fill_rounded_rect(picture, round, inks.lit),
             }
-
-            let ts_rect = RectF::new(
-                pop.x + pad,
-                img_rect.bottom() + (3.0 * s).round(),
-                pop.width - pad * 2.0,
-                (16.0 * s).round(),
-            );
-            self.text.draw_tabular(
-                canvas,
-                &ts,
-                ts_rect,
-                FontFace::Regular,
-                (Typography::FOOTNOTE * s).round(),
-                ts_color,
-                0.5,
-            );
-            if let Some(ch) = view.scrub_chapter_title {
-                let ch_rect = RectF::new(
-                    pop.x + pad,
-                    ts_rect.bottom(),
-                    pop.width - pad * 2.0,
-                    (15.0 * s).round(),
-                );
-                self.text.draw_text_centered(
-                    canvas,
-                    ch,
-                    ch_rect,
-                    FontFace::Regular,
-                    (Typography::MICRO * s).round(),
-                    ch_color,
-                );
-            }
-        } else {
-            let pad_x = (8.0 * s).round();
-            let pad_y = (5.0 * s).round();
-            let inner_w = (pop.width - pad_x * 2.0).max(16.0);
-            if let Some(ch) = view.scrub_chapter_title {
-                let ts_rect = RectF::new(pop.x + pad_x, pop.y + pad_y, inner_w, (16.0 * s).round());
-                let ch_rect =
-                    RectF::new(pop.x + pad_x, ts_rect.bottom(), inner_w, (15.0 * s).round());
-                self.text.draw_tabular(
-                    canvas,
-                    &ts,
-                    ts_rect,
-                    FontFace::Regular,
-                    (Typography::FOOTNOTE * s).round(),
-                    ts_color,
-                    0.5,
-                );
-                self.text.draw_text_centered(
-                    canvas,
-                    ch,
-                    ch_rect,
-                    FontFace::Regular,
-                    (Typography::MICRO * s).round(),
-                    ch_color,
-                );
-            } else {
-                let ts_rect = RectF::new(pop.x + pad_x, pop.y, inner_w, pop.height);
-                self.text.draw_tabular(
-                    canvas,
-                    &ts,
-                    ts_rect,
-                    FontFace::Regular,
-                    (Typography::FOOTNOTE * s).round(),
-                    ts_color,
-                    0.5,
-                );
-            }
+            y = picture.bottom() + snap(3.0);
+        } else if scrub.chapter.is_none() {
+            y = at.y + ((at.height - snap(16.0)) * 0.5).round();
+        }
+        let line = |y: f32, high: f32| RectF::new(at.x + pad, y, at.width - pad * 2.0, snap(high));
+        let size = snap(Typography::FOOTNOTE);
+        let time = format_time_us(scrub.pts_us);
+        self.text.draw_tabular(canvas, &time, line(y, 16.0), FontFace::Medium, size, inks.main, 0.5);
+        if let Some(chapter) = scrub.chapter {
+            let (rect, size) = (line(y + snap(16.0), 15.0), snap(Typography::MICRO));
+            self.text.draw_text_centered(canvas, chapter, rect, FontFace::Regular, size, inks.soft);
         }
     }
 
-    fn paint_playlist_drawer(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        layout: &Layout,
-        view: &MediaView<'_>,
-    ) {
+    fn paint_list(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &MediaView<'_>) {
         let s = layout.scale;
+        let snap = |dip: f32| (dip * s).round();
+        let inks = Inks::of(view.is_dark(), view.tokens);
         let drawer = layout.playlist_drawer;
-        let dark_surface = (view.has_video && view.has_media) || view.tokens.dark;
-        let bg = if dark_surface {
-            0xE6_1C1C20
-        } else {
-            0xEA_F5F5F7
-        };
-        canvas.fill_rect(drawer, bg);
-        canvas.fill_rect(
-            RectF::new(drawer.x, drawer.y, s.max(1.0), drawer.height),
-            if dark_surface {
-                0x24_FFFFFF
-            } else {
-                0x1A_000000
-            },
-        );
-
-        let header_h = (42.0 * s).round();
-        let header_title = RectF::new(
-            drawer.x + (14.0 * s).round(),
+        let head = RectF::new(
+            drawer.x + snap(18.0),
             drawer.y,
-            (drawer.width - (116.0 * s).round()).max(40.0),
-            header_h,
+            (drawer.width - snap(130.0)).max(40.0),
+            layout.playlist_list_rect.y - drawer.y,
         );
-        let primary = if dark_surface {
-            0xFF_FFFFFF
-        } else {
-            view.tokens.primary
-        };
-        let secondary = if dark_surface {
-            0xFF_B4B4BE
-        } else {
-            view.tokens.secondary
-        };
-        self.text.draw_text_in_rect(
-            canvas,
-            view.strings.menu_playlist,
-            header_title,
-            FontFace::Semibold,
-            (Typography::BODY * s).round(),
-            primary,
-        );
-
-        for ctrl in [
-            Control::PlaylistRepeat,
-            Control::PlaylistShuffle,
-            Control::PlaylistAdd,
-        ] {
-            if let Some(entry) = layout.rect_of(ctrl) {
-                let selected = (ctrl == Control::PlaylistRepeat && view.repeat != RepeatMode::Off)
-                    || (ctrl == Control::PlaylistShuffle && view.shuffle);
-                self.paint_icon_button(
-                    canvas,
-                    entry.rect,
-                    ctrl,
-                    entry.enabled,
-                    selected,
-                    dark_surface,
-                    1.0,
-                    s,
-                    view,
-                );
+        let (name, size) = (view.strings.menu_playlist, snap(Typography::BODY));
+        self.text.draw_text_in_rect(canvas, name, head, FontFace::Semibold, size, inks.main);
+        for control in [Control::PlaylistRepeat, Control::PlaylistShuffle, Control::PlaylistAdd] {
+            if let Some(entry) = layout.rect_of(control) {
+                self.paint_button(canvas, s, view, &entry, None, &inks);
             }
         }
 
-        let mut list_canvas = canvas.with_clip(ClipRect::from_rect_f(layout.playlist_list_rect));
+        let list = ClipRect::from_rect_f(layout.playlist_list_rect);
+        let mut canvas = canvas.with_clip(list);
+        // Its last row goes round the panel's corners with it.
+        let round = snap(PLAYLIST_RADIUS - 8.0);
         for (idx, title) in view.playlist_titles.iter().enumerate() {
-            let Some(entry) = layout.rect_of(Control::PlaylistRow(idx)) else {
+            let row = Control::PlaylistRow(idx);
+            let Some(entry) = layout.rect_of(row) else {
                 continue;
             };
-            let is_cur = view.playlist_current == Some(idx);
-            let hovered = view.hovered == Some(Control::PlaylistRow(idx));
-            let focused = view.focused == Some(Control::PlaylistRow(idx));
-            let row_r = (CornerRadius::ROW_PILL * s).round();
-
-            if is_cur {
-                list_canvas.fill_rounded_rect(
-                    entry.rect,
-                    row_r,
-                    with_alpha(view.tokens.blue, 0.24),
-                );
-            } else if hovered {
-                list_canvas.fill_rounded_rect(
-                    entry.rect,
-                    row_r,
-                    if dark_surface {
-                        0x16_FFFFFF
-                    } else {
-                        0x10_000000
-                    },
-                );
+            if !canvas.is_visible(entry.rect) {
+                continue;
             }
-
-            let text_rect = RectF::new(
-                entry.rect.x + (10.0 * s).round(),
+            let is_current = view.playlist_current == Some(idx);
+            let light = if view.pressed == Some(row) {
+                inks.held
+            } else if is_current {
+                with_alpha(view.tokens.blue, 0.85)
+            } else if view.hovered == Some(row) {
+                inks.lit
+            } else {
+                0
+            };
+            if light != 0 {
+                canvas.fill_rounded_rect(entry.rect, round, light);
+            }
+            let words = RectF::new(
+                entry.rect.x + snap(12.0),
                 entry.rect.y,
-                (entry.rect.width - (20.0 * s).round()).max(20.0),
+                (entry.rect.width - snap(24.0)).max(20.0),
                 entry.rect.height,
             );
-            self.text.draw_text_in_rect(
-                &mut list_canvas,
-                title,
-                text_rect,
-                if is_cur {
-                    FontFace::Semibold
-                } else {
-                    FontFace::Regular
-                },
-                (Typography::CAPTION * s).round(),
-                if is_cur { primary } else { secondary },
-            );
-            if focused {
-                list_canvas.focus_ring(entry.rect, row_r, view.tokens.blue, s);
+            let (face, ink) = if is_current {
+                (FontFace::Medium, 0xFF_FFFFFF)
+            } else {
+                (FontFace::Regular, inks.main)
+            };
+            let size = snap(Typography::CAPTION);
+            self.text.draw_text_in_rect(&mut canvas, title, words, face, size, ink);
+            if view.focused == Some(row) {
+                canvas.focus_ring(entry.rect, round, inks.focus, s);
             }
         }
     }
 
-    fn paint_status_banner(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        layout: &Layout,
-        view: &MediaView<'_>,
-        msg: &str,
-    ) {
-        let s = layout.scale;
-        let tw =
-            self.text
-                .measure_width(msg, FontFace::Semibold, (Typography::CAPTION * s).round());
-        let pad_x = (16.0 * s).round();
-        let pill_w = (tw + pad_x * 2.0).min((layout.stage_rect.width - (32.0 * s)).max(120.0));
-        let pill_h = (30.0 * s).round();
-        let pill = RectF::new(
-            ((layout.stage_rect.width - pill_w) * 0.5).round(),
-            layout.top_bar.bottom() + (10.0 * s).round(),
-            pill_w,
-            pill_h,
-        );
-        let r = pill_h * 0.5;
-        let is_err = matches!(view.state, PlaybackState::Error(_))
+    fn paint_message(&mut self, canvas: &mut Canvas<'_>, s: f32, view: &MediaView<'_>, at: RectF) {
+        let words = view.status_banner.unwrap_or_default();
+        let is_error = matches!(view.state, PlaybackState::Error(_))
             || view.still.is_some_and(|still| still.failure().is_some());
-        let fill = if is_err { 0xE6_8B1E24 } else { 0xD8_1C1C22 };
-        canvas.fill_rounded_rect(pill, r, fill);
-        canvas.stroke_rounded_rect_specular(pill, r, 0x36_FFFFFF, 0x14_FFFFFF);
-        self.text.draw_text_centered(
-            canvas,
-            msg,
-            pill,
-            FontFace::Semibold,
-            (Typography::CAPTION * s).round(),
-            0xFF_FFFFFF,
-        );
+        let mut ink = Inks::of(view.is_dark(), view.tokens).main;
+        if is_error {
+            canvas.fill_rounded_rect(at, at.height * 0.5, with_alpha(view.tokens.destructive, 0.82));
+            ink = 0xFF_FFFFFF;
+        }
+        let size = (Typography::CAPTION * s).round();
+        self.text.draw_text_centered(canvas, words, at, FontFace::Medium, size, ink);
     }
 }
 
-/// The shell of the floating controls.
-fn paint_capsule(
+/// How a slider is now.
+#[derive(Clone, Copy)]
+struct Slide {
+    part: f32,
+    /// How far its knob has grown, under the pointer or held.
+    grown: f32,
+    /// There is nothing to move through.
+    dimmed: bool,
+}
+
+fn paint_slider(canvas: &mut Canvas<'_>, rail: RectF, look: Slide, inks: &Inks, s: f32) {
+    paint_rail(canvas, rail, look.part, inks);
+    paint_knob(canvas, rail, look, s);
+}
+
+fn paint_rail(canvas: &mut Canvas<'_>, rail: RectF, part: f32, inks: &Inks) {
+    let radius = rail.height * 0.5;
+    canvas.fill_rounded_rect(rail, radius, inks.rail);
+    let gone = rail.width * part.clamp(0.0, 1.0);
+    if gone >= 1.0 {
+        let gone = RectF::new(rail.x, rail.y, gone.max(rail.height), rail.height);
+        canvas.fill_rounded_rect(gone, radius, inks.main);
+    }
+}
+
+fn paint_knob(canvas: &mut Canvas<'_>, rail: RectF, look: Slide, s: f32) {
+    if look.dimmed {
+        return;
+    }
+    let grown = look.grown.clamp(0.0, 1.2);
+    let (wide, high) = ((20.0 + 4.0 * grown) * s, (14.0 + 3.0 * grown) * s);
+    let x = rail.x + rail.width * look.part.clamp(0.0, 1.0);
+    let knob = RectF::new(x - wide * 0.5, rail.center_y() - high * 0.5, wide, high);
+    canvas.draw_rounded_shadow(knob, high * 0.5, 4.0 * s, s, 0x3C_000000);
+    canvas.fill_rounded_rect(knob, high * 0.5, 0xFF_FFFFFF);
+}
+
+fn paint_slider_focus(
     canvas: &mut Canvas<'_>,
-    cap: RectF,
-    radius: f32,
-    dark_surface: bool,
-    alpha: f32,
+    hit: RectF,
+    view: &MediaView<'_>,
+    control: Control,
+    inks: &Inks,
     s: f32,
 ) {
-    canvas.drop_shadow(
-        cap,
-        radius,
-        (20.0 * s).round(),
-        (6.0 * s).round(),
-        with_alpha(
-            0xFF_000000,
-            (if dark_surface { 0.44 } else { 0.16 }) * alpha,
-        ),
-    );
-    let fill_top = if dark_surface {
-        with_alpha(0xFF_1E1E22, 0.84 * alpha)
-    } else {
-        with_alpha(0xFF_FFFFFF, 0.86 * alpha)
-    };
-    let fill_bot = if dark_surface {
-        with_alpha(0xFF_141418, 0.90 * alpha)
-    } else {
-        with_alpha(0xFF_F0F0F4, 0.92 * alpha)
-    };
-    canvas.fill_rounded_gradient(cap, radius, fill_top, fill_bot);
-    canvas.stroke_rounded_rect_specular(
-        cap,
-        radius,
-        with_alpha(
-            0xFF_FFFFFF,
-            (if dark_surface { 0.24 } else { 0.85 }) * alpha,
-        ),
-        with_alpha(
-            if dark_surface {
-                0xFF_FFFFFF
-            } else {
-                0xFF_000000
-            },
-            (if dark_surface { 0.08 } else { 0.12 }) * alpha,
-        ),
-    );
+    if view.focused == Some(control) {
+        let high = (22.0 * s).round().min(hit.height);
+        let ring = RectF::new(hit.x, (hit.center_y() - high * 0.5).round(), hit.width, high);
+        canvas.focus_ring(ring, high * 0.5, inks.focus, s);
+    }
 }
 
-fn shadow_bounds(rect: RectF, spread: f32, drop: f32) -> RectF {
-    let pad_x = spread + 2.0;
-    let pad_top = spread + 2.0;
-    let pad_bottom = spread + drop.min(1.0) + 2.0;
-    RectF::new(
-        rect.x - pad_x,
-        rect.y - pad_top,
-        rect.width + pad_x * 2.0,
-        rect.height + pad_top + pad_bottom,
-    )
+/// Has `draw` draw in `area`, and leaves `shown` of that over what was there.
+fn faded(
+    canvas: &mut Canvas<'_>,
+    area: RectF,
+    shown: f32,
+    before: &mut Vec<u32>,
+    draw: impl FnOnce(&mut Canvas<'_>),
+) {
+    let mut part = canvas.with_clip(ClipRect::from_rect_f(area));
+    let clip = part.clip;
+    if shown <= 0.01 || clip.is_empty() {
+        return;
+    }
+    if shown >= 0.996 {
+        draw(&mut part);
+        return;
+    }
+    let (width, long) = (part.width, (clip.x1 - clip.x0) as usize);
+    let rows = (clip.y0..clip.y1).map(move |y| y as usize * width + clip.x0 as usize);
+    before.clear();
+    for row in rows.clone() {
+        before.extend_from_slice(&part.pixels[row..row + long]);
+    }
+    draw(&mut part);
+    for (row, was) in rows.zip(before.chunks_exact(long)) {
+        for (now, &was) in part.pixels[row..row + long].iter_mut().zip(was) {
+            if *now != was {
+                *now = lerp_premul(was, *now, shown);
+            }
+        }
+    }
 }
 
-fn empty_card_bounds(layout: &Layout) -> RectF {
-    let s = layout.scale;
-    shadow_bounds(layout.empty_card, (18.0 * s).round(), (6.0 * s).round())
-}
-
-fn audio_stage_bounds(layout: &Layout) -> RectF {
-    let s = layout.scale;
-    let med = shadow_bounds(
-        layout.audio_medallion,
-        (22.0 * s).round(),
-        (8.0 * s).round(),
-    );
-    let meta = layout.audio_meta_rect;
-    let meta_bottom = meta.y + meta.height.max((72.0 * s).round());
-    let x0 = med.x.min(meta.x);
-    let y0 = med.y.min(meta.y);
-    let x1 = med.right().max(meta.right());
-    let y1 = med.bottom().max(meta_bottom);
-    RectF::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+/// All that a piece of glass at `rect` may draw on.
+pub(crate) fn plate_bounds(rect: RectF, s: f32) -> RectF {
+    let more = (ROUND_DIP * s).ceil();
+    RectF::new(rect.x - more, rect.y - more, rect.width + more * 2.0, rect.height + more * 2.0)
 }
 
 pub(crate) fn top_bar_bounds(layout: &Layout) -> RectF {
-    let pad = (4.0 * layout.scale).ceil();
-    RectF::new(
-        layout.top_bar.x,
-        layout.top_bar.y,
-        layout.top_bar.width,
-        layout.top_bar.height + pad,
-    )
+    let bar = layout.top_bar;
+    let low = layout.title_rect.bottom().max(bar.bottom()) + (4.0 * layout.scale).ceil();
+    RectF::new(bar.x, bar.y, bar.width, low - bar.y)
+}
+
+/// The glass that comes and goes, each with its shadow.
+pub(crate) fn controls_bounds(layout: &Layout) -> impl Iterator<Item = RectF> + '_ {
+    layout.slabs.iter().map(|slab| plate_bounds(slab.rect, layout.scale))
 }
 
 pub(crate) fn hud_capsule_bounds(layout: &Layout) -> RectF {
-    let s = layout.scale;
-    shadow_bounds(layout.hud_capsule, (20.0 * s).round(), (6.0 * s).round())
+    plate_bounds(layout.hud_capsule, layout.scale)
 }
 
-pub(crate) fn scrub_popover_bounds(
-    layout: &Layout,
-    fraction: f64,
-    has_video: bool,
-    thumb_w: u32,
-    thumb_h: u32,
-    has_chapter: bool,
-) -> RectF {
-    let s = layout.scale;
-    let pop = layout.scrub_popover_rect(fraction, has_video, thumb_w, thumb_h, has_chapter);
-    shadow_bounds(pop, (16.0 * s).round(), (6.0 * s).round())
+pub(crate) fn list_bounds(layout: &Layout) -> RectF {
+    plate_bounds(layout.playlist_drawer, layout.scale)
 }
 
+/// All that a control draws on: its piece of glass, the list or the button on the empty window.
+pub(crate) fn control_bounds(layout: &Layout, control: Control) -> RectF {
+    match control {
+        Control::OpenFile => plate_bounds(layout.empty_card, layout.scale),
+        Control::PlaylistRepeat
+        | Control::PlaylistShuffle
+        | Control::PlaylistAdd
+        | Control::PlaylistRow(_) => list_bounds(layout),
+        _ => layout
+            .slab_of(control)
+            .map_or(RectF::default(), |slab| plate_bounds(slab.rect, layout.scale)),
+    }
+}
+
+/// Where a message shows, however wide it is.
 pub(crate) fn status_banner_band(layout: &Layout) -> RectF {
-    let s = layout.scale;
-    RectF::new(
-        0.0,
-        layout.top_bar.bottom() + (8.0 * s).round(),
-        layout.stage_rect.width,
-        (34.0 * s).round(),
-    )
+    let any = plate_bounds(layout.banner_rect(f32::MAX), layout.scale);
+    RectF::new(0.0, any.y, layout.room.width, any.height)
 }
 
-fn blit_thumbnail_into_canvas(
-    canvas: &mut Canvas<'_>,
-    thumb: &ThumbnailImage,
-    dst: RectF,
-    radius: f32,
-    opacity: f32,
-) {
-    let sw = thumb.width as usize;
-    let sh = thumb.height as usize;
+/// Where the glass is that the window draws, with all round it that it shows bent and blurred: a part
+/// of it is not drawn without the rest.
+pub(crate) fn whole_glass(layout: &Layout, view: &MediaView<'_>) -> Vec<RectF> {
+    if view.glass() != Glass::Window {
+        return Vec::new();
+    }
+    let by = SEEN_DIP * layout.scale;
+    let seen = |r: RectF| RectF::new(r.x - by, r.y - by, r.width + by * 2.0, r.height + by * 2.0);
+    plates(layout, &view.there).iter().map(|plate| seen(plate.rect)).collect()
+}
+
+fn blit_thumbnail(canvas: &mut Canvas<'_>, thumb: &ThumbnailImage, dst: RectF, radius: f32) {
+    let (sw, sh) = (thumb.width as usize, thumb.height as usize);
     if sw == 0 || sh == 0 || dst.width < 1.0 || dst.height < 1.0 {
         return;
     }
-    let x0 = (dst.x.floor() as i32).clamp(canvas.clip.x0, canvas.clip.x1);
-    let y0 = (dst.y.floor() as i32).clamp(canvas.clip.y0, canvas.clip.y1);
-    let x1 = (dst.right().ceil() as i32).clamp(canvas.clip.x0, canvas.clip.x1);
-    let y1 = (dst.bottom().ceil() as i32).clamp(canvas.clip.y0, canvas.clip.y1);
-    let opacity = opacity.clamp(0.0, 1.0);
-
-    for py in y0..y1 {
-        let sy = ((((py as f32 + 0.5) - dst.y) / dst.height) * sh as f32)
-            .floor()
-            .clamp(0.0, (sh - 1) as f32) as usize;
-        for px in x0..x1 {
-            let sx = ((((px as f32 + 0.5) - dst.x) / dst.width) * sw as f32)
-                .floor()
-                .clamp(0.0, (sw - 1) as f32) as usize;
-            let idx = (sy * sw + sx) * 4;
-            let (outside, _, _) = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, dst, radius);
-            let alpha_u32 = ((0.5 - outside).clamp(0.0, 1.0) * opacity * 255.0).round() as u32;
-            let b = (u32::from(thumb.pixels_bgra[idx]) * alpha_u32) / 255;
-            let g = (u32::from(thumb.pixels_bgra[idx + 1]) * alpha_u32) / 255;
-            let r = (u32::from(thumb.pixels_bgra[idx + 2]) * alpha_u32) / 255;
-            let a = (u32::from(thumb.pixels_bgra[idx + 3]) * alpha_u32) / 255;
-            let premul = (a << 24) | (r << 16) | (g << 8) | b;
-            canvas.blend_pixel(px, py, premul);
+    let area = ClipRect::from_rect_f(dst).intersect(canvas.clip);
+    let from = |at: i32, start: f32, long: f32, count: usize| {
+        let at = (at as f32 + 0.5 - start) / long * count as f32;
+        at.floor().clamp(0.0, (count - 1) as f32) as usize
+    };
+    for y in area.y0..area.y1 {
+        let row = from(y, dst.y, dst.height, sh) * sw;
+        for x in area.x0..area.x1 {
+            let (outside, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, dst, radius);
+            let cover = ((0.5 - outside).clamp(0.0, 1.0) * 255.0).round() as u32;
+            let at = (row + from(x, dst.x, dst.width, sw)) * 4;
+            let dot = &thumb.pixels_bgra[at..at + 4];
+            let part = |i: usize| u32::from(dot[i]) * cover / 255;
+            canvas.blend_pixel(x, y, part(3) << 24 | part(2) << 16 | part(1) << 8 | part(0));
         }
     }
-}
-
-fn with_alpha(argb: u32, alpha: f32) -> u32 {
-    let base_a = ((argb >> 24) & 0xFF) as f32 / 255.0;
-    let a = ((base_a * alpha).clamp(0.0, 1.0) * 255.0).round() as u32;
-    (a << 24) | (argb & 0x00FF_FFFF)
-}
-
-fn darken_argb(argb: u32, amount: f32) -> u32 {
-    let f = (1.0 - amount).clamp(0.0, 1.0);
-    let a = (argb >> 24) & 0xFF;
-    let r = (((argb >> 16) & 0xFF) as f32 * f).round() as u32;
-    let g = (((argb >> 8) & 0xFF) as f32 * f).round() as u32;
-    let b = ((argb & 0xFF) as f32 * f).round() as u32;
-    (a << 24) | (r << 16) | (g << 8) | b
-}
-
-fn mix_argb(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let ch = |shift: u32| -> u32 {
-        let ca = ((a >> shift) & 0xFF) as f32;
-        let cb = ((b >> shift) & 0xFF) as f32;
-        (ca * inv + cb * t).round().clamp(0.0, 255.0) as u32
-    };
-    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
-}
-
-// --- Crisp Vector SDF Transport Glyphs ---
-
-fn draw_play_triangle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let bounds = RectF::new(cx - r - 2.0, cy - r - 2.0, r * 2.0 + 4.0, r * 2.0 + 4.0);
-    let x0 = cx - r * 0.65;
-    let x1 = cx + r * 0.85;
-    let half_h = r * 0.86;
-    canvas.fill_sdf(bounds, argb, |px, py| {
-        let t = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-        let limit_y = half_h * (1.0 - t);
-        let dx_left = x0 - px;
-        let dx_right = px - x1;
-        let dy = (py - cy).abs() - limit_y;
-        dx_left.max(dx_right).max(dy)
-    });
-}
-
-fn draw_pause_bars(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let bar_w = (r * 0.42).max(2.0).round();
-    let bar_h = (r * 1.65).round();
-    let gap = (r * 0.36).max(2.0).round();
-    let y = (cy - bar_h * 0.5).round();
-    let rad = (bar_w * 0.35).max(1.0);
-    canvas.fill_rounded_rect(
-        RectF::new(cx - gap * 0.5 - bar_w, y, bar_w, bar_h),
-        rad,
-        argb,
-    );
-    canvas.fill_rounded_rect(RectF::new(cx + gap * 0.5, y, bar_w, bar_h), rad, argb);
-}
-
-fn draw_skip_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, next: bool, argb: u32) {
-    let bar_w = (r * 0.26).max(1.5).round();
-    let bar_h = (r * 1.3).round();
-    let tri_r = r * 0.68;
-    if next {
-        draw_play_triangle(canvas, cx - r * 0.22, cy, tri_r, argb);
-        canvas.fill_rounded_rect(
-            RectF::new(cx + r * 0.48, cy - bar_h * 0.5, bar_w, bar_h),
-            1.0,
-            argb,
-        );
-    } else {
-        draw_mirrored_triangle(canvas, cx + r * 0.22, cy, tri_r, argb);
-        canvas.fill_rounded_rect(
-            RectF::new(cx - r * 0.48 - bar_w, cy - bar_h * 0.5, bar_w, bar_h),
-            1.0,
-            argb,
-        );
-    }
-}
-
-fn draw_step_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, forward: bool, argb: u32) {
-    let bar_w = (r * 0.24).max(1.5).round();
-    let bar_h = (r * 1.15).round();
-    let tri_r = r * 0.58;
-    if forward {
-        canvas.fill_rounded_rect(
-            RectF::new(cx - r * 0.55, cy - bar_h * 0.5, bar_w, bar_h),
-            1.0,
-            argb,
-        );
-        draw_play_triangle(canvas, cx + r * 0.16, cy, tri_r, argb);
-    } else {
-        draw_mirrored_triangle(canvas, cx - r * 0.16, cy, tri_r, argb);
-        canvas.fill_rounded_rect(
-            RectF::new(cx + r * 0.55 - bar_w, cy - bar_h * 0.5, bar_w, bar_h),
-            1.0,
-            argb,
-        );
-    }
-}
-
-fn draw_mirrored_triangle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let bounds = RectF::new(cx - r - 2.0, cy - r - 2.0, r * 2.0 + 4.0, r * 2.0 + 4.0);
-    let x0 = cx - r * 0.85;
-    let x1 = cx + r * 0.65;
-    let half_h = r * 0.86;
-    canvas.fill_sdf(bounds, argb, |px, py| {
-        let t = ((x1 - px) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-        let limit_y = half_h * (1.0 - t);
-        let dx_left = x0 - px;
-        let dx_right = px - x1;
-        let dy = (py - cy).abs() - limit_y;
-        dx_left.max(dx_right).max(dy)
-    });
-}
-
-fn draw_volume_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, muted: bool, argb: u32) {
-    // Speaker body + cone.
-    let body_w = (r * 0.45).max(2.0);
-    let body_h = (r * 0.68).max(3.0);
-    canvas.fill_rounded_rect(
-        RectF::new(cx - r * 0.85, cy - body_h * 0.5, body_w, body_h),
-        1.0,
-        argb,
-    );
-    draw_mirrored_triangle(canvas, cx - r * 0.15, cy, r * 0.68, argb);
-    if muted {
-        let stroke = (r * 0.2).max(1.5);
-        let x0 = cx + r * 0.25;
-        let x1 = cx + r * 0.85;
-        let bounds = RectF::new(x0 - 2.0, cy - r * 0.5, x1 - x0 + 4.0, r);
-        canvas.fill_sdf(bounds, argb, |px, py| {
-            let ux = px - (x0 + x1) * 0.5;
-            let uy = py - cy;
-            let d1 = (ux - uy).abs() * std::f32::consts::FRAC_1_SQRT_2 - stroke * 0.5;
-            let d2 = (ux + uy).abs() * std::f32::consts::FRAC_1_SQRT_2 - stroke * 0.5;
-            d1.min(d2).max(ux.abs() - r * 0.32).max(uy.abs() - r * 0.32)
-        });
-    } else {
-        let arc_cx = cx + r * 0.15;
-        let stroke = (r * 0.16).max(1.2);
-        let bounds = RectF::new(arc_cx, cy - r * 0.75, r * 0.85, r * 1.5);
-        canvas.fill_sdf(bounds, argb, |px, py| {
-            let dx = px - arc_cx;
-            let dy = py - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let ring1 = (dist - r * 0.42).abs() - stroke * 0.5;
-            let ring2 = (dist - r * 0.72).abs() - stroke * 0.5;
-            ring1.min(ring2).max(-dx + 0.5)
-        });
-    }
-}
-
-fn draw_subtitles_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let w = (r * 2.0).round();
-    let h = (r * 1.45).round();
-    let box_r = RectF::new((cx - w * 0.5).round(), (cy - h * 0.5).round(), w, h);
-    let t = (r * 0.2).max(1.5).round();
-    // Outer frame via 4 edges.
-    canvas.fill_rect(RectF::new(box_r.x, box_r.y, box_r.width, t), argb);
-    canvas.fill_rect(
-        RectF::new(box_r.x, box_r.bottom() - t, box_r.width, t),
-        argb,
-    );
-    canvas.fill_rect(RectF::new(box_r.x, box_r.y, t, box_r.height), argb);
-    canvas.fill_rect(
-        RectF::new(box_r.right() - t, box_r.y, t, box_r.height),
-        argb,
-    );
-    // Two subtitle caption lines inside.
-    let inner_x = box_r.x + (t * 1.6).round();
-    let inner_w = (box_r.width - t * 3.2).max(3.0);
-    canvas.fill_rect(
-        RectF::new(inner_x, box_r.bottom() - t * 3.2, inner_w * 0.65, t),
-        argb,
-    );
-    canvas.fill_rect(
-        RectF::new(inner_x, box_r.bottom() - t * 2.0, inner_w, t),
-        argb,
-    );
-}
-
-fn draw_fullscreen_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, exit: bool, argb: u32) {
-    let t = (r * 0.22).max(1.5).round();
-    let arm = (r * 0.65).round();
-    let half = (r * 0.85).round();
-    let (x0, y0, x1, y1) = (cx - half, cy - half, cx + half, cy + half);
-    if !exit {
-        // Outward corner brackets.
-        canvas.fill_rect(RectF::new(x0, y0, arm, t), argb);
-        canvas.fill_rect(RectF::new(x0, y0, t, arm), argb);
-        canvas.fill_rect(RectF::new(x1 - arm, y0, arm, t), argb);
-        canvas.fill_rect(RectF::new(x1 - t, y0, t, arm), argb);
-        canvas.fill_rect(RectF::new(x0, y1 - t, arm, t), argb);
-        canvas.fill_rect(RectF::new(x0, y1 - arm, t, arm), argb);
-        canvas.fill_rect(RectF::new(x1 - arm, y1 - t, arm, t), argb);
-        canvas.fill_rect(RectF::new(x1 - t, y1 - arm, t, arm), argb);
-    } else {
-        // Inward exit-fullscreen brackets.
-        let m = (r * 0.22).round();
-        canvas.fill_rect(RectF::new(x0, cy - m - t, arm, t), argb);
-        canvas.fill_rect(RectF::new(cx - m - t, y0, t, arm), argb);
-        canvas.fill_rect(RectF::new(x1 - arm, cy - m - t, arm, t), argb);
-        canvas.fill_rect(RectF::new(cx + m, y0, t, arm), argb);
-        canvas.fill_rect(RectF::new(x0, cy + m, arm, t), argb);
-        canvas.fill_rect(RectF::new(cx - m - t, y1 - arm, t, arm), argb);
-        canvas.fill_rect(RectF::new(x1 - arm, cy + m, arm, t), argb);
-        canvas.fill_rect(RectF::new(cx + m, y1 - arm, t, arm), argb);
-    }
-}
-
-fn draw_playlist_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let w = (r * 1.7).round();
-    let h = (r * 0.22).max(1.5).round();
-    let x = (cx - w * 0.5).round();
-    let gap = (r * 0.55).round();
-    for dy in [-gap, 0.0, gap] {
-        canvas.fill_rounded_rect(RectF::new(x, (cy + dy - h * 0.5).round(), w, h), 1.0, argb);
-    }
-}
-
-fn draw_more_dots_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, dot_r: f32, argb: u32) {
-    let step = (dot_r * 3.0).round();
-    canvas.fill_circle(cx - step, cy, dot_r, argb);
-    canvas.fill_circle(cx, cy, dot_r, argb);
-    canvas.fill_circle(cx + step, cy, dot_r, argb);
-}
-
-fn draw_repeat_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, one: bool, argb: u32) {
-    let w = (r * 1.7).round();
-    let h = (r * 1.1).round();
-    let t = (r * 0.22).max(1.5).round();
-    let rx = (cx - w * 0.5).round();
-    let ry = (cy - h * 0.5).round();
-    canvas.fill_rect(RectF::new(rx, ry, w, t), argb);
-    canvas.fill_rect(RectF::new(rx, ry + h - t, w, t), argb);
-    canvas.fill_rect(RectF::new(rx, ry, t, h * 0.5), argb);
-    canvas.fill_rect(RectF::new(rx + w - t, ry + h * 0.5, t, h * 0.5), argb);
-    if one {
-        canvas.fill_circle(cx, cy, (t * 0.9).max(1.5), argb);
-    }
-}
-
-fn draw_shuffle_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let stroke = (r * 0.22).max(1.5);
-    let bounds = RectF::new(cx - r, cy - r * 0.75, r * 2.0, r * 1.5);
-    canvas.fill_sdf(bounds, argb, |px, py| {
-        let ux = px - cx;
-        let uy = py - cy;
-        let d1 = (ux * 0.55 - uy).abs() - stroke * 0.65;
-        let d2 = (ux * 0.55 + uy).abs() - stroke * 0.65;
-        d1.min(d2).max(ux.abs() - r * 0.85).max(uy.abs() - r * 0.55)
-    });
-}
-
-fn draw_plus_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let t = (r * 0.28).max(1.6).round();
-    let len = (r * 1.8).round();
-    canvas.fill_rounded_rect(
-        RectF::new((cx - len * 0.5).round(), (cy - t * 0.5).round(), len, t),
-        1.0,
-        argb,
-    );
-    canvas.fill_rounded_rect(
-        RectF::new((cx - t * 0.5).round(), (cy - len * 0.5).round(), t, len),
-        1.0,
-        argb,
-    );
-}
-
-fn draw_minus_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let t = (r * 0.28).max(1.6).round();
-    let len = (r * 1.8).round();
-    canvas.fill_rounded_rect(
-        RectF::new((cx - len * 0.5).round(), (cy - t * 0.5).round(), len, t),
-        1.0,
-        argb,
-    );
-}
-
-fn draw_music_emblem(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
-    let stem_w = (r * 0.14).max(3.0).round();
-    let head_r = (r * 0.24).max(5.0).round();
-    let left_x = (cx - r * 0.42).round();
-    let right_x = (cx + r * 0.42).round();
-    let top_y = (cy - r * 0.65).round();
-    let bot_y = (cy + r * 0.42).round();
-
-    canvas.fill_circle(left_x, bot_y, head_r, argb);
-    canvas.fill_circle(right_x, bot_y - (r * 0.12).round(), head_r, argb);
-    canvas.fill_rect(
-        RectF::new(
-            left_x + head_r - stem_w,
-            top_y + (r * 0.12).round(),
-            stem_w,
-            bot_y - top_y - (r * 0.12).round(),
-        ),
-        argb,
-    );
-    canvas.fill_rect(
-        RectF::new(
-            right_x + head_r - stem_w,
-            top_y,
-            stem_w,
-            bot_y - top_y - (r * 0.12).round(),
-        ),
-        argb,
-    );
-    canvas.fill_rounded_rect(
-        RectF::new(
-            left_x + head_r - stem_w,
-            top_y,
-            (right_x - left_x) + stem_w,
-            (stem_w * 1.6).round(),
-        ),
-        2.0,
-        argb,
-    );
 }
 
 #[cfg(test)]
-mod tests {
-    use media_core::parse_srt;
+pub(super) mod tests {
+    use std::sync::LazyLock;
+
+    use shell_core::IconBitmap;
     use shell_core::i18n::{Language, media_strings_in};
     use shell_ports::FontSourcePort;
 
+    use super::super::layout::LayoutInput;
+    use super::super::layout::tests::{film, window};
     use super::*;
-    use crate::finder_fonts::Win32FontSource;
-    use crate::media::ui::layout::LayoutInput;
 
-    #[test]
-    fn scene_renders_empty_audio_and_video_states_in_light_and_dark_themes() {
-        let fonts = Win32FontSource.load_ui_fonts();
-        let mut scene = MediaScene::new(&fonts);
-        let strings = media_strings_in(Language::EnUs);
-        let lights = Lights::default();
-        let sub_style = SubtitleStyle::default();
-        let tl = parse_srt("1\n00:00:01,000 --> 00:00:05,000\nHello Mako Media\n");
-        let sub_content = SubtitleRenderContent::Text(tl.active_cues_at(2_000_000, 0));
-        let thumb = ThumbnailImage::new(80, 45, 30_000_000, vec![0x90; 80 * 45 * 4]).unwrap();
-        let playlist = vec!["Episode 01.mkv".to_string(), "Episode 02.mkv".to_string()];
+    static STYLE: LazyLock<SubtitleStyle> = LazyLock::new(SubtitleStyle::default);
+    static IDLE: LazyLock<PlaybackState> = LazyLock::new(|| PlaybackState::Idle);
 
-        for dark in [false, true] {
-            let tokens = ThemeTokens::new(dark);
-            let mut pixels = vec![0u32; 800 * 500];
+    const ALL: There = There { controls: 1.0, list: 0.0, preview: None, message: None };
 
-            // 1. Empty state.
-            let empty_layout = Layout::compute(LayoutInput {
-                width: 800,
-                height: 500,
-                dpi_scale: 1.0,
-                full_screen: false,
-                has_media: false,
-                has_video: false,
-                still: None,
-                hud_alpha: 1.0,
-                playlist_progress: 0.0,
-                playlist_len: 0,
-                playlist_scroll_px: 0.0,
-            });
-            scene.paint(
-                &mut pixels,
-                800,
-                500,
-                &empty_layout,
-                &MediaView {
-                    strings,
-                    tokens: &tokens,
-                    lights: &lights,
-                    title: strings.app_title,
-                    subtitle_caption: None,
-                    state: &PlaybackState::Idle,
-                    has_media: false,
-                    has_video: false,
-                    still: None,
-                    still_below: false,
-                    position_us: 0,
-                    duration_us: None,
-                    volume: Volume::FULL,
-                    muted: false,
-                    speed: PlaybackSpeed::NORMAL,
-                    full_screen: false,
-                    subtitles_active: false,
-                    repeat: RepeatMode::Off,
-                    shuffle: false,
-                    hud_alpha: 1.0,
-                    seek_knob_scale: 0.0,
-                    vol_knob_scale: 0.0,
-                    playlist_progress: 0.0,
-                    playlist_titles: &[],
-                    playlist_current: None,
-                    chapters: &[],
-                    hovered: Some(Control::OpenFile),
-                    pressed: None,
-                    focused: Some(Control::OpenFile),
-                    scrub_hover_fraction: None,
-                    scrub_hover_pts_us: 0,
-                    scrub_chapter_title: None,
-                    scrub_thumbnail: None,
-                    scrub_thumbnail_size: (0, 0),
-                    status_banner: None,
-                    audio_artist_album: None,
-                    audio_codec_badge: None,
-                    subtitle_style: &sub_style,
-                    subtitle_content: &SubtitleRenderContent::Empty,
-                },
-            );
-            assert!(pixels.iter().any(|&p| (p >> 24) > 200));
-
-            // 2. Active video state with subtitles, HUD, scrub popover, and playlist drawer.
-            let video_layout = Layout::compute(LayoutInput {
-                width: 800,
-                height: 500,
-                dpi_scale: 1.0,
-                full_screen: false,
-                has_media: true,
-                has_video: true,
-                still: None,
-                hud_alpha: 1.0,
-                playlist_progress: 1.0,
-                playlist_len: playlist.len(),
-                playlist_scroll_px: 0.0,
-            });
-            scene.paint(
-                &mut pixels,
-                800,
-                500,
-                &video_layout,
-                &MediaView {
-                    strings,
-                    tokens: &tokens,
-                    lights: &lights,
-                    title: "Episode 01",
-                    subtitle_caption: Some("Chapter 1"),
-                    state: &PlaybackState::Playing,
-                    has_media: true,
-                    has_video: true,
-                    still: None,
-                    still_below: false,
-                    position_us: 30_000_000,
-                    duration_us: Some(120_000_000),
-                    volume: Volume::new(0.8),
-                    muted: false,
-                    speed: PlaybackSpeed::new(1.25),
-                    full_screen: false,
-                    subtitles_active: true,
-                    repeat: RepeatMode::All,
-                    shuffle: true,
-                    hud_alpha: 1.0,
-                    seek_knob_scale: 1.0,
-                    vol_knob_scale: 0.0,
-                    playlist_progress: 1.0,
-                    playlist_titles: &playlist,
-                    playlist_current: Some(0),
-                    chapters: &[],
-                    hovered: Some(Control::PlayPause),
-                    pressed: None,
-                    focused: Some(Control::SeekBar),
-                    scrub_hover_fraction: Some(0.25),
-                    scrub_hover_pts_us: 30_000_000,
-                    scrub_chapter_title: Some("Opening"),
-                    scrub_thumbnail: Some(&thumb),
-                    scrub_thumbnail_size: (thumb.width, thumb.height),
-                    status_banner: Some(strings.status_buffering),
-                    audio_artist_album: None,
-                    audio_codec_badge: None,
-                    subtitle_style: &sub_style,
-                    subtitle_content: &sub_content,
-                },
-            );
-            // Center of video stage (outside HUD/banner/subtitles) remains transparent so
-            // the hardware D3D11 SwapChainLayer below shines through cleanly.
-            assert_eq!(pixels[200 * 800 + 100], 0);
-            // HUD capsule pixels are opaque.
-            let hy = video_layout.hud_capsule.center_y() as usize;
-            let hx = video_layout.hud_capsule.center_x() as usize;
-            assert!((pixels[hy * 800 + hx] >> 24) > 150);
+    /// A window with nothing open, which a test changes what it is about in.
+    pub(in crate::media::ui) fn view<'a>(tokens: &'a ThemeTokens, lights: &'a Lights) -> MediaView<'a> {
+        MediaView {
+            strings: media_strings_in(Language::EnUs),
+            tokens,
+            glass: GlassProfile::default(),
+            lights,
+            title: "Lumen",
+            subtitle_caption: None,
+            state: &IDLE,
+            has_media: false,
+            has_video: false,
+            film_below: false,
+            still: None,
+            still_below: false,
+            glass_below: false,
+            position_us: 754_000_000,
+            duration_us: Some(3_078_000_000),
+            volume: Volume::FULL,
+            muted: false,
+            speed: PlaybackSpeed::NORMAL,
+            full_screen: false,
+            subtitles_active: false,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            there: ALL,
+            seek_knob_scale: 0.0,
+            vol_knob_scale: 0.0,
+            still_knob_scale: 0.0,
+            playlist_titles: &[],
+            playlist_current: None,
+            chapters: &[],
+            hovered: None,
+            pressed: None,
+            focused: None,
+            scrub: None,
+            status_banner: None,
+            audio_artist_album: None,
+            audio_codec_badge: None,
+            cover: None,
+            subtitle_style: &STYLE,
+            subtitle_content: &SubtitleRenderContent::Empty,
         }
     }
 
+    fn scene() -> MediaScene {
+        MediaScene::new(&crate::finder_fonts::Win32FontSource.load_ui_fonts())
+    }
+
+    fn painted(scene: &mut MediaScene, layout: &Layout, view: &MediaView<'_>) -> Vec<u32> {
+        let size = (layout.width as usize, layout.height as usize);
+        let mut dots = vec![0xFF_FF00FF; size.0 * size.1];
+        scene.paint(&mut dots, size, layout, view);
+        dots
+    }
+
+    fn cover() -> Cover {
+        let dots = (0..80 * 80).map(|i| if i % 80 < 40 { 0xFF_B04020 } else { 0xFF_2050B0 });
+        Cover::new(IconBitmap::new(80, 80, dots.collect()))
+    }
+
     #[test]
-    fn paint_rects_matches_full_paint_and_preserves_outside_pixels() {
-        let fonts = Win32FontSource.load_ui_fonts();
-        let mut scene = MediaScene::new(&fonts);
-        let strings = media_strings_in(Language::EnUs);
+    fn over_a_film_nothing_is_drawn_but_what_lies_on_the_glass() {
+        let (tokens, lights) = (ThemeTokens::new(true), Lights::default());
+        let layout = Layout::compute(film((1040.0, 640.0), 1.0));
+        let on_card = MediaView {
+            has_media: true,
+            has_video: true,
+            film_below: true,
+            glass_below: true,
+            ..view(&tokens, &lights)
+        };
+        let mut scene = scene();
+        let dots = painted(&mut scene, &layout, &on_card);
+        let at = |dots: &[u32], x: f32, y: f32| dots[y as usize * 1040 + x as usize];
+        assert_eq!(at(&dots, 200.0, 300.0), 0);
+        // The glass of the card, beside the sign of the button, and the sign.
+        let play = layout.slab_of(Control::PlayPause).unwrap().rect;
+        assert_eq!(at(&dots, play.x + 8.0, play.center_y()), 0);
+        assert!(at(&dots, play.center_x(), play.center_y()) >> 24 > 0xC0);
+
+        // Until the card can, the piece is painted.
+        let alone = MediaView { glass_below: false, ..on_card };
+        let dots = painted(&mut scene, &layout, &alone);
+        assert_eq!(at(&dots, 200.0, 300.0), 0);
+        assert!(at(&dots, play.x + 8.0, play.center_y()) >> 24 > 0x80);
+
+        // And without a picture of the film yet, the window is black and not seen through.
+        let opening = MediaView { film_below: false, ..alone };
+        let dots = painted(&mut scene, &layout, &opening);
+        assert_eq!(at(&dots, 200.0, 300.0), 0xFF_000000);
+    }
+
+    #[test]
+    fn a_part_drawn_anew_is_as_when_all_of_it_is_drawn() {
+        use crate::app_kit::damage::Damage;
         let lights = Lights::default();
-        let tokens = ThemeTokens::new(true);
-        let sub_style = SubtitleStyle::default();
-        let tl = parse_srt("1\n00:00:01,000 --> 00:00:05,000\nHello Mako Media\n");
-        let sub_content = SubtitleRenderContent::Text(tl.active_cues_at(2_000_000, 0));
-        let w = 800usize;
-        let h = 500usize;
-        let sentinel = 0xDE_AD_BE_EFu32;
-
-        // Verify both audio-only (opaque gradient + drop shadow) and video+subtitle modes.
-        for has_video in [false, true] {
-            let layout = Layout::compute(LayoutInput {
-                width: w as u32,
-                height: h as u32,
-                dpi_scale: 1.0,
-                full_screen: false,
-                has_media: true,
-                has_video,
-                still: None,
-                hud_alpha: 1.0,
-                playlist_progress: 0.0,
-                playlist_len: 0,
-                playlist_scroll_px: 0.0,
-            });
-            let view = MediaView {
-                strings,
-                tokens: &tokens,
-                lights: &lights,
-                title: "Track 01",
-                subtitle_caption: None,
-                state: &PlaybackState::Playing,
-                has_media: true,
-                has_video,
-                still: None,
-                still_below: false,
-                position_us: 30_000_000,
-                duration_us: Some(120_000_000),
-                volume: Volume::new(0.75),
-                muted: false,
-                speed: PlaybackSpeed::NORMAL,
-                full_screen: false,
-                subtitles_active: has_video,
-                repeat: RepeatMode::Off,
-                shuffle: false,
-                hud_alpha: 1.0,
-                seek_knob_scale: 0.0,
-                vol_knob_scale: 0.0,
-                playlist_progress: 0.0,
-                playlist_titles: &[],
-                playlist_current: None,
-                chapters: &[],
-                hovered: None,
-                pressed: None,
-                focused: None,
-                scrub_hover_fraction: None,
-                scrub_hover_pts_us: 0,
-                scrub_chapter_title: None,
-                scrub_thumbnail: None,
-                scrub_thumbnail_size: (0, 0),
-                status_banner: None,
-                audio_artist_album: Some("Artist — Album"),
-                audio_codec_badge: Some("AAC 48 kHz"),
-                subtitle_style: &sub_style,
-                subtitle_content: if has_video {
-                    &sub_content
-                } else {
-                    &SubtitleRenderContent::Empty
-                },
+        let cover = cover();
+        let titles: Vec<String> = (1..=5).map(|i| format!("Song {i}")).collect();
+        let mut scene = scene();
+        for dark in [true, false] {
+            let tokens = ThemeTokens::new(dark);
+            let base = view(&tokens, &lights);
+            let preview = Preview {
+                pts_us: 2_400_000_000,
+                chapter: Some("The storm"),
+                picture: None,
+                size: (160, 90),
             };
-
-            let mut expected = vec![0u32; w * h];
-            scene.paint(&mut expected, w, h, &layout, &view);
-
-            let dirty_f = hud_capsule_bounds(&layout);
-            let x0 = (dirty_f.x.floor() as i32).clamp(0, w as i32);
-            let y0 = (dirty_f.y.floor() as i32).clamp(0, h as i32);
-            let x1 = (dirty_f.right().ceil() as i32).clamp(0, w as i32);
-            let y1 = (dirty_f.bottom().ceil() as i32).clamp(0, h as i32);
-            let dirty = ScreenRect::new(x0, y0, x1 - x0, y1 - y0);
-
-            let mut partial = vec![sentinel; w * h];
-            scene.paint_rects(&mut partial, w, h, &layout, &view, &[dirty]);
-
-            for y in 0..h {
-                for x in 0..w {
-                    let inside =
-                        (x as i32) >= x0 && (x as i32) < x1 && (y as i32) >= y0 && (y as i32) < y1;
-                    let idx = y * w + x;
-                    if inside {
-                        assert_eq!(
-                            partial[idx], expected[idx],
-                            "pixel mismatch inside dirty rect at ({x}, {y}) has_video={has_video}"
-                        );
-                    } else {
-                        assert_eq!(
-                            partial[idx], sentinel,
-                            "outside pixel modified at ({x}, {y}) has_video={has_video}"
-                        );
-                    }
+            let place = |input, is_film| {
+                Layout::compute(input).scrub_popover_rect(0.8, is_film, 160, 90, true)
+            };
+            let film_input = film((900.0, 560.0), 1.0);
+            let song = LayoutInput {
+                has_video: false,
+                playlist_len: 5,
+                playlist_progress: 1.0,
+                ..film_input
+            };
+            let on_film = MediaView {
+                has_media: true,
+                has_video: true,
+                film_below: true,
+                scrub: Some(preview),
+                there: There {
+                    controls: 0.5,
+                    preview: Some((place(film_input, true), 0.6)),
+                    ..ALL
+                },
+                ..view(&tokens, &lights)
+            };
+            let cases = [
+                (window((900.0, 560.0), 1.0), base),
+                (film_input, on_film),
+                (
+                    song,
+                    MediaView {
+                        has_media: true,
+                        cover: Some(&cover),
+                        audio_artist_album: Some("Mako, Reef"),
+                        playlist_titles: &titles,
+                        playlist_current: Some(1),
+                        hovered: Some(Control::PlaylistRow(2)),
+                        focused: Some(Control::PlayPause),
+                        scrub: Some(preview),
+                        status_banner: Some("Volume 40%"),
+                        there: There {
+                            controls: 1.0,
+                            list: 1.0,
+                            preview: Some((place(song, false), 1.0)),
+                            message: Some(Layout::compute(song).banner_rect(90.0)),
+                        },
+                        ..view(&tokens, &lights)
+                    },
+                ),
+            ];
+            for (i, (input, view)) in cases.iter().enumerate() {
+                let layout = Layout::compute(*input);
+                let whole = painted(&mut scene, &layout, view);
+                let mut again = whole.clone();
+                let bar = layout.hud_capsule;
+                let glass = ScreenRect::new(
+                    bar.x as i32,
+                    bar.y as i32,
+                    bar.width as i32,
+                    bar.height as i32,
+                );
+                for part in [glass, ScreenRect::new(37, 8, 311, 190), ScreenRect::new(0, 260, 420, 77)] {
+                    // As the window does: a piece of glass it touches is drawn whole.
+                    let mut damage = Damage::CLEAN;
+                    let ScreenRect { x, y, width, height } = part;
+                    damage.mark(RectF::new(x as f32, y as f32, width as f32, height as f32));
+                    let parts = damage.take_rects((900, 560), &whole_glass(&layout, view));
+                    scene.paint_rects(&mut again, 900, 560, &layout, view, &parts);
                 }
+                let apart = whole.iter().zip(&again).filter(|(a, b)| a != b).count();
+                assert_eq!(apart, 0, "case {i}, dark {dark}");
             }
         }
     }
 
     #[test]
-    fn audio_scrub_popover_renders_compact_pill_without_video_box() {
-        let fonts = Win32FontSource.load_ui_fonts();
-        let mut scene = MediaScene::new(&fonts);
-        let strings = media_strings_in(Language::EnUs);
-        let lights = Lights::default();
-        let sub_style = SubtitleStyle::default();
-        let w = 800usize;
-        let h = 500usize;
-        let layout = Layout::compute(LayoutInput {
-            width: w as u32,
-            height: h as u32,
-            dpi_scale: 1.0,
-            full_screen: false,
-            has_media: true,
-            has_video: false,
-            still: None,
-            hud_alpha: 1.0,
-            playlist_progress: 0.0,
-            playlist_len: 0,
-            playlist_scroll_px: 0.0,
-        });
-
-        for dark in [false, true] {
-            let tokens = ThemeTokens::new(dark);
-            let mut baseline = vec![0u32; w * h];
-            let mut with_hover = vec![0u32; w * h];
-            let make_view = |hover: Option<f64>| MediaView {
-                strings,
-                tokens: &tokens,
-                lights: &lights,
-                title: "Track 01",
-                subtitle_caption: None,
-                state: &PlaybackState::Playing,
+    fn what_fades_is_between_nothing_and_all_of_it() {
+        let (tokens, lights) = (ThemeTokens::new(true), Lights::default());
+        let layout = Layout::compute(film((900.0, 560.0), 1.0));
+        let mut scene = scene();
+        let mut at = |controls: f32| {
+            let view = MediaView {
                 has_media: true,
-                has_video: false,
-                still: None,
-                still_below: false,
-                position_us: 30_000_000,
-                duration_us: Some(120_000_000),
-                volume: Volume::new(0.8),
-                muted: false,
-                speed: PlaybackSpeed::NORMAL,
-                full_screen: false,
-                subtitles_active: false,
-                repeat: RepeatMode::Off,
-                shuffle: false,
-                hud_alpha: 1.0,
-                seek_knob_scale: 0.0,
-                vol_knob_scale: 0.0,
-                playlist_progress: 0.0,
-                playlist_titles: &[],
-                playlist_current: None,
-                chapters: &[],
-                hovered: None,
-                pressed: None,
-                focused: None,
-                scrub_hover_fraction: hover,
-                scrub_hover_pts_us: 45_000_000,
-                scrub_chapter_title: None,
-                scrub_thumbnail: None,
-                scrub_thumbnail_size: (0, 0),
-                status_banner: None,
-                audio_artist_album: Some("Artist"),
-                audio_codec_badge: Some("MP3 44100 Hz"),
-                subtitle_style: &sub_style,
-                subtitle_content: &SubtitleRenderContent::Empty,
+                has_video: true,
+                film_below: true,
+                glass_below: true,
+                there: There { controls, ..ALL },
+                ..view(&tokens, &lights)
             };
+            let play = layout.slab_of(Control::PlayPause).unwrap().rect;
+            let dots = painted(&mut scene, &layout, &view);
+            dots[play.center_y() as usize * 900 + play.center_x() as usize] >> 24
+        };
+        let (none, half, all) = (at(0.0), at(0.5), at(1.0));
+        assert_eq!(none, 0);
+        assert!(half.abs_diff(all / 2) <= 2, "{half} of {all}");
+    }
 
-            scene.paint(&mut baseline, w, h, &layout, &make_view(None));
-            scene.paint(&mut with_hover, w, h, &layout, &make_view(Some(0.4)));
-
-            let pill = layout.scrub_popover_rect(0.4, false, 0, 0, false);
-            let cx = pill.center_x() as usize;
-            let cy = pill.center_y() as usize;
-            // Inside the compact time pill, pixels differ from baseline.
-            assert_ne!(with_hover[cy * w + cx], baseline[cy * w + cx]);
-
-            // Above the compact pill where a 160x90 video thumbnail box would have stood, pixels
-            // remain identical to the baseline audio stage (no ghost video box!).
-            let ghost_y = (pill.y - 45.0).max(0.0) as usize;
-            assert_eq!(with_hover[ghost_y * w + cx], baseline[ghost_y * w + cx]);
+    #[test]
+    fn every_control_shows_something_and_is_seen_when_it_is_pressed() {
+        let (tokens, lights) = (ThemeTokens::new(true), Lights::default());
+        let mut scene = scene();
+        let film_input = film((1040.0, 640.0), 1.0);
+        for (input, has_video) in
+            [(film_input, true), (LayoutInput { has_video: false, playlist_len: 3, ..film_input }, false)]
+        {
+            let layout = Layout::compute(LayoutInput { playlist_progress: 1.0, ..input });
+            let look = |pressed| MediaView {
+                has_media: true,
+                has_video,
+                film_below: has_video,
+                glass_below: true,
+                there: There { list: 1.0, ..ALL },
+                pressed,
+                ..view(&tokens, &lights)
+            };
+            let calm = painted(&mut scene, &layout, &look(None));
+            for entry in layout.controls.iter().filter(|entry| {
+                entry.enabled
+                    && !entry.control.is_slider()
+                    && !matches!(entry.control, Control::PlaylistRow(_))
+            }) {
+                let held = painted(&mut scene, &layout, &look(Some(entry.control)));
+                let ScreenRect { x, y, width, height } = ScreenRect::new(
+                    entry.rect.x as i32,
+                    entry.rect.y as i32,
+                    entry.rect.width as i32,
+                    entry.rect.height as i32,
+                );
+                let dots = |of: &[u32]| -> Vec<u32> {
+                    let rows = y as usize..(y + height) as usize;
+                    rows.flat_map(|y| {
+                        let from = y * 1040 + x as usize;
+                        of[from..from + width as usize].to_vec()
+                    })
+                    .collect()
+                };
+                let (calm, held) = (dots(&calm), dots(&held));
+                assert_ne!(calm, held, "{:?}", entry.control);
+                // Over a film the window has nothing but the signs: enough of one to be seen.
+                let drawn = calm.iter().filter(|&&dot| dot != calm[0]).count();
+                assert!(drawn > 8, "{:?} shows nothing", entry.control);
+            }
         }
     }
 }

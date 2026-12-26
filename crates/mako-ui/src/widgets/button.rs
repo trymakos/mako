@@ -1,14 +1,13 @@
-//! Golden Gate buttons: Liquid Glass spring-driven buttons (`draw_glass_button`, `ButtonPhysics`)
-//! and capsule push buttons (`draw_button`).
+//! What a button is and the springs of its states, which `widgets::page` and `widgets::toolbar` draw,
+//! and the capsule Sonari's still are (`draw_button`).
 
 use std::time::Instant;
 
 use shell_core::GlassProfile;
 
 use crate::canvas::Canvas;
-use crate::color::{mix_argb as mix, with_alpha};
+use crate::color::with_alpha;
 use crate::geom::RectF;
-use crate::glass_surface::{glass_panel, glass_rim};
 use crate::motion::spring_step;
 use crate::text::{FontFace, TextEngine};
 use crate::tokens::{ThemeTokens, Typography};
@@ -75,170 +74,6 @@ impl Default for GlassButtonLook {
             dimmed: false,
         }
     }
-}
-
-/// How much a Liquid Glass button grows in pixels each way for `amount` (`1.0` = full press).
-fn swell(rect: RectF, amount: f32, s: f32) -> (f32, f32) {
-    let dw = (rect.width * 0.09).min(5.0 * s) * amount;
-    let dh = (rect.height * 0.09).min(3.0 * s) * amount;
-    (dw, dh)
-}
-
-/// Draws a Liquid Glass button over `rect` (corner `radius`; half the height for a capsule) and
-/// returns the drawn rectangle (which swells while pressed: center labels/icons on it).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_glass_button(
-    canvas: &mut Canvas<'_>,
-    rect: RectF,
-    radius: f32,
-    look: GlassButtonLook,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) -> RectF {
-    let dark = tokens.dark;
-    let ButtonMotion { hover, press, pop } = if look.dimmed {
-        ButtonMotion::default()
-    } else {
-        look.motion
-    };
-    let hover = hover.clamp(0.0, 1.0);
-    let held = press.clamp(0.0, 1.2);
-    let (dw, dh) = swell(rect, press.clamp(-0.4, 1.2) + pop.clamp(-1.0, 1.5), s);
-    let drawn = RectF::new(
-        rect.x - dw,
-        rect.y - dh,
-        (rect.width + dw * 2.0).max(1.0),
-        (rect.height + dh * 2.0).max(1.0),
-    );
-    let radius = (radius + dh.min(dw)).clamp(0.0, drawn.width.min(drawn.height) * 0.5);
-
-    let tone = match look.tone {
-        ButtonTone::Destructive => ButtonTone::Tinted(tokens.destructive),
-        tone => tone,
-    };
-    let (cast, amount) = match tone {
-        ButtonTone::Tinted(color) => (color | 0xFF00_0000, (color >> 24) as f32 / 255.0),
-        _ => (0xFF_FFFFFF, 0.0),
-    };
-    let clear = mix(
-        tokens.glass_tint,
-        if dark { 0x2E_FFFFFF } else { 0x8C_FFFFFF },
-        hover,
-    );
-    let tint = match tone {
-        ButtonTone::Prominent => {
-            let base = with_alpha(tokens.blue, if dark { 0.86 } else { 0.9 });
-            let lit = with_alpha(tokens.blue_hover, if dark { 0.9 } else { 0.94 });
-            mix(base, lit, hover)
-        }
-        ButtonTone::Tinted(_) => {
-            let strength = if dark {
-                0.26 + 0.1 * hover
-            } else {
-                0.18 + 0.08 * hover
-            };
-            mix(clear, with_alpha(cast, strength), amount)
-        }
-        _ => clear,
-    };
-    let tint = if look.dimmed {
-        with_alpha(tint, 0.55)
-    } else {
-        tint
-    };
-
-    let lift = (hover - held * 0.6).max(0.0);
-    canvas.drop_shadow(
-        drawn,
-        radius,
-        (4.0 + 3.0 * lift) * s,
-        (1.0 + 1.0 * lift) * s,
-        with_alpha(tokens.panel_shadow, 0.75 + 0.25 * lift),
-    );
-    let mut profile = glass;
-    profile.refraction_strength *= (1.0 + 0.7 * held) * (1.0 - 0.6 * amount);
-    profile.rim_light_intensity *= (1.0 + 0.35 * hover + 0.5 * held) * (1.0 - 0.65 * amount);
-    let clear_on_light = !dark && tone != ButtonTone::Prominent;
-    if clear_on_light {
-        profile.rim_light_intensity *= 0.1 + 0.9 * amount;
-    }
-    glass_panel(canvas, drawn, radius, s, profile, tint);
-
-    let glow = match tone {
-        ButtonTone::Prominent => with_alpha(0xFF_FFFFFF, 0.04 * hover + 0.07 * held),
-        ButtonTone::Tinted(_) if amount > 0.5 => with_alpha(cast, 0.05 * hover + 0.08 * held),
-        _ if dark => with_alpha(0xFF_FFFFFF, 0.06 * hover + 0.1 * held),
-        _ => with_alpha(tokens.primary, 0.035 * hover + 0.06 * held),
-    };
-    if glow >> 24 != 0 {
-        canvas.fill_rounded_rect(drawn, radius, glow);
-    }
-
-    let (rim, rim_low) = match tone {
-        ButtonTone::Prominent => (
-            with_alpha(0xFF_FFFFFF, 0.42 + 0.15 * hover),
-            with_alpha(0xFF_000000, 0.1),
-        ),
-        _ => {
-            let (top, low) = if dark {
-                (
-                    with_alpha(mix(cast, 0xFF_FFFFFF, 0.4), 0.5 + 0.15 * hover),
-                    with_alpha(cast, 0.3),
-                )
-            } else {
-                (
-                    with_alpha(mix(cast, 0xFF_FFFFFF, 0.6), 0.6),
-                    with_alpha(mix(cast, 0xFF_000000, 0.15), 0.3),
-                )
-            };
-            (
-                mix(tokens.panel_rim, top, amount),
-                mix(tokens.panel_rim_low, low, amount),
-            )
-        }
-    };
-    let rim = if clear_on_light {
-        with_alpha(rim, 0.4 + 0.6 * amount)
-    } else {
-        rim
-    };
-    glass_rim(canvas, drawn, radius, rim, rim_low);
-    if !look.dimmed && look.focused {
-        canvas.focus_ring(drawn, radius, with_alpha(tokens.blue, 0.75), s);
-    }
-    drawn
-}
-
-/// Draws a Liquid Glass button with a centered text label using [`button_ink`].
-#[allow(clippy::too_many_arguments)]
-pub fn draw_glass_label_button(
-    canvas: &mut Canvas<'_>,
-    text: &mut TextEngine,
-    rect: RectF,
-    radius: f32,
-    label: &str,
-    look: GlassButtonLook,
-    glass: GlassProfile,
-    tokens: &ThemeTokens,
-    s: f32,
-) -> RectF {
-    let drawn = draw_glass_button(canvas, rect, radius, look, glass, tokens, s);
-    if !label.is_empty() {
-        let face = match look.tone {
-            ButtonTone::Prominent => FontFace::Semibold,
-            _ => FontFace::Regular,
-        };
-        text.draw_text_centered(
-            canvas,
-            label,
-            drawn,
-            face,
-            (Typography::CAPTION * s).round(),
-            button_ink(look.tone, tokens, look.dimmed),
-        );
-    }
-    drawn
 }
 
 /// Label/icon ink colour for a Liquid Glass button tone.
@@ -623,40 +458,6 @@ mod tests {
         physics.kick(2);
         assert!(!physics.is_moving());
         assert!(!physics.step(Instant::now()));
-    }
-
-    #[test]
-    fn pressed_glass_button_swells_and_focused_draws_ring() {
-        let (w, h) = (120usize, 60usize);
-        let tokens = ThemeTokens::light();
-        let rect = RectF::new(20.0, 16.0, 80.0, 28.0);
-        let mut pixels = vec![0xFF_F2F2F2u32; w * h];
-        let mut canvas = Canvas::new(&mut pixels, w, h);
-        let drawn = draw_glass_button(
-            &mut canvas,
-            rect,
-            14.0,
-            GlassButtonLook {
-                tone: ButtonTone::Prominent,
-                motion: ButtonMotion {
-                    hover: 1.0,
-                    press: 1.0,
-                    pop: 0.0,
-                },
-                focused: true,
-                dimmed: false,
-            },
-            GlassProfile::default(),
-            &tokens,
-            1.0,
-        );
-        assert!(drawn.width > rect.width && drawn.height > rect.height);
-        // Check focus ring pixel outside top edge of drawn button.
-        let fy = (drawn.y - 2.0).round() as usize;
-        let sample = pixels[fy * w + 60];
-        let b = (sample & 0xFF) as i32;
-        let r = ((sample >> 16) & 0xFF) as i32;
-        assert!(b - r > 30, "expected focus ring blue above button: {sample:08X}");
     }
 
     #[test]

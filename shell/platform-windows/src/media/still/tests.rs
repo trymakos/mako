@@ -70,7 +70,7 @@ fn what_shows() {
                         bitmap.width,
                         bitmap.height,
                         tile.through,
-                        if opened.moves { " moves" } else { "" },
+                        if opened.frames > 0 { " moves" } else { "" },
                     )
                 }
                 (None, None) => "no: it opened and did not draw".to_string(),
@@ -186,4 +186,14 @@ fn each_frame_of_a_gif_on_the_card_is_the_one_that_shows() {
         }
         moves.next(&wic, none);
     }
+    // Gone to and not played, a frame is the same, whichever way it is reached.
+    let mut seen = Vec::new();
+    for to in [1, 0, 1, 0, 9] {
+        moves.go_to(to, &wic, none);
+        let shows = moves.stage.shows.pixels.clone();
+        seen.push((moves.at, shows));
+    }
+    assert!(seen[0] == seen[2] && seen[1] == seen[3]);
+    assert!(seen[0].1 != seen[1].1);
+    assert!(seen[4] == seen[0], "past the end is the end");
 }

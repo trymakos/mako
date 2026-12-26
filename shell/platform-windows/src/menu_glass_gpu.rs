@@ -427,6 +427,13 @@ impl MenuMaterial {
         self
     }
 
+    /// The colour of tile `index` is a plain coat, as far as `even` (`0..=1`) has it: the same all
+    /// over, as macOS 27's widgets have it, and not lit as a cover's is. After `with_dye`.
+    pub(crate) fn with_even_dye(mut self, index: usize, even: f32) -> Self {
+        self.tile_fx[index][3] = even.clamp(0.0, 1.0);
+        self
+    }
+
     /// Drawn just as the Dock is (outline, blur and shadow too), with no more frost behind text:
     /// for a surface of icons.
     pub(crate) fn with_dock_pill(self, theme: &DockTheme, scale: f32) -> Self {
@@ -920,12 +927,50 @@ impl GlassPane {
 }
 
 impl MenuMaterial {
+    /// What is behind it is a part of a picture of `size`: what is at `p` is there at `p - from`, and
+    /// `end` is where that part ends.
+    pub(crate) fn over_room(&mut self, size: (u32, u32), from: [f32; 2], end: [f32; 2]) {
+        self.crop = [from[0], from[1], end[0], end[1]];
+        self.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+    }
+
+    /// So much of it is there (`0..=1`, more than nothing).
+    pub(crate) fn shown(&mut self, shown: f32) {
+        self.morph_fx[0] = shown.clamp(0.001, 1.0);
+    }
+
+    /// How far what is behind is to be blurred for it, when it is to be at all: a deviation in
+    /// pixels.
+    pub(crate) fn blur_wanted(&self) -> Option<f32> {
+        self.wants_blur()
+    }
+
     /// How far the light of what is behind spreads through it, as a deviation in pixels, for glass that
     /// is macOS's Spotlight's (`GlassFace::calm`): 120 points, as measured there.
     fn wants_far_blur(&self) -> Option<f32> {
         (self.aside[0] > 0.0).then_some(120.0 * self.geometry[0])
     }
 
+    /// The blurred picture is of this scale (`GlassBlur::scale`).
+    pub(crate) fn blurred(&mut self, [across, down]: [f32; 2]) {
+        [self.frost[2], self.frost[3]] = [across, down];
+    }
+
+    /// Glass `depth` times as thick (its edge bends that much more, over that much more of it),
+    /// blurred by `blur` DIPs (a deviation) where it says so. Goes last.
+    pub(crate) fn deepen(&mut self, depth: f32, blur: Option<f32>) {
+        self.dock_pill[1] *= depth.max(0.0).sqrt();
+        self.dock_optics[2] *= depth.max(0.0).sqrt();
+        if let Some(blur) = blur {
+            self.page_fx[3] = blur.max(0.0) * self.geometry[0];
+        }
+    }
+}
+
+/// The program every menu's and panel's glass is drawn with, for `device`.
+pub(crate) fn menu_program(device: &ID3D11Device) -> Result<Program> {
+    let (vs, ps) = menu_shaders()?;
+    Program::from_shaders(device, vs, ps, size_of::<MenuMaterial>() as u32)
 }
 
 static SHADERS: OnceLock<Result<(ID3DBlob, ID3DBlob)>> = OnceLock::new();
@@ -957,7 +1002,7 @@ fn wait_until_warm() {
 
 /// Whether the driver has what it makes of the glass, waiting up to `most` for it. The first time
 /// after Mako is installed it takes seconds, for each of its programs.
-pub(super) fn warm_within(most: Duration) -> bool {
+pub(crate) fn warm_within(most: Duration) -> bool {
     prewarm();
     let (warm, told) = &WARM;
     let warm = warm.lock().unwrap_or_else(PoisonError::into_inner);
@@ -965,6 +1010,11 @@ pub(super) fn warm_within(most: Duration) -> bool {
         .wait_timeout_while(warm, most, |warm| !*warm)
         .unwrap_or_else(PoisonError::into_inner);
     *warm
+}
+
+/// Whether the driver has what it makes of the glass now. Has it made otherwise, and waits for nothing.
+pub(crate) fn is_warm() -> bool {
+    warm_within(Duration::ZERO)
 }
 
 pub(super) fn prewarm() {

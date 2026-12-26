@@ -10,7 +10,9 @@
 //! - Persisted [`media_core::MediaPreferences`] (`%APPDATA%\MakoShell\media.json`) and live theme/DPI
 
 pub(crate) mod layout;
+mod plates;
 pub(crate) mod scene;
+mod signs;
 pub(crate) mod still;
 mod words;
 
@@ -35,12 +37,13 @@ use media_core::{
     MediaPreferences, PREVIOUS_RESTART_THRESHOLD_US, PlaybackEffect, PlaybackSession,
     PlaybackSpeed, PlaybackState, Playlist, PreviousAction, RepeatMode, ScrubAction,
     ScrubPreviewState, SeekGeneration, SeekTarget, SubtitleFormat, SubtitleStyle, SyncSource,
-    THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH, TrackId, TrackInventory, TrackSelection,
+    THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH, ThumbnailImage, TrackId, TrackInventory, TrackSelection,
     TransportCommand, VideoSink, discover_sidecar_subtitles, fit_thumbnail_dimensions,
 };
 use shell_core::i18n::{Language, MediaStrings, fill, media_strings_in};
 use shell_core::{
-    Appearance, DockConfig, DockTheme, MonitorMetrics, ScreenRect, set_active_language,
+    Appearance, DockConfig, DockTheme, DockThemeMode, MonitorMetrics, ScreenRect,
+    set_active_language,
 };
 use shell_ipc::MediaMessage;
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
@@ -48,11 +51,12 @@ use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, RectF};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
 
 use self::layout::{
-    Control, Layout, LayoutInput, PLAYLIST_ROW_H_DIP, StillControls, format_speed,
+    Control, Layout, LayoutInput, PLAYLIST_ROW_H_DIP, StillControls, StillKind, format_speed,
 };
+use self::plates::{There, look_of, plates};
 use self::scene::{
-    MediaScene, MediaView, ground, hud_capsule_bounds, scrub_popover_bounds, status_banner_band,
-    top_bar_bounds,
+    MediaScene, MediaView, Preview, control_bounds, controls_bounds, ground, hud_capsule_bounds,
+    is_glass_dark, list_bounds, plate_bounds, status_banner_band, top_bar_bounds, whole_glass,
 };
 use self::still::{Shown, StillView};
 use crate::app_kit::damage::Damage;
@@ -69,7 +73,9 @@ use crate::finder_ipc::MediaIpcServer;
 use crate::finder_window::{
     MenuCapture, refresh_menu_capture_wallpaper, start_menu_capture, wait_for_menu_capture,
 };
-use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
+use crate::glass_menu::{GlassBackdropContext, gpu, show_glass_menu};
+use crate::media::cover::{self, Cover};
+use crate::media::hud_glass::HudLook;
 use crate::media::still::{Failure, kind_of_file};
 use crate::media::still_layer::{Ground, StillLayer};
 use crate::media::subtitles::SubtitlePaintKey;
@@ -297,12 +303,16 @@ impl Drop for DisplaySleepGuard {
     }
 }
 
-/// Spring bundle driving HUD auto-hide, knob swell, and playlist slide (settles to 0% GPU idle).
+/// Spring bundle driving HUD auto-hide, knob swell, the preview and playlist slide (settles to 0%
+/// GPU idle).
 #[derive(Debug, Clone)]
 pub(crate) struct MediaMotion {
     pub hud_alpha: DampedSpring,
     pub seek_knob: DampedSpring,
     pub vol_knob: DampedSpring,
+    pub still_knob: DampedSpring,
+    /// How much there is of the preview over the timeline.
+    pub scrub: DampedSpring,
     pub playlist_slide: DampedSpring,
 }
 
@@ -312,6 +322,8 @@ impl MediaMotion {
             hud_alpha: DampedSpring::new(1.0, SpringSpec::CONTROL_POP),
             seek_knob: DampedSpring::new(0.0, SpringSpec::LIQUID_MORPH),
             vol_knob: DampedSpring::new(0.0, SpringSpec::LIQUID_MORPH),
+            still_knob: DampedSpring::new(0.0, SpringSpec::LIQUID_MORPH),
+            scrub: DampedSpring::new(0.0, SpringSpec::CONTROL_POP),
             playlist_slide: DampedSpring::new(0.0, SpringSpec::SWITCH_POSITION),
         }
     }
@@ -321,6 +333,8 @@ impl MediaMotion {
         changed |= self.hud_alpha.step_with_motion(dt, pref);
         changed |= self.seek_knob.step_with_motion(dt, pref);
         changed |= self.vol_knob.step_with_motion(dt, pref);
+        changed |= self.still_knob.step_with_motion(dt, pref);
+        changed |= self.scrub.step_with_motion(dt, pref);
         changed |= self.playlist_slide.step_with_motion(dt, pref);
         changed
     }
@@ -329,6 +343,8 @@ impl MediaMotion {
         self.hud_alpha.is_moving()
             || self.seek_knob.is_moving()
             || self.vol_knob.is_moving()
+            || self.still_knob.is_moving()
+            || self.scrub.is_moving()
             || self.playlist_slide.is_moving()
     }
 }
@@ -344,6 +360,8 @@ enum DragTarget {
     Volume,
     /// What does not play, or its scrollbar.
     Still,
+    /// The slider among its controls.
+    StillBar,
 }
 
 #[derive(Clone, Copy)]
@@ -357,9 +375,15 @@ enum PendingMenuKind {
     },
     Speed {
         anchor: (f32, f32),
+        placement: AnchorPlacement,
+    },
+    Zoom {
+        anchor: (f32, f32),
+        placement: AnchorPlacement,
     },
     Options {
         anchor: (f32, f32),
+        placement: AnchorPlacement,
     },
 }
 
@@ -372,7 +396,8 @@ pub(crate) struct UiVisualState {
     pub hud_alpha_q: u8,
     pub subtitle_key: Option<SubtitlePaintKey>,
     pub chapter_idx: Option<usize>,
-    pub scrub_bounds: Option<RectF>,
+    /// Where the preview is, and how much of it is there.
+    pub scrub: Option<(RectF, u8)>,
     pub scrub_hover_sec: Option<i64>,
     pub scrub_chapter_idx: Option<usize>,
     pub scrub_thumb_stamp: Option<(i64, u32, u32)>,
@@ -390,7 +415,7 @@ pub(crate) struct DynamicUiInput<'a> {
     pub hud_alpha: f32,
     pub subtitle_key: Option<SubtitlePaintKey>,
     pub chapter_idx: Option<usize>,
-    pub scrub_bounds: Option<RectF>,
+    pub scrub: Option<(RectF, u8)>,
     pub scrub_hover_sec: Option<i64>,
     pub scrub_chapter_idx: Option<usize>,
     pub scrub_thumb_stamp: Option<(i64, u32, u32)>,
@@ -414,14 +439,9 @@ pub(crate) fn compute_dynamic_damage(
 
     if hud_alpha_q != prev.hud_alpha_q {
         damage.mark(top_bar_bounds(input.layout));
-        if input.has_media {
-            damage.mark(hud_capsule_bounds(input.layout));
-        }
-        if let Some(old_scrub) = prev.scrub_bounds {
-            damage.mark(old_scrub);
-        }
-        if let Some(new_scrub) = input.scrub_bounds {
-            damage.mark(new_scrub);
+        controls_bounds(input.layout).for_each(|bounds| damage.mark(bounds));
+        for (preview, _) in [prev.scrub, input.scrub].into_iter().flatten() {
+            damage.mark(plate_bounds(preview, input.layout.scale));
         }
         prev.hud_alpha_q = hud_alpha_q;
     }
@@ -452,18 +472,28 @@ pub(crate) fn compute_dynamic_damage(
         prev.subtitle_key = input.subtitle_key;
     }
 
-    let scrub_changed = input.scrub_bounds != prev.scrub_bounds
+    let scrub_changed = input.scrub != prev.scrub
         || input.scrub_hover_sec != prev.scrub_hover_sec
         || input.scrub_chapter_idx != prev.scrub_chapter_idx
         || input.scrub_thumb_stamp != prev.scrub_thumb_stamp;
     if scrub_changed {
-        if let Some(old) = prev.scrub_bounds {
-            damage.mark(old);
+        for (preview, _) in [prev.scrub, input.scrub].into_iter().flatten() {
+            let bounds = plate_bounds(preview, input.layout.scale);
+            damage.mark(bounds);
+            // What it lies on goes and comes back with it.
+            for slab in &input.layout.slabs {
+                let RectF { x, y, width, height } = slab.rect;
+                if preview.contains(x, y)
+                    || preview.contains(x + width - 1.0, y)
+                    || preview.contains(x + width - 1.0, y + height - 1.0)
+                    || slab.rect.contains(preview.x, preview.y)
+                    || slab.rect.contains(preview.x, preview.bottom() - 1.0)
+                {
+                    damage.mark(plate_bounds(slab.rect, input.layout.scale));
+                }
+            }
         }
-        if let Some(new) = input.scrub_bounds {
-            damage.mark(new);
-        }
-        prev.scrub_bounds = input.scrub_bounds;
+        prev.scrub = input.scrub;
         prev.scrub_hover_sec = input.scrub_hover_sec;
         prev.scrub_chapter_idx = input.scrub_chapter_idx;
         prev.scrub_thumb_stamp = input.scrub_thumb_stamp;
@@ -541,42 +571,6 @@ fn settle_memory_aside(after: Duration) {
 pub(crate) fn release_minimized_buffers(pixels: &mut Vec<u32>, damage: &mut Damage) {
     *pixels = Vec::new();
     *damage = Damage::default();
-}
-
-fn control_damage_rect(layout: &Layout, ctrl: Control) -> RectF {
-    let s = layout.scale;
-    match ctrl {
-        Control::OpenFile => {
-            let pad = (22.0 * s).round();
-            RectF::new(
-                layout.empty_card.x - pad,
-                layout.empty_card.y - pad,
-                layout.empty_card.width + pad * 2.0,
-                layout.empty_card.height + pad * 2.0,
-            )
-        }
-        Control::PlaylistToggle | Control::TopSubtitlesMenu | Control::TopOptionsMenu => {
-            top_bar_bounds(layout)
-        }
-        Control::PlaylistRepeat
-        | Control::PlaylistShuffle
-        | Control::PlaylistAdd
-        | Control::PlaylistRow(_) => layout.playlist_drawer,
-        Control::PlayPause
-        | Control::Previous
-        | Control::Next
-        | Control::StepBack
-        | Control::StepForward
-        | Control::Mute
-        | Control::SpeedMenu
-        | Control::SubtitlesMenu
-        | Control::Fullscreen
-        | Control::ZoomOut
-        | Control::ZoomLevel
-        | Control::ZoomIn
-        | Control::SeekBar
-        | Control::VolumeSlider => hud_capsule_bounds(layout),
-    }
 }
 
 /// Where the window of a test opens: off the main display, where somebody may be working.
@@ -666,8 +660,19 @@ struct MediaApp {
     /// The card did not take what is looked at now, or takes nothing here: the window draws it.
     still_refused: bool,
     no_card: bool,
-    /// What the controls last told of it.
-    still_shown: (Shown, Option<StillControls>),
+    /// What the controls last told of it, and where their slider was.
+    still_shown: (Shown, Option<StillControls>, i32),
+    /// What the file is by its name, until it is known, and whether such a picture moves.
+    still_kind: Kind,
+    still_may_move: bool,
+    /// What is being opened is a film, by its name.
+    opens_film: bool,
+    /// The card shows the film, and draws the glass over it or over what is looked at.
+    film_below: bool,
+    glass_below: bool,
+    /// The cover of the song, and the one that is being looked for.
+    cover: Option<Cover>,
+    cover_told: Option<Receiver<Option<Cover>>>,
     title_dirty: bool,
     wake_cb: crate::media::WakeCallback,
 
@@ -678,6 +683,8 @@ struct MediaApp {
     scheduler: FrameScheduler,
     seek_in_flight: Option<SeekGeneration>,
     scrub: ScrubPreviewState,
+    /// Where the preview was last, for as long as something of it shows: how far along, and when.
+    scrub_seen: Option<(f64, i64)>,
     metadata: MediaMetadata,
     tracks: TrackInventory,
     selection: TrackSelection,
@@ -828,7 +835,14 @@ impl MediaApp {
             still_below: false,
             still_refused: false,
             no_card: false,
-            still_shown: (Shown::default(), None),
+            still_shown: (Shown::default(), None, 0),
+            still_kind: Kind::Picture,
+            still_may_move: false,
+            opens_film: false,
+            film_below: false,
+            glass_below: false,
+            cover: None,
+            cover_told: None,
             title_dirty: false,
             wake_cb,
             session,
@@ -837,6 +851,7 @@ impl MediaApp {
             scheduler: FrameScheduler::default(),
             seek_in_flight: None,
             scrub: ScrubPreviewState::new(),
+            scrub_seen: None,
             metadata: MediaMetadata::default(),
             tracks: TrackInventory::default(),
             selection: TrackSelection::default(),
@@ -962,12 +977,28 @@ impl MediaApp {
     }
 
     fn sync_glass_backdrop_width(&mut self, window: &mut MakoAppWindow) {
-        let opaque_video = self.metadata.has_video && self.session.state().has_loaded_media();
-        let desired = if opaque_video { 0.0 } else { self.width as f32 };
+        let desired = if self.is_film() { 0.0 } else { self.width as f32 };
         if (self.last_glass_width - desired).abs() > 0.5 {
             window.set_glass_width(desired);
             self.last_glass_width = desired;
         }
+    }
+
+    /// Something plays, or is about to.
+    fn has_media(&self) -> bool {
+        let state = self.session.state();
+        state.has_loaded_media() || matches!(state, PlaybackState::Loading { .. })
+    }
+
+    /// What plays is a film, or is being opened as one.
+    fn is_film(&self) -> bool {
+        let opens = self.opens_film && matches!(self.session.state(), PlaybackState::Loading { .. });
+        self.still.is_none() && self.has_media() && (self.metadata.has_video || opens)
+    }
+
+    /// The controls go when nobody needs them.
+    fn hides_controls(&self) -> bool {
+        self.still.is_some() || self.is_film()
     }
 
     fn strings(&self) -> &'static MediaStrings {
@@ -1063,7 +1094,7 @@ impl MediaApp {
                 self.playlist.push(path, name);
             }
             self.refresh_playlist_titles();
-            self.damage.mark(self.layout.playlist_drawer);
+            self.damage.mark(list_bounds(&self.layout));
             return;
         }
         self.persist_prefs();
@@ -1078,7 +1109,13 @@ impl MediaApp {
         let Some(path) = self.playlist.current().map(|item| item.source.clone()) else {
             return;
         };
-        match kind_of_file(&path) {
+        let kind = kind_of_file(&path);
+        self.opens_film = kind == Kind::Film;
+        self.look_for_cover((kind == Kind::Sound).then(|| path.clone()));
+        if kind != Kind::Sound {
+            self.wait_for_glass();
+        }
+        match kind {
             Kind::Film | Kind::Sound => {
                 self.still = None;
                 self.dispatch_command(TransportCommand::Open {
@@ -1090,6 +1127,36 @@ impl MediaApp {
             Kind::List => self.open_still(path, Kind::Text, false),
             kind => self.open_still(path, kind, beside && kind == Kind::Picture),
         }
+    }
+
+    /// Looks for the cover of the song `path`. Until it is told, the one before it stays, which is
+    /// the same all through an album.
+    fn look_for_cover(&mut self, path: Option<PathBuf>) {
+        if path.is_none() {
+            self.cover = None;
+        }
+        self.cover_told = path.map(|path| cover::read(path, Arc::clone(&self.wake_cb)));
+    }
+
+    fn hear_cover(&mut self) {
+        if let Some(cover) = self.cover_told.as_ref().and_then(|told| told.try_recv().ok()) {
+            (self.cover, self.cover_told) = (cover, None);
+            self.damage.mark_full();
+        }
+    }
+
+    /// The first time after an update, what the glass is drawn with takes the display's driver a
+    /// while. The controls are painted until then, and nobody waits: it wakes the window.
+    fn wait_for_glass(&self) {
+        if gpu::is_warm() {
+            return;
+        }
+        let wake = Arc::clone(&self.wake_cb);
+        let _ = std::thread::Builder::new().name("mako-media-glass".into()).spawn(move || {
+            if gpu::warm_within(Duration::from_secs(30)) {
+                wake();
+            }
+        });
     }
 
     fn open_still(&mut self, path: PathBuf, kind: Kind, beside: bool) {
@@ -1105,7 +1172,10 @@ impl MediaApp {
         let before = self.still.take();
         let before = before.filter(|_| self.no_card || !self.still_refused);
         self.still = StillView::open(path, kind, beside, !self.no_card, wake, before);
-        self.still_shown = (Shown::default(), None);
+        self.still_shown = (Shown::default(), None, 0);
+        let moves = |path: &Path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        self.still_kind = kind;
+        self.still_may_move = self.still.as_ref().is_some_and(|still| moves(still.path()));
         self.still_refused = self.no_card;
         self.refresh_cached_strings();
         self.title_dirty = true;
@@ -1122,7 +1192,7 @@ impl MediaApp {
             self.mark_still(rect);
         }
         if news.rests {
-            if let Some(layer) = &self.still_layer {
+            if let Some(layer) = &mut self.still_layer {
                 layer.rest();
             }
             settle_memory_aside(Duration::ZERO);
@@ -1140,7 +1210,7 @@ impl MediaApp {
             .replace_all(near.iter().map(|p| listed_as(p)), unix_secs_now().max(1));
         self.playlist.select(at - from);
         self.refresh_playlist_titles();
-        self.damage.mark(self.layout.playlist_drawer);
+        self.damage.mark(list_bounds(&self.layout));
     }
 
     fn still_controls(&self) -> Option<StillControls> {
@@ -1151,10 +1221,29 @@ impl MediaApp {
         );
         let goes_round =
             len > 1 && (self.playlist.repeat_mode() != RepeatMode::Off || self.playlist.is_shuffle());
+        let shown = still.shown();
+        let kind = if still.is_opening() {
+            match self.still_kind {
+                Kind::Text => StillKind::Words,
+                Kind::Pages | Kind::Comic => StillKind::Pages,
+                _ if self.still_may_move => StillKind::Moving,
+                _ => StillKind::Picture,
+            }
+        } else if still.is_words() {
+            StillKind::Words
+        } else if shown.moves {
+            StillKind::Moving
+        } else if shown.page.is_some() {
+            StillKind::Pages
+        } else if still.is_picture() {
+            StillKind::Picture
+        } else {
+            StillKind::Page
+        };
         Some(StillControls {
+            kind,
             can_previous: goes_round || at > 0 || still.can_turn(false),
             can_next: goes_round || at + 1 < len || still.can_turn(true),
-            moves: still.shown().moves,
         })
     }
 
@@ -1170,18 +1259,24 @@ impl MediaApp {
         let area = self.layout.still_area(window.is_full_screen());
         let moved = still.settle(area, self.dpi_scale, self.scene.engine());
         let shown = still.shown();
+        let bar = (still.bar() * self.layout.still_track.width).round() as i32;
         if moved {
             self.damage.mark(area);
         }
-        let now = (shown, self.still_controls());
+        let now = (shown, self.still_controls(), bar);
         if now != self.still_shown {
-            let was = self.still_shown.0;
-            if (was.page, was.is_cut) != (shown.page, shown.is_cut) {
+            let was = self.still_shown;
+            if (was.0.page, was.0.is_cut) != (shown.page, shown.is_cut) {
                 self.damage.mark(top_bar_bounds(&self.layout));
             }
-            // What moves has one more button, and the capsule is wider with it.
-            self.recompute_layout(window);
-            self.damage.mark(hud_capsule_bounds(&self.layout));
+            if was.1 != now.1 {
+                // Each kind has controls of its own.
+                self.mark_controls();
+                self.recompute_layout(window);
+                self.mark_controls();
+            } else if self.motion.hud_alpha.value > 0.01 {
+                self.damage.mark(hud_capsule_bounds(&self.layout));
+            }
             self.still_shown = now;
         }
     }
@@ -1227,18 +1322,87 @@ impl MediaApp {
         }
     }
 
-    /// Has the display's card show what is looked at, when there is something of it to see and the
-    /// card takes it.
-    fn show_still(&mut self, window: &MakoAppWindow) {
-        let full_screen = window.is_full_screen();
-        let below = self.draw_still_below(window, full_screen);
-        if below != self.still_below {
-            self.still_below = below;
+    /// All the controls changed, or may have.
+    fn mark_controls(&mut self) {
+        for bounds in controls_bounds(&self.layout) {
+            self.damage.mark(bounds);
+        }
+    }
+
+    /// How much there is now of all that lies on glass.
+    fn there(&mut self, message: Option<&str>) -> There {
+        let controls = if self.hides_controls() {
+            self.motion.hud_alpha.value.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let preview = self.scrub_seen.map(|(fraction, pts_us)| {
+            let is_film = self.is_film();
+            let (w, h) = if is_film { self.preview_size() } else { (0, 0) };
+            let has_chapter = self.named_chapter_at(pts_us).is_some();
+            let rect = self.layout.scrub_popover_rect(fraction, is_film, w, h, has_chapter);
+            (rect, self.motion.scrub.value.clamp(0.0, 1.0))
+        });
+        let message = message.filter(|words| !words.is_empty()).map(|words| {
+            let wide = self.scene.message_width(words, self.layout.scale);
+            self.layout.banner_rect(wide)
+        });
+        There { controls, list: self.motion.playlist_slide.value, preview, message }
+    }
+
+    /// The glass for the display's card, over something `by` times as large as the window and with
+    /// `ground` where it is seen through.
+    fn hud_look(&self, there: &There, dark: bool, ground: u32, by: (f32, f32)) -> HudLook {
+        let mode = if dark { DockThemeMode::Dark } else { DockThemeMode::Light };
+        let theme = DockTheme::from_appearance(self.appearance, self.os_dark).with_mode(mode);
+        look_of(&plates(&self.layout, there), theme, self.layout.scale, ground, by)
+    }
+
+    /// Has the display's card show what is looked at, or the film, with the glass over it.
+    fn show_below(&mut self, window: &MakoAppWindow) {
+        let message = self.status_banner_text();
+        let there = self.there(message.as_deref());
+        let (film_below, film_glass) = self.light_film(&there);
+        let still_below = self.draw_still_below(window, window.is_full_screen(), &there);
+        let glass_below = if still_below {
+            self.still_layer.as_ref().is_some_and(StillLayer::has_glass)
+        } else {
+            film_glass
+        };
+        let was = (self.film_below, self.still_below, self.glass_below);
+        (self.film_below, self.still_below, self.glass_below) =
+            (film_below, still_below, glass_below);
+        if was != (film_below, still_below, glass_below) {
             self.damage.mark_full();
         }
     }
 
-    fn draw_still_below(&mut self, window: &MakoAppWindow, full_screen: bool) -> bool {
+    /// Whether the card shows the film, and whether it draws the glass over it. That glass comes with
+    /// the next frame, or with the last one once more when there is none to come soon.
+    fn light_film(&mut self, there: &There) -> (bool, bool) {
+        let is_film = self.is_film();
+        let Some((w, h)) = self.presenter.as_ref().filter(|p| p.shows_film()).map(VideoPresenter::size)
+        else {
+            return (false, false);
+        };
+        let stage = self.layout.stage_rect;
+        let by = (w as f32 / stage.width.max(1.0), h as f32 / stage.height.max(1.0));
+        let look = is_film.then(|| self.hud_look(there, true, 0, by));
+        let Some(film) = self.presenter.as_mut() else {
+            return (false, false);
+        };
+        if film.set_hud(look) {
+            let _ = film.re_present_last();
+        }
+        (is_film, is_film && film.has_glass())
+    }
+
+    /// `true` when there is something of what is looked at to see and the card takes it.
+    fn draw_still_below(&mut self, window: &MakoAppWindow, full_screen: bool, there: &There) -> bool {
+        let (top, bottom) = ground(self.tokens.dark, full_screen);
+        let dark = is_glass_dark(self.tokens.dark, false, full_screen);
+        let hud = self.hud_look(there, dark, top & 0xFF_FFFF, (1.0, 1.0));
+        let size = (self.width, self.height);
         let Some(still) = self.still.as_mut().filter(|_| !self.still_refused) else {
             return false;
         };
@@ -1253,13 +1417,8 @@ impl MediaApp {
         let Some(pieces) = still.pieces(self.tokens.dark) else {
             return false;
         };
-        let (top, bottom) = ground(self.tokens.dark, full_screen);
-        let behind = Ground {
-            top,
-            bottom,
-            window_height: self.height as f32,
-        };
-        let shown = layer.show(still.area(), behind, &pieces).is_ok();
+        let behind = Ground { top, bottom };
+        let shown = layer.show(size, still.area(), behind, &pieces, Some(hud)).is_ok();
         if !shown {
             self.still_refused = true;
             still.without_card();
@@ -1296,7 +1455,7 @@ impl MediaApp {
             self.damage
                 .mark(RectF::new(vp.x, vp.y, vp.width, vp.height));
             self.damage.mark(top_bar_bounds(&self.layout));
-            self.damage.mark(hud_capsule_bounds(&self.layout));
+            self.mark_controls();
         }
     }
 
@@ -1337,14 +1496,14 @@ impl MediaApp {
                     self.clock.set_paused(false, now_us);
                 }
                 self.last_pointer_activity = Instant::now();
-                self.damage.mark(hud_capsule_bounds(&self.layout));
+                self.mark_controls();
             }
             PlaybackEffect::PauseBackend => {
                 self.backend.pause();
                 self.audio_sink.pause();
                 self.clock.set_paused(true, now_us);
                 self.persist_prefs();
-                self.damage.mark(hud_capsule_bounds(&self.layout));
+                self.mark_controls();
             }
             PlaybackEffect::StopBackend => {
                 self.seek_in_flight = None;
@@ -1380,17 +1539,17 @@ impl MediaApp {
                     self.backend.play();
                     self.audio_sink.resume();
                 }
-                self.damage.mark(hud_capsule_bounds(&self.layout));
+                self.mark_controls();
             }
             PlaybackEffect::StepFrame { forward } => {
                 self.audio_sink.pause();
                 self.clock.set_paused(true, now_us);
                 self.backend.step_frame(forward);
-                self.damage.mark(hud_capsule_bounds(&self.layout));
+                self.mark_controls();
             }
             PlaybackEffect::UpdateAudioGain { volume, muted } => {
                 self.audio_sink.set_gain(volume, muted);
-                self.damage.mark(hud_capsule_bounds(&self.layout));
+                self.mark_controls();
             }
             PlaybackEffect::UpdateSpeed(speed) => {
                 self.backend.set_speed(speed);
@@ -1398,7 +1557,7 @@ impl MediaApp {
                 if !self.metadata.has_audio || self.audio_sink.buffered_duration_us() == 0 {
                     self.clock.set_speed(speed, now_us);
                 }
-                self.damage.mark(hud_capsule_bounds(&self.layout));
+                self.mark_controls();
             }
             PlaybackEffect::UpdateAvOffsetMs(offset_ms) => {
                 self.clock.set_av_offset_ms(offset_ms);
@@ -1453,7 +1612,7 @@ impl MediaApp {
         self.damage
             .mark(RectF::new(vp.x, vp.y, vp.width, vp.height));
         self.damage.mark(top_bar_bounds(&self.layout));
-        self.damage.mark(hud_capsule_bounds(&self.layout));
+        self.mark_controls();
     }
 
     fn select_audio_by_id(&mut self, id: Option<TrackId>) {
@@ -1639,7 +1798,14 @@ impl MediaApp {
                 } else {
                     self.thumb_worker.close();
                     self.release_presenter();
+                    // A film by its name, and a song in it.
+                    if self.opens_film
+                        && let Some(path) = self.session.source().cloned()
+                    {
+                        self.look_for_cover(Some(path));
+                    }
                 }
+                self.opens_film = false;
                 self.sync_glass_backdrop_width(window);
 
                 // Configure WASAPI audio sink and attach its lock-free producer to the backend.
@@ -1717,7 +1883,7 @@ impl MediaApp {
                     }
                     self.present_pending_video_frames(true);
                     self.sync_smtc(true);
-                    self.damage.mark(hud_capsule_bounds(&self.layout));
+                    self.mark_controls();
                 }
             }
             BackendEvent::PositionUpdated {
@@ -1753,7 +1919,7 @@ impl MediaApp {
                     if self.playlist.next_on_eos().is_some() {
                         self.open_current(false);
                     } else {
-                        self.damage.mark(hud_capsule_bounds(&self.layout));
+                        self.mark_controls();
                         self.damage.mark(status_banner_band(&self.layout));
                     }
                 }
@@ -1767,7 +1933,7 @@ impl MediaApp {
                     self.backend.pause();
                     self.audio_sink.pause();
                     self.clock.set_paused(true, now_us);
-                    self.damage.mark(hud_capsule_bounds(&self.layout));
+                    self.mark_controls();
                     self.damage.mark(status_banner_band(&self.layout));
                 }
             }
@@ -1999,9 +2165,8 @@ impl MediaApp {
             height: self.height,
             dpi_scale: self.dpi_scale,
             full_screen: window.is_full_screen(),
-            has_media: self.session.state().has_loaded_media()
-                || matches!(self.session.state(), PlaybackState::Loading { .. }),
-            has_video: self.metadata.has_video,
+            has_media: self.has_media(),
+            has_video: self.is_film(),
             still: self.still_controls(),
             hud_alpha: self.motion.hud_alpha.value,
             playlist_progress: self.motion.playlist_slide.value,
@@ -2054,6 +2219,10 @@ impl MediaApp {
                 0.0
             },
         );
+        let is_on_bar = self.hovered == Some(Control::StillBar)
+            || matches!(self.dragging, Some(DragTarget::StillBar));
+        self.motion.still_knob.set_target(f32::from(u8::from(is_on_bar)));
+        self.motion.scrub.set_target(f32::from(u8::from(self.scrub.is_visible())));
         self.motion
             .playlist_slide
             .set_target(if self.playlist_open { 1.0 } else { 0.0 });
@@ -2087,9 +2256,8 @@ impl MediaApp {
     /// alpha, subtitle cue, chapter title, scrub popover/thumbnail, or status banner) changed
     /// since the last paint and marks only the affected rectangles in `self.damage`.
     fn sync_dynamic_ui_damage(&mut self) {
-        let has_media = self.session.state().has_loaded_media()
-            || matches!(self.session.state(), PlaybackState::Loading { .. });
-        let has_video = self.metadata.has_video;
+        let has_media = self.has_media();
+        let has_video = self.is_film();
         let position_us = self.session.position_us();
 
         if let Some((_, exp)) = self.status_notice
@@ -2122,41 +2290,13 @@ impl MediaApp {
             .iter()
             .position(|c| c.contains(position_us));
 
-        let (scrub_bounds, scrub_hover_sec, scrub_chapter_idx, scrub_thumb_stamp) =
-            if let Some(frac) = self.scrub.hover_fraction() {
-                let hover_pts = self.scrub.hover_pts_us();
-                let ch_idx = self
-                    .metadata
-                    .chapters
-                    .iter()
-                    .position(|c| c.contains(hover_pts) && !c.title.is_empty());
-                let thumb = if has_video {
-                    self.scrub.hover_bucket().and_then(|bucket| {
-                        self.thumb_worker
-                            .get_exact(bucket)
-                            .or_else(|| self.thumb_worker.get_nearest(hover_pts, STAND_IN_US))
-                    })
-                } else {
-                    None
-                };
-                let (tw, th) = self.preview_size();
-                let stamp = thumb.as_ref().map(|t| (t.pts_us, t.width, t.height));
-                (
-                    Some(scrub_popover_bounds(
-                        &self.layout,
-                        frac,
-                        has_video,
-                        tw,
-                        th,
-                        ch_idx.is_some(),
-                    )),
-                    Some(hover_pts.max(0) / 1_000_000),
-                    ch_idx,
-                    stamp,
-                )
-            } else {
-                (None, None, None, None)
-            };
+        let there = self.there(status_banner.as_deref());
+        let scrub = there.preview.map(|(rect, shown)| (rect, (shown * 255.0).round() as u8));
+        let seen = self.scrub_seen.map(|(_, pts_us)| pts_us);
+        let scrub_chapter_idx = seen.and_then(|pts_us| self.named_chapter_at(pts_us));
+        let scrub_thumb_stamp = seen
+            .and_then(|pts_us| self.scrub_picture(pts_us))
+            .map(|picture| (picture.pts_us, picture.width, picture.height));
 
         // Over what does not play, the controls come and go as they do over a film.
         let over_still = self.still.is_some();
@@ -2169,13 +2309,37 @@ impl MediaApp {
             hud_alpha: self.motion.hud_alpha.value,
             subtitle_key,
             chapter_idx,
-            scrub_bounds,
-            scrub_hover_sec,
+            scrub,
+            scrub_hover_sec: seen.map(|pts_us| pts_us.max(0) / 1_000_000),
             scrub_chapter_idx,
             scrub_thumb_stamp,
             status_banner: status_banner.as_deref(),
         };
         compute_dynamic_damage(&mut self.visual, &input, &mut self.damage);
+    }
+
+    /// Follows the pointer along the timeline, and lets go of the preview once nothing of it shows.
+    fn sync_preview(&mut self) {
+        if let Some(fraction) = self.scrub.hover_fraction() {
+            self.scrub_seen = Some((fraction, self.scrub.hover_pts_us()));
+        } else if self.motion.scrub.value <= 0.01 {
+            self.scrub_seen = None;
+        }
+    }
+
+    /// The chapter at `pts_us`, when it has a name.
+    fn named_chapter_at(&self, pts_us: i64) -> Option<usize> {
+        let mut chapters = self.metadata.chapters.iter();
+        chapters.position(|c| c.contains(pts_us) && !c.title.is_empty())
+    }
+
+    /// The picture there is of the film at `pts_us`, or near it.
+    fn scrub_picture(&self, pts_us: i64) -> Option<ThumbnailImage> {
+        if !self.metadata.has_video {
+            return None;
+        }
+        let exact = self.scrub.hover_bucket().and_then(|at| self.thumb_worker.get_exact(at));
+        exact.or_else(|| self.thumb_worker.get_nearest(pts_us, STAND_IN_US))
     }
 
     fn paint(&mut self, window: &mut MakoAppWindow) {
@@ -2190,48 +2354,30 @@ impl MediaApp {
             self.damage = Damage::default();
             return;
         }
-        let rects = self.damage.take_rects((w as i32, h as i32), &[]);
-        if rects.is_empty() {
+        if !self.damage.is_dirty() {
             return;
         }
         if self.pixels.len() != w * h {
             self.pixels.resize(w * h, 0);
         }
 
-        let has_media = self.session.state().has_loaded_media()
-            || matches!(self.session.state(), PlaybackState::Loading { .. });
-        let has_video = self.metadata.has_video;
+        let has_media = self.has_media();
+        let has_video = self.is_film();
         let position_us = self.session.position_us();
         let chapter_idx = self
             .metadata
             .chapters
             .iter()
             .position(|c| c.contains(position_us));
+        let seen = self.scrub_seen.map(|(_, pts_us)| pts_us);
+        let scrub_chapter_idx = seen.and_then(|pts_us| self.named_chapter_at(pts_us));
+        let scrub_thumb = seen.and_then(|pts_us| self.scrub_picture(pts_us));
+        let status_banner = self.status_banner_text();
+        let there = self.there(status_banner.as_deref());
         let chapter_caption = chapter_idx
             .and_then(|i| self.metadata.chapters.get(i))
             .map(|c| c.title.as_str())
             .filter(|t| !t.is_empty());
-        let scrub_chapter_idx = self.scrub.hover_fraction().and_then(|_| {
-            let pts = self.scrub.hover_pts_us();
-            self.metadata
-                .chapters
-                .iter()
-                .position(|c| c.contains(pts) && !c.title.is_empty())
-        });
-        let scrub_chapter = scrub_chapter_idx
-            .and_then(|i| self.metadata.chapters.get(i))
-            .map(|c| c.title.as_str());
-        let scrub_thumb = if has_video {
-            self.scrub.hover_bucket().and_then(|bucket| {
-                self.thumb_worker.get_exact(bucket).or_else(|| {
-                    self.thumb_worker
-                        .get_nearest(self.scrub.hover_pts_us(), STAND_IN_US)
-                })
-            })
-        } else {
-            None
-        };
-        let status_banner = self.status_banner_text();
 
         let preview_size = self.preview_size();
         let strings = self.strings();
@@ -2248,12 +2394,7 @@ impl MediaApp {
         };
 
         // Keep visual snapshot synchronized with what we are about to paint.
-        let effective_alpha = if self.still.is_none() && !(has_media && has_video) {
-            1.0
-        } else {
-            self.motion.hud_alpha.value.clamp(0.0, 1.0)
-        };
-        self.visual.hud_alpha_q = (effective_alpha * 255.0).round() as u8;
+        self.visual.hud_alpha_q = (there.controls * 255.0).round() as u8;
         self.visual.elapsed_sec = position_us.max(0) / 1_000_000;
         self.visual.seek_px = match self.session.duration_us() {
             Some(dur) if dur > 0 => ((position_us as f64 / dur as f64).clamp(0.0, 1.0)
@@ -2271,21 +2412,9 @@ impl MediaApp {
         } else {
             None
         };
-        self.visual.scrub_bounds = self.scrub.hover_fraction().map(|frac| {
-            let (tw, th) = preview_size;
-            scrub_popover_bounds(
-                &self.layout,
-                frac,
-                has_video,
-                tw,
-                th,
-                scrub_chapter.is_some(),
-            )
-        });
-        self.visual.scrub_hover_sec = self
-            .scrub
-            .hover_fraction()
-            .map(|_| self.scrub.hover_pts_us().max(0) / 1_000_000);
+        self.visual.scrub =
+            there.preview.map(|(rect, shown)| (rect, (shown * 255.0).round() as u8));
+        self.visual.scrub_hover_sec = seen.map(|pts_us| pts_us.max(0) / 1_000_000);
         self.visual.scrub_chapter_idx = scrub_chapter_idx;
         self.visual.scrub_thumb_stamp = scrub_thumb.as_ref().map(|t| (t.pts_us, t.width, t.height));
         self.visual.status_banner = status_banner.clone();
@@ -2300,14 +2429,17 @@ impl MediaApp {
         let view = MediaView {
             strings,
             tokens: &self.tokens,
+            glass: self.appearance.glass,
             lights: &self.lights,
             title: &self.cached_title,
             subtitle_caption: still_caption.as_deref().or(chapter_caption),
             state: self.session.state(),
             has_media,
             has_video,
+            film_below: self.film_below,
             still: self.still.as_ref(),
             still_below: self.still_below,
+            glass_below: self.glass_below,
             position_us,
             duration_us: self.session.duration_us(),
             volume: self.session.volume(),
@@ -2317,28 +2449,34 @@ impl MediaApp {
             subtitles_active: self.selection.subtitle.is_some(),
             repeat: self.playlist.repeat_mode(),
             shuffle: self.playlist.is_shuffle(),
-            hud_alpha: self.motion.hud_alpha.value,
+            there,
             seek_knob_scale: self.motion.seek_knob.value,
             vol_knob_scale: self.motion.vol_knob.value,
-            playlist_progress: self.motion.playlist_slide.value,
+            still_knob_scale: self.motion.still_knob.value,
             playlist_titles: &self.cached_playlist_titles,
             playlist_current: self.playlist.current_index(),
             chapters: &self.metadata.chapters,
             hovered: self.hovered,
             pressed: self.pressed,
             focused: self.focused.filter(|_| self.focus_ring),
-            scrub_hover_fraction: self.scrub.hover_fraction(),
-            scrub_hover_pts_us: self.scrub.hover_pts_us(),
-            scrub_chapter_title: scrub_chapter,
-            scrub_thumbnail: scrub_thumb.as_ref(),
-            scrub_thumbnail_size: preview_size,
+            scrub: seen.map(|pts_us| Preview {
+                pts_us,
+                chapter: scrub_chapter_idx
+                    .and_then(|i| self.metadata.chapters.get(i))
+                    .map(|c| c.title.as_str()),
+                picture: scrub_thumb.as_ref(),
+                size: preview_size,
+            }),
             status_banner: status_banner.as_deref(),
             audio_artist_album: self.cached_audio_artist_album.as_deref(),
             audio_codec_badge: self.cached_audio_codec_badge.as_deref(),
+            cover: self.cover.as_ref(),
             subtitle_style: &self.subtitle_style,
             subtitle_content: &sub_content,
         };
 
+        let glass = whole_glass(&self.layout, &view);
+        let rects = self.damage.take_rects((w as i32, h as i32), &glass);
         self.scene
             .paint_rects(&mut self.pixels, w, h, &self.layout, &view, &rects);
 
@@ -2360,21 +2498,18 @@ impl MediaApp {
             Control::OpenFile | Control::PlaylistAdd => self.spawn_file_picker(false),
             Control::PlaylistToggle => {
                 self.playlist_open = !self.playlist_open;
-                self.pending_presenter_resize = true;
-                self.damage.mark(top_bar_bounds(&self.layout));
+                self.mark_controls();
             }
-            Control::TopSubtitlesMenu => {
-                if let Some(entry) = self.layout.rect_of(ctrl) {
-                    self.pending_menu = Some(PendingMenuKind::Subtitles {
-                        anchor: (entry.rect.right(), entry.rect.bottom()),
-                        placement: AnchorPlacement::BelowRight,
-                    });
-                }
-            }
-            Control::TopOptionsMenu => {
-                if let Some(entry) = self.layout.rect_of(ctrl) {
-                    self.pending_menu = Some(PendingMenuKind::Options {
-                        anchor: (entry.rect.right(), entry.rect.bottom()),
+            Control::OptionsMenu
+            | Control::SubtitlesMenu
+            | Control::SpeedMenu
+            | Control::ZoomMenu => {
+                if let Some((anchor, placement)) = self.menu_place(ctrl) {
+                    self.pending_menu = Some(match ctrl {
+                        Control::SubtitlesMenu => PendingMenuKind::Subtitles { anchor, placement },
+                        Control::SpeedMenu => PendingMenuKind::Speed { anchor, placement },
+                        Control::ZoomMenu => PendingMenuKind::Zoom { anchor, placement },
+                        _ => PendingMenuKind::Options { anchor, placement },
                     });
                 }
             }
@@ -2384,28 +2519,11 @@ impl MediaApp {
             Control::ZoomOut => self.with_still(|still, engine| still.zoom_by(-1.0, None, engine)),
             Control::ZoomLevel => self.with_still(StillView::toggle_size),
             Control::ZoomIn => self.with_still(|still, engine| still.zoom_by(1.0, None, engine)),
-            Control::StepBack => {
-                self.dispatch_command(TransportCommand::StepFrame { forward: false });
-            }
-            Control::StepForward => {
-                self.dispatch_command(TransportCommand::StepFrame { forward: true });
+            Control::BackTen | Control::ForwardTen => {
+                let by = if ctrl == Control::BackTen { -10_000_000 } else { 10_000_000 };
+                self.dispatch_command(TransportCommand::Seek(SeekTarget::RelativeUs(by)));
             }
             Control::Mute => self.dispatch_command(TransportCommand::ToggleMute),
-            Control::SpeedMenu => {
-                if let Some(entry) = self.layout.rect_of(ctrl) {
-                    self.pending_menu = Some(PendingMenuKind::Speed {
-                        anchor: (entry.rect.center_x(), entry.rect.y),
-                    });
-                }
-            }
-            Control::SubtitlesMenu => {
-                if let Some(entry) = self.layout.rect_of(ctrl) {
-                    self.pending_menu = Some(PendingMenuKind::Subtitles {
-                        anchor: (entry.rect.center_x(), entry.rect.y),
-                        placement: AnchorPlacement::Above,
-                    });
-                }
-            }
             Control::Fullscreen => {
                 let next = !window.is_full_screen();
                 let _ = window.set_full_screen(next);
@@ -2415,22 +2533,33 @@ impl MediaApp {
                 let next = self.playlist.repeat_mode().cycle();
                 self.playlist.set_repeat_mode(next);
                 self.persist_prefs();
-                self.damage.mark(self.layout.playlist_drawer);
+                self.damage.mark(list_bounds(&self.layout));
             }
-            Control::PlaylistShuffle => {
+            Control::Shuffle | Control::PlaylistShuffle => {
                 let next = !self.playlist.is_shuffle();
                 self.playlist.set_shuffle(next, unix_secs_now().max(1));
                 self.refresh_playlist_titles();
                 self.persist_prefs();
-                self.damage.mark(self.layout.playlist_drawer);
+                self.damage.mark(list_bounds(&self.layout));
             }
             Control::PlaylistRow(idx) => {
                 if self.playlist.select(idx).is_some() {
                     self.open_current(false);
                 }
             }
-            Control::SeekBar | Control::VolumeSlider => {}
+            Control::SeekBar | Control::VolumeSlider | Control::StillBar => {}
         }
+    }
+
+    /// Where the menu of the button `ctrl` opens: towards the middle of the window.
+    fn menu_place(&self, ctrl: Control) -> Option<((f32, f32), AnchorPlacement)> {
+        let rect = self.layout.rect_of(ctrl)?.rect;
+        let gap = (4.0 * self.layout.scale).round();
+        Some(if rect.center_y() < self.layout.height * 0.5 {
+            ((rect.right(), rect.bottom() + gap), AnchorPlacement::BelowRight)
+        } else {
+            ((rect.center_x(), rect.y - gap), AnchorPlacement::Above)
+        })
     }
 
     fn build_menu_entries(&self, kind: PendingMenuKind, full_screen: bool) -> Vec<GlassMenuEntry> {
@@ -2680,6 +2809,24 @@ impl MediaApp {
                 item(id, label.to_string(), icon, checked, enabled)
             };
             let shown = still.shown();
+            let is_true = shown.percent == 100;
+            let mut zoom = vec![
+                row(CMD_ZOOM_IN, s.zoom_in, GlassMenuIcon::ZoomIn, false, true),
+                row(CMD_ZOOM_OUT, s.zoom_out, GlassMenuIcon::ZoomOut, false, true),
+                row(CMD_ACTUAL_SIZE, s.actual_size, GlassMenuIcon::ActualSize, is_true, true),
+            ];
+            if !still.is_words() {
+                let follows = still.follows();
+                for (id, label, fit) in [
+                    (CMD_FIT_WINDOW, s.fit_window, Fit::Whole),
+                    (CMD_FIT_WIDTH, s.fit_width, Fit::Width),
+                ] {
+                    zoom.push(row(id, label, GlassMenuIcon::None, follows == fit, true));
+                }
+            }
+            if matches!(kind, PendingMenuKind::Zoom { .. }) {
+                return zoom;
+            }
             let mut entries = Vec::new();
             if shown.moves {
                 let label = if shown.plays { s.pause } else { s.play };
@@ -2688,25 +2835,7 @@ impl MediaApp {
             }
             entries.push(row(CMD_OPEN_FILE, s.open_file, GlassMenuIcon::Open, false, true));
             entries.push(GlassMenuEntry::Separator);
-            let is_true = shown.percent == 100;
-            entries.push(row(CMD_ZOOM_IN, s.zoom_in, GlassMenuIcon::ZoomIn, false, true));
-            entries.push(row(CMD_ZOOM_OUT, s.zoom_out, GlassMenuIcon::ZoomOut, false, true));
-            entries.push(row(
-                CMD_ACTUAL_SIZE,
-                s.actual_size,
-                GlassMenuIcon::ActualSize,
-                is_true,
-                true,
-            ));
-            if !still.is_words() {
-                let follows = still.follows();
-                for (id, label, fit) in [
-                    (CMD_FIT_WINDOW, s.fit_window, Fit::Whole),
-                    (CMD_FIT_WIDTH, s.fit_width, Fit::Width),
-                ] {
-                    entries.push(row(id, label, GlassMenuIcon::None, follows == fit, true));
-                }
-            }
+            entries.extend(zoom);
             entries.push(GlassMenuEntry::Separator);
             entries.push(row(
                 CMD_PREVIOUS,
@@ -2724,6 +2853,8 @@ impl MediaApp {
         match kind {
             PendingMenuKind::Speed { .. } => speed_items(),
             PendingMenuKind::Subtitles { .. } => subtitle_items(),
+            // Only what does not play is made larger.
+            PendingMenuKind::Zoom { .. } => Vec::new(),
             PendingMenuKind::Options { .. } | PendingMenuKind::Context { .. } => {
                 let mut entries = Vec::new();
                 if matches!(kind, PendingMenuKind::Context { .. })
@@ -2887,15 +3018,14 @@ impl MediaApp {
             }
             CMD_TOGGLE_PLAYLIST => {
                 self.playlist_open = !self.playlist_open;
-                self.pending_presenter_resize = true;
-                self.damage.mark(top_bar_bounds(&self.layout));
+                self.mark_controls();
             }
             CMD_TOGGLE_SHUFFLE => {
                 let next = !self.playlist.is_shuffle();
                 self.playlist.set_shuffle(next, unix_secs_now().max(1));
                 self.refresh_playlist_titles();
                 self.persist_prefs();
-                self.damage.mark(self.layout.playlist_drawer);
+                self.damage.mark(list_bounds(&self.layout));
             }
             CMD_TOGGLE_HW_DECODE => {
                 self.prefs.hardware_decode = !self.prefs.hardware_decode;
@@ -2904,17 +3034,17 @@ impl MediaApp {
             CMD_REPEAT_OFF => {
                 self.playlist.set_repeat_mode(RepeatMode::Off);
                 self.persist_prefs();
-                self.damage.mark(self.layout.playlist_drawer);
+                self.damage.mark(list_bounds(&self.layout));
             }
             CMD_REPEAT_ALL => {
                 self.playlist.set_repeat_mode(RepeatMode::All);
                 self.persist_prefs();
-                self.damage.mark(self.layout.playlist_drawer);
+                self.damage.mark(list_bounds(&self.layout));
             }
             CMD_REPEAT_ONE => {
                 self.playlist.set_repeat_mode(RepeatMode::One);
                 self.persist_prefs();
-                self.damage.mark(self.layout.playlist_drawer);
+                self.damage.mark(list_bounds(&self.layout));
             }
             CMD_AV_OFFSET_MINUS => {
                 let next = self.session.av_offset_ms() - 50;
@@ -3003,6 +3133,18 @@ impl MediaApp {
             return false;
         };
         match key {
+            vk::LEFT | vk::RIGHT
+                if self.focus_ring && self.focused == Some(Control::StillBar) =>
+            {
+                self.last_pointer_activity = Instant::now();
+                self.with_still(|still, engine| still.step_bar(key == vk::RIGHT, engine));
+                return true;
+            }
+            VK_OEM_COMMA | VK_OEM_PERIOD if still.shown().moves => {
+                self.last_pointer_activity = Instant::now();
+                self.with_still(|still, engine| still.step_bar(key == VK_OEM_PERIOD, engine));
+                return true;
+            }
             vk::UP | vk::DOWN => still.arrow_up_down(key == vk::DOWN),
             vk::PAGE_UP | vk::PAGE_DOWN => still.screen(key == vk::PAGE_DOWN),
             vk::HOME | vk::END => still.go_to_end(key == vk::END),
@@ -3051,9 +3193,8 @@ impl MediaApp {
             vk::TAB => {
                 let prev_focused = self.focused;
                 let order = self.layout.focusable_controls();
-                if order.is_empty() {
-                    self.focused = None;
-                } else {
+                // While the controls are hidden, this brings them back and nothing more.
+                if !order.is_empty() {
                     let next = match self
                         .focused
                         .and_then(|cur| order.iter().position(|&c| c == cur))
@@ -3077,10 +3218,10 @@ impl MediaApp {
                     self.focus_ring = true;
                 }
                 if let Some(c) = prev_focused {
-                    self.damage.mark(control_damage_rect(&self.layout, c));
+                    self.damage.mark(control_bounds(&self.layout, c));
                 }
                 if let Some(c) = self.focused {
-                    self.damage.mark(control_damage_rect(&self.layout, c));
+                    self.damage.mark(control_bounds(&self.layout, c));
                 }
             }
             VK_RETURN => {
@@ -3092,7 +3233,7 @@ impl MediaApp {
             }
             vk::SPACE => {
                 if let Some(ctrl) = self.focused
-                    && !matches!(ctrl, Control::SeekBar | Control::VolumeSlider)
+                    && !ctrl.is_slider()
                 {
                     self.activate_control(window, ctrl);
                 } else {
@@ -3105,6 +3246,13 @@ impl MediaApp {
             }
             VK_L => {
                 self.dispatch_command(TransportCommand::Seek(SeekTarget::RelativeUs(10_000_000)));
+            }
+            vk::LEFT | vk::RIGHT
+                if self.focus_ring && self.focused == Some(Control::VolumeSlider) =>
+            {
+                let volume = self.session.volume();
+                let next = if key == vk::RIGHT { volume.step_up() } else { volume.step_down() };
+                self.dispatch_command(TransportCommand::SetVolume(next.as_f32()));
             }
             vk::LEFT => {
                 if mods.ctrl {
@@ -3170,8 +3318,7 @@ impl MediaApp {
             }
             VK_P => {
                 self.playlist_open = !self.playlist_open;
-                self.pending_presenter_resize = true;
-                self.damage.mark(top_bar_bounds(&self.layout));
+                self.mark_controls();
             }
             VK_O if mods.ctrl => self.spawn_file_picker(false),
             vk::ESCAPE => {
@@ -3180,10 +3327,9 @@ impl MediaApp {
                     self.damage.mark_full();
                 } else if self.playlist_open {
                     self.playlist_open = false;
-                    self.pending_presenter_resize = true;
-                    self.damage.mark(top_bar_bounds(&self.layout));
+                    self.mark_controls();
                 } else if let Some(prev) = self.focused.take() {
-                    self.damage.mark(control_damage_rect(&self.layout, prev));
+                    self.damage.mark(control_bounds(&self.layout, prev));
                 }
             }
             _ => {}
@@ -3279,13 +3425,17 @@ impl AppWindowHandler for MediaApp {
                                     SeekTarget::AbsoluteUs(target_pts_us),
                                 ));
                             }
-                            self.damage.mark(hud_capsule_bounds(&self.layout));
+                            self.mark_controls();
                         }
                         DragTarget::Volume => {
                             let vol = self.layout.volume_at(x);
                             self.dispatch_command(TransportCommand::SetVolume(vol));
                         }
                         DragTarget::Still => self.with_still(|still, _| still.drag(x, y)),
+                        DragTarget::StillBar => {
+                            let part = self.layout.still_fraction_at(x);
+                            self.with_still(|still, _| still.hold_bar(part));
+                        }
                     }
                 } else {
                     if let Some(still) = self.still.as_mut()
@@ -3296,10 +3446,10 @@ impl AppWindowHandler for MediaApp {
                     let next_hover = self.layout.hit_test(x, y);
                     if next_hover != self.hovered {
                         if let Some(prev) = self.hovered {
-                            self.damage.mark(control_damage_rect(&self.layout, prev));
+                            self.damage.mark(control_bounds(&self.layout, prev));
                         }
                         if let Some(next) = next_hover {
-                            self.damage.mark(control_damage_rect(&self.layout, next));
+                            self.damage.mark(control_bounds(&self.layout, next));
                         }
                         self.hovered = next_hover;
                     }
@@ -3335,7 +3485,7 @@ impl AppWindowHandler for MediaApp {
                 }
                 if self.dragging.is_none() {
                     if let Some(prev) = self.hovered.take() {
-                        self.damage.mark(control_damage_rect(&self.layout, prev));
+                        self.damage.mark(control_bounds(&self.layout, prev));
                     }
                     if self.scrub.is_visible() {
                         self.scrub.on_hover_leave();
@@ -3345,12 +3495,13 @@ impl AppWindowHandler for MediaApp {
             }
             AppWindowEvent::CaptureLost => {
                 self.with_still(|still, _| still.let_go());
+                self.with_still(|still, _| still.let_go_of_bar());
                 if self.dragging.take().is_some() {
                     let _ = self.scrub.on_drag_end(false);
-                    self.damage.mark(hud_capsule_bounds(&self.layout));
+                    self.mark_controls();
                 }
                 if let Some(prev) = self.pressed.take() {
-                    self.damage.mark(control_damage_rect(&self.layout, prev));
+                    self.damage.mark(control_bounds(&self.layout, prev));
                 }
             }
             AppWindowEvent::MouseDown { x, y, button, .. } => {
@@ -3369,12 +3520,12 @@ impl AppWindowHandler for MediaApp {
                         self.damage.mark(top_bar_bounds(&self.layout));
                     } else if let Some(ctrl) = self.layout.hit_test(x, y) {
                         if let Some(prev) = self.focused {
-                            self.damage.mark(control_damage_rect(&self.layout, prev));
+                            self.damage.mark(control_bounds(&self.layout, prev));
                         }
                         self.pressed = Some(ctrl);
                         self.focused = Some(ctrl);
                         self.focus_ring = false;
-                        self.damage.mark(control_damage_rect(&self.layout, ctrl));
+                        self.damage.mark(control_bounds(&self.layout, ctrl));
                         match ctrl {
                             Control::SeekBar => {
                                 self.dragging = Some(DragTarget::SeekBar);
@@ -3395,13 +3546,20 @@ impl AppWindowHandler for MediaApp {
                                 let vol = self.layout.volume_at(x);
                                 self.dispatch_command(TransportCommand::SetVolume(vol));
                             }
+                            Control::StillBar => {
+                                self.dragging = Some(DragTarget::StillBar);
+                                window.capture_pointer();
+                                let part = self.layout.still_fraction_at(x);
+                                self.with_still(|still, _| still.hold_bar(part));
+                            }
                             _ => {}
                         }
                     } else {
                         if let Some(prev) = self.focused.take() {
-                            self.damage.mark(control_damage_rect(&self.layout, prev));
+                            self.damage.mark(control_bounds(&self.layout, prev));
                         }
-                        let is_over = self.layout.is_over_chrome(x, y, self.playlist_open);
+                        let is_over = self.layout.is_over_chrome(x, y, self.playlist_open)
+                            || self.layout.is_on_glass(x, y);
                         let shows = self.motion.hud_alpha.value > 0.15;
                         if let Some(still) = self.still.as_mut()
                             && !(is_over && shows)
@@ -3444,13 +3602,15 @@ impl AppWindowHandler for MediaApp {
                             }
                         } else if matches!(drag, DragTarget::Still) {
                             self.with_still(|still, _| still.let_go());
+                        } else if matches!(drag, DragTarget::StillBar) {
+                            self.with_still(|still, _| still.let_go_of_bar());
                         } else {
                             self.persist_prefs();
                         }
                         self.pressed = None;
-                        self.damage.mark(hud_capsule_bounds(&self.layout));
+                        self.mark_controls();
                     } else if let Some(pressed) = self.pressed.take() {
-                        self.damage.mark(control_damage_rect(&self.layout, pressed));
+                        self.damage.mark(control_bounds(&self.layout, pressed));
                         if self.layout.hit_test(x, y) == Some(pressed) {
                             self.activate_control(window, pressed);
                         }
@@ -3458,7 +3618,10 @@ impl AppWindowHandler for MediaApp {
                 }
             }
             AppWindowEvent::DoubleClick { x, y, .. } => {
-                if self.layout.hit_test(x, y).is_none() && self.layout.stage_rect.contains(x, y) {
+                let is_on_glass = self.motion.hud_alpha.value > 0.15
+                    && (self.layout.is_on_glass(x, y)
+                        || self.layout.is_over_chrome(x, y, self.playlist_open));
+                if !is_on_glass && self.layout.stage_rect.contains(x, y) {
                     let next = !window.is_full_screen();
                     let _ = window.set_full_screen(next);
                     self.damage.mark_full();
@@ -3472,6 +3635,7 @@ impl AppWindowHandler for MediaApp {
                 mods,
                 ..
             } => {
+                self.last_pointer_activity = Instant::now();
                 if self.dragging.is_none() {
                     if self.playlist_open && self.layout.playlist_list_rect.contains(x, y) {
                         let content_h = self.playlist.len() as f32
@@ -3480,7 +3644,7 @@ impl AppWindowHandler for MediaApp {
                             (content_h - self.layout.playlist_list_rect.height).max(0.0);
                         self.playlist_scroll_px =
                             (self.playlist_scroll_px - delta_y * 40.0).clamp(0.0, max_scroll);
-                        self.damage.mark(self.layout.playlist_drawer);
+                        self.damage.mark(list_bounds(&self.layout));
                     } else if self.still.is_some() {
                         let (turned, held) = ((delta_x, delta_y), (mods.ctrl, mods.shift));
                         self.with_still(|still, engine| still.wheel((x, y), turned, held, engine));
@@ -3538,9 +3702,10 @@ impl AppWindowHandler for MediaApp {
                 self.scrub.on_hover_leave();
                 self.thumb_worker.cancel_pending();
                 release_minimized_buffers(&mut self.pixels, &mut self.damage);
-                if let Some(film) = &self.presenter {
+                if let Some(film) = &mut self.presenter {
                     film.rest();
                 }
+                self.scene.rest();
                 if let Some(still) = self.still.as_mut() {
                     still.rest();
                 }
@@ -3570,9 +3735,10 @@ impl AppWindowHandler for MediaApp {
                 }
                 if !focused && self.dragging.take().is_some() {
                     self.with_still(|still, _| still.let_go());
+                    self.with_still(|still, _| still.let_go_of_bar());
                     window.release_pointer();
                     let _ = self.scrub.on_drag_end(false);
-                    self.damage.mark(hud_capsule_bounds(&self.layout));
+                    self.mark_controls();
                 }
             }
             AppWindowEvent::SystemThemeChanged(dark) => {
@@ -3597,6 +3763,7 @@ impl AppWindowHandler for MediaApp {
             AppWindowEvent::WorkerWake => {
                 self.drain_async_channels(window);
                 self.hear_still();
+                self.hear_cover();
                 self.present_pending_video_frames(false);
             }
             AppWindowEvent::AnimationTick => {
@@ -3606,6 +3773,7 @@ impl AppWindowHandler for MediaApp {
 
                 self.drain_async_channels(window);
                 self.hear_still();
+                self.hear_cover();
                 self.present_pending_video_frames(false);
 
                 // Poll debounced scrub hover thumbnail dispatch (video streams only).
@@ -3630,18 +3798,17 @@ impl AppWindowHandler for MediaApp {
                 }
                 let prev_seek_knob = self.motion.seek_knob.value;
                 let prev_vol_knob = self.motion.vol_knob.value;
+                let prev_still_knob = self.motion.still_knob.value;
                 let prev_drawer = self.motion.playlist_slide.value;
                 if self.motion.step(dt, pref) {
                     if (self.motion.seek_knob.value - prev_seek_knob).abs() > 1e-4
                         || (self.motion.vol_knob.value - prev_vol_knob).abs() > 1e-4
+                        || (self.motion.still_knob.value - prev_still_knob).abs() > 1e-4
                     {
-                        self.damage.mark(hud_capsule_bounds(&self.layout));
+                        self.mark_controls();
                     }
                     if (self.motion.playlist_slide.value - prev_drawer).abs() > 0.002 {
                         self.recompute_layout(window);
-                        self.update_presenter_layer_bounds();
-                        self.pending_presenter_resize = true;
-                        self.last_resize_at = None;
                         self.damage.mark_full();
                     }
                 }
@@ -3688,9 +3855,13 @@ impl AppWindowHandler for MediaApp {
         if std::mem::take(&mut self.title_dirty) {
             self.update_window_title(window);
         }
+        if !self.minimized {
+            self.sync_preview();
+            self.recompute_layout(window);
+        }
         self.sync_still(window);
         if !self.minimized {
-            self.show_still(window);
+            self.show_below(window);
             self.sync_glass_backdrop_width(window);
             self.sync_dynamic_ui_damage();
         }
@@ -3707,8 +3878,9 @@ impl AppWindowHandler for MediaApp {
         let (local_anchor, placement) = match kind {
             PendingMenuKind::Context { anchor } => (anchor, AnchorPlacement::Cursor),
             PendingMenuKind::Subtitles { anchor, placement } => (anchor, placement),
-            PendingMenuKind::Speed { anchor } => (anchor, AnchorPlacement::Above),
-            PendingMenuKind::Options { anchor } => (anchor, AnchorPlacement::BelowRight),
+            PendingMenuKind::Speed { anchor, placement }
+            | PendingMenuKind::Zoom { anchor, placement }
+            | PendingMenuKind::Options { anchor, placement } => (anchor, placement),
         };
         let screen_anchor = window.client_to_screen(local_anchor.0, local_anchor.1);
         let monitor_rect = window.monitor_rect();
@@ -3905,7 +4077,7 @@ mod tests {
                     hud_alpha: 0.0,
                     subtitle_key: Some(sub_key_a),
                     chapter_idx: None,
-                    scrub_bounds: None,
+                    scrub: None,
                     scrub_hover_sec: None,
                     scrub_chapter_idx: None,
                     scrub_thumb_stamp: None,
@@ -3932,7 +4104,7 @@ mod tests {
                 hud_alpha: 0.0,
                 subtitle_key: Some(sub_key_b),
                 chapter_idx: None,
-                scrub_bounds: None,
+                scrub: None,
                 scrub_hover_sec: None,
                 scrub_chapter_idx: None,
                 scrub_thumb_stamp: None,
@@ -3982,7 +4154,7 @@ mod tests {
                 hud_alpha: 1.0,
                 subtitle_key: None,
                 chapter_idx: None,
-                scrub_bounds: None,
+                scrub: None,
                 scrub_hover_sec: None,
                 scrub_chapter_idx: None,
                 scrub_thumb_stamp: None,
@@ -4005,7 +4177,7 @@ mod tests {
                 hud_alpha: 1.0,
                 subtitle_key: None,
                 chapter_idx: None,
-                scrub_bounds: None,
+                scrub: None,
                 scrub_hover_sec: None,
                 scrub_chapter_idx: None,
                 scrub_thumb_stamp: None,
@@ -4085,14 +4257,15 @@ mod tests {
             playlist_len: 0,
             playlist_scroll_px: 0.0,
         });
-        let pop_a = scrub_popover_bounds(&layout, 0.25, true, 160, 90, false);
-        let pop_b = scrub_popover_bounds(&layout, 0.50, true, 160, 90, false);
+        let pop_a = layout.scrub_popover_rect(0.25, true, 160, 90, false);
+        let pop_b = layout.scrub_popover_rect(0.50, true, 160, 90, false);
+        let round = |rect| plate_bounds(rect, layout.scale);
         let mut prev = UiVisualState {
             elapsed_sec: 10,
             seek_px: ((10_000_000.0 / 120_000_000.0) * layout.seek_track.width as f64).round()
                 as i32,
             hud_alpha_q: 255,
-            scrub_bounds: Some(pop_a),
+            scrub: Some((pop_a, 255)),
             scrub_hover_sec: Some(30),
             scrub_chapter_idx: None,
             scrub_thumb_stamp: Some((30_000_000, 160, 90)),
@@ -4112,7 +4285,7 @@ mod tests {
                 hud_alpha: 1.0,
                 subtitle_key: None,
                 chapter_idx: None,
-                scrub_bounds: Some(pop_a),
+                scrub: Some((pop_a, 255)),
                 scrub_hover_sec: Some(30),
                 scrub_chapter_idx: None,
                 scrub_thumb_stamp: Some((30_000_000, 160, 90)),
@@ -4135,7 +4308,7 @@ mod tests {
                 hud_alpha: 1.0,
                 subtitle_key: None,
                 chapter_idx: None,
-                scrub_bounds: Some(pop_b),
+                scrub: Some((pop_b, 255)),
                 scrub_hover_sec: Some(60),
                 scrub_chapter_idx: None,
                 scrub_thumb_stamp: Some((30_000_000, 160, 90)),
@@ -4145,7 +4318,7 @@ mod tests {
         );
         assert!(moved.is_dirty());
         assert!(!moved.full);
-        assert_eq!(moved.parts, vec![pop_a, pop_b]);
+        assert_eq!(moved.parts, vec![round(pop_a), round(pop_b)]);
 
         // Arriving thumbnail updates ONLY the current popover rect.
         let mut thumb_arrived = Damage::CLEAN;
@@ -4160,7 +4333,7 @@ mod tests {
                 hud_alpha: 1.0,
                 subtitle_key: None,
                 chapter_idx: None,
-                scrub_bounds: Some(pop_b),
+                scrub: Some((pop_b, 255)),
                 scrub_hover_sec: Some(60),
                 scrub_chapter_idx: None,
                 scrub_thumb_stamp: Some((60_000_000, 160, 90)),
@@ -4170,7 +4343,32 @@ mod tests {
         );
         assert!(thumb_arrived.is_dirty());
         assert!(!thumb_arrived.full);
-        assert_eq!(thumb_arrived.parts, vec![pop_b]);
+        assert_eq!(thumb_arrived.parts, vec![round(pop_b)]);
+
+        // Over the buttons at the right it takes their place, and they are drawn anew with it.
+        let pop_c = layout.scrub_popover_rect(1.0, true, 160, 90, false);
+        let mut over = Damage::CLEAN;
+        compute_dynamic_damage(
+            &mut prev,
+            &DynamicUiInput {
+                layout: &layout,
+                has_media: true,
+                has_video: true,
+                position_us: 10_000_000,
+                duration_us: Some(120_000_000),
+                hud_alpha: 1.0,
+                subtitle_key: None,
+                chapter_idx: None,
+                scrub: Some((pop_c, 255)),
+                scrub_hover_sec: Some(119),
+                scrub_chapter_idx: None,
+                scrub_thumb_stamp: Some((60_000_000, 160, 90)),
+                status_banner: None,
+            },
+            &mut over,
+        );
+        let tools = control_bounds(&layout, Control::SpeedMenu);
+        assert_eq!(over.parts, vec![round(pop_b), round(pop_c), tools]);
     }
 
     #[test]

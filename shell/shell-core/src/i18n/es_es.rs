@@ -2683,6 +2683,8 @@ pub const MEDIA: MediaStrings = MediaStrings {
     fit_window: "Ajustar a la ventana",
     fit_width: "Ajustar al ancho",
     page_of: "Página {0} de {1}",
+    number_of: "{0} de {1}",
+    frame_of: "Cuadro {0} de {1}",
     text_cut: "Solo se muestra el principio",
     error_locked: "Este PDF pide una contraseña para abrirse.",
     filter_media_files: "Archivos multimedia",

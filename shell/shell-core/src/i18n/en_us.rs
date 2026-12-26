@@ -2670,6 +2670,8 @@ pub const MEDIA: MediaStrings = MediaStrings {
     fit_window: "Fit in Window",
     fit_width: "Fit Width",
     page_of: "Page {0} of {1}",
+    number_of: "{0} of {1}",
+    frame_of: "Frame {0} of {1}",
     text_cut: "Only the beginning is shown",
     error_locked: "This PDF asks for a password to open.",
     filter_media_files: "Media Files",

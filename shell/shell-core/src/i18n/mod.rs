@@ -2610,6 +2610,8 @@ catalog! {
         fit_window,
         fit_width,
         page_of,
+        number_of,
+        frame_of,
         text_cut,
         error_locked,
         filter_media_files,
