@@ -65,13 +65,15 @@ pub fn compare_natural(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// Sorts `entries` in place according to `column`, `order`, and `folders_first`.
+/// Sorts `entries` in place according to `column` and `order`. Folders come before files with
+/// `folders_first`, but only by name, as in macOS: what was added last is on top, whatever it is.
 pub fn sort_entries(
     entries: &mut [FileEntry],
     column: SortColumn,
     order: SortOrder,
     folders_first: bool,
 ) {
+    let folders_first = folders_first && column == SortColumn::Name;
     entries.sort_by(|a, b| {
         if folders_first && a.is_dir != b.is_dir {
             return if a.is_dir {
@@ -157,6 +159,25 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_on_top_only_by_name() {
+        let mut entries = vec![
+            make_entry("old", true, 0, 10),
+            make_entry("new.txt", false, 100, 40),
+            make_entry("recent", true, 0, 30),
+            make_entry("before.txt", false, 500, 20),
+        ];
+        let mut sorted = |column, order| {
+            sort_entries(&mut entries, column, order, true);
+            entries.iter().map(|entry| entry.name.clone()).collect::<Vec<_>>()
+        };
+        for column in [SortColumn::DateAdded, SortColumn::Modified] {
+            assert_eq!(sorted(column, SortOrder::Desc), ["new.txt", "recent", "before.txt", "old"]);
+            assert_eq!(sorted(column, SortOrder::Asc), ["old", "before.txt", "recent", "new.txt"]);
+        }
+        assert_eq!(sorted(SortColumn::Name, SortOrder::Asc), ["old", "recent", "before.txt", "new.txt"]);
+    }
+
+    #[test]
     fn sort_entries_respects_folders_first_and_direction() {
         let mut entries = vec![
             make_entry("zebra.txt", false, 100, 10),
@@ -171,6 +192,7 @@ mod tests {
 
         sort_entries(&mut entries, SortColumn::Size, SortOrder::Desc, true);
         let names_desc: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names_desc, vec!["Alpha", "Docs", "beta.txt", "zebra.txt"]);
+        // The folders have no size known, which is less than any.
+        assert_eq!(names_desc, vec!["beta.txt", "zebra.txt", "Alpha", "Docs"]);
     }
 }

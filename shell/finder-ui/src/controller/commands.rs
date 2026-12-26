@@ -667,6 +667,7 @@ impl FinderController {
             }
             C::ToggleFoldersFirst => {
                 checked = config.folders_first;
+                enabled = self.model.active_sort().0 == SortColumn::Name;
                 (t.folders_on_top, Icon::FoldersFirst, None)
             }
             C::ToggleHidden => {
