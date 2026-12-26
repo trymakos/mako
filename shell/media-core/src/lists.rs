@@ -1,6 +1,6 @@
 //! Lists of films and songs, in the ways other players write them.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The files a list names, where they are. Those of the web are left out: nothing here goes online.
 pub fn files_of(bytes: &[u8], extension: &str, folder: &Path) -> Vec<PathBuf> {
@@ -96,11 +96,34 @@ fn place(name: &str, folder: &Path) -> Option<PathBuf> {
     } else {
         name
     });
+    if is_out_of_reach(&path, folder) {
+        return None;
+    }
     Some(if path.is_absolute() {
         path
     } else {
         folder.join(path)
     })
+}
+
+/// Whether `path` is of another computer, or of a device. Only to look for a file there tells that
+/// computer who is signed in here, so a list may name one only when it came from there itself.
+fn is_out_of_reach(path: &Path, folder: &Path) -> bool {
+    let root = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(root)) => match root.kind() {
+            Prefix::UNC(computer, _) | Prefix::VerbatimUNC(computer, _) => {
+                Some(Some(computer.to_ascii_lowercase()))
+            }
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            _ => Some(None),
+        },
+        _ => None,
+    };
+    match root(path) {
+        None => false,
+        Some(None) => true,
+        there => there != root(folder),
+    }
 }
 
 fn unescaped(name: &str) -> String {
@@ -162,5 +185,43 @@ mod tests {
             ["/m/com espaço.mp3"]
         );
         assert_eq!(names("https://x/y.mp3", "m3u"), Vec::<String>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_list_does_not_make_this_computer_call_another() {
+        let of = |name: &str, folder: &str| {
+            files_of(name.as_bytes(), "m3u", Path::new(folder))
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        for name in [
+            r"\\far\share\a.mp3",
+            "//far/share/a.mp3",
+            "file:////far/share/a.mp3",
+            "file:///%5C%5Cfar/share/a.mp3",
+            r"\\?\UNC\far\share\a.mp3",
+            r"\\.\UNC\far\share\a.mp3",
+            r"\\?\GLOBALROOT\Device\Mup\far\share\a.mp3",
+        ] {
+            let given = of(name, r"C:\Music");
+            assert!(
+                given.iter().all(|p| p.starts_with(r"C:\")),
+                "{name}: {given:?}"
+            );
+            let given = of(name, r"\\near\music");
+            assert!(
+                given.iter().all(|p| p.starts_with(r"\\near\")),
+                "{name}: {given:?}"
+            );
+        }
+        // One that came from there may name what is beside it.
+        assert_eq!(
+            of(r"\\FAR\other\a.mp3", r"\\far\share"),
+            [r"\\FAR\other\a.mp3"]
+        );
+        assert_eq!(of("a.mp3", r"\\far\share"), [r"\\far\share\a.mp3"]);
+        assert_eq!(of(r"D:\a.mp3", r"C:\Music"), [r"D:\a.mp3"]);
     }
 }
