@@ -45,9 +45,11 @@ impl AdaptiveMediaBackend {
         } else {
             ActiveEngine::MediaFoundation
         };
+        let mut mf = MediaFoundationBackend::new();
+        mf.set_d3d11_device(d3d11_device.clone());
         Self {
             ffmpeg: FfmpegMediaBackend::new(d3d11_device),
-            mf: MediaFoundationBackend::new(),
+            mf,
             active: initial,
         }
     }
@@ -56,6 +58,12 @@ impl AdaptiveMediaBackend {
         self.ffmpeg = self.ffmpeg.with_event_waker(waker.clone());
         self.mf = self.mf.with_event_waker(waker);
         self
+    }
+
+    /// Updates the video-capable D3D11 device shared with hardware decoders on the next `open()`.
+    pub fn set_d3d11_device(&mut self, device: Option<ID3D11Device>) {
+        self.ffmpeg.set_d3d11_device(device.clone());
+        self.mf.set_d3d11_device(device);
     }
 
     pub fn set_audio_producer(&mut self, producer: crate::media::AudioRingProducer, format: AudioFormat) {
