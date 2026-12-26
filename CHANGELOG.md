@@ -307,6 +307,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Fixed
 
+- **Nothing changes as an opening animation ends.** The window that had the front loses its shadow and its Marbles' colours while the new one grows, not all at once after it; what the new window draws meanwhile is in the animation; and one that is clicked in the Dock grows with its Marbles lit.
 - **A click in the Dock lifts a window that was left under another.** A window that had the keyboard while another lay over it stayed there, however many times its icon was clicked: Windows leaves the order as it is for the window that is in front already.
 - **What `Win`+`E` opens stays in front.** The Finder opened with its animation and then went behind the app in use: Windows gives the front to what a click opens, not to what a key does. *Activity* with `Ctrl`+`Shift`+`Esc` had the same. If you go to another window meanwhile, that one keeps the front.
 - **Emojis in Notes are in colour, and whole:** one made of several signs, such as a family or a flag, is a single letter to the caret, to Backspace and to the selection.

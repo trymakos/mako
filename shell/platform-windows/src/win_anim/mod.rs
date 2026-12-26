@@ -13,6 +13,8 @@
 mod blink_tests;
 #[cfg(test)]
 mod shadow_film;
+#[cfg(test)]
+mod opening_film;
 mod ahead;
 mod caption;
 mod watchdog;
@@ -1136,6 +1138,14 @@ enum CapturePurpose {
         monitor_bounds: ScreenRect,
         until: Instant,
     },
+    /// What is behind a window that is opening, as it is now, in place of the copy taken before it
+    /// showed (`follow_behind`).
+    LaunchBehind {
+        hwnd: isize,
+        monitor_bounds: ScreenRect,
+        part: ScreenRect,
+        until: Instant,
+    },
 }
 
 struct InFlightCapture {
@@ -1564,6 +1574,12 @@ fn worker_main(
         //     put it up now, then let the app show the window. One about to close asks for its
         //     picture over it, and lets go of what it draws under that.
         for (raw, ask) in opening::drain_requests() {
+            // For `follow_behind`, as the window shows.
+            if ask == opening::Ask::Opening
+                && let Some(bc) = backdrop_cap.as_mut()
+            {
+                bc.prepare(monitor_bounds_for_hwnd(HWND(raw as *mut c_void)));
+            }
             let covered = match ask {
                 opening::Ask::Opening => {
                     cover_opening_mako_window(raw, &settings, &mut pending_launch, &mut renderer)
@@ -1615,6 +1631,14 @@ fn worker_main(
                 ) {
                     next_frame_at = Some(Instant::now() + frame_period);
                     force_immediate_frame = false;
+                    follow_opening(
+                        raw,
+                        &winrt_device,
+                        &wake,
+                        &mut backdrop_cap,
+                        &mut in_flight,
+                        &renderer,
+                    );
                 }
                 pending_launch = None;
             } else if pending.expired(Instant::now()) {
@@ -2032,6 +2056,8 @@ const ANIMATE_FOREIGN_OPEN: bool = false;
 
 /// How long a window that just appeared waits for the screen behind it before it is left alone.
 const OPEN_BACKDROP_TIMEOUT: Duration = Duration::from_millis(200);
+/// Longest what is behind a window that opens is followed. It ends with the animation.
+const BEHIND_FOLLOWED: Duration = Duration::from_secs(1);
 /// A desktop capture's first frames after its window list changes show bare wallpaper where
 /// windows are; the full frame follows within about this long (see `dwm_capture.rs`).
 const BACKDROP_SETTLE: Duration = Duration::from_millis(70);
@@ -2117,7 +2143,8 @@ fn wait_next_cycle(
                     .map(|session| session.started_at + *settle)
                     .filter(|at| *at > now)
                     .unwrap_or(*deadline),
-                CapturePurpose::OpenLiveBackdrop { until: deadline, .. } => *deadline,
+                CapturePurpose::OpenLiveBackdrop { until: deadline, .. }
+                | CapturePurpose::LaunchBehind { until: deadline, .. } => *deadline,
                 CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
                     now + Duration::from_millis(8)
                 }
@@ -3792,7 +3819,12 @@ fn prewarm_maximize_backdrop(
     renderer: &OverlayRenderer,
     in_flight: &mut Vec<InFlightCapture>,
 ) {
-    if !settings.top_scale_active() {
+    // A picture asked for now would change what `follow_behind` leaves out, and put the window it
+    // follows behind itself. Coming to the front is one of what asks for this one.
+    let following = in_flight
+        .iter()
+        .any(|cap| matches!(cap.purpose, CapturePurpose::LaunchBehind { .. }));
+    if !settings.top_scale_active() || following {
         return;
     }
     let already_in_flight = in_flight.iter().any(|cap| {
@@ -3829,6 +3861,62 @@ fn prewarm_maximize_backdrop(
             },
         });
     }
+}
+
+/// A window that opens grows in as its first frame, over a copy of the screen taken before it
+/// showed. Both go on changing: the window as it draws what was not there yet, what had the front
+/// as it gives it up (its shadow, its marbles, its title bar). Held still, that would only be seen
+/// as the animation ends, all at once. So both are followed live while it runs.
+fn follow_opening(
+    raw: isize,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    backdrop_cap: &mut Option<BackdropCapturer>,
+    in_flight: &mut Vec<InFlightCapture>,
+    renderer: &OverlayRenderer,
+) {
+    if let Some(window) = extended_frame_bounds(HWND(raw as *mut c_void)) {
+        schedule_live_secondary_capture(raw, window, Duration::ZERO, winrt_device, wake, in_flight);
+    }
+    follow_behind(raw, winrt_device, wake, backdrop_cap, in_flight, renderer);
+}
+
+/// The other side of [`follow_opening`]: the screen behind the window, without it.
+fn follow_behind(
+    raw: isize,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    backdrop_cap: &mut Option<BackdropCapturer>,
+    in_flight: &mut Vec<InFlightCapture>,
+    renderer: &OverlayRenderer,
+) {
+    let (Some(bc), Some((monitor, part))) = (backdrop_cap.as_mut(), renderer.behind_of_launch(raw))
+    else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut c_void);
+    // What the glass of the Docks does not see, the window itself and the shadow it casts.
+    let mut left_out: Vec<isize> =
+        renderer.glass_captures().iter().flat_map(CaptureSource::left_out).collect();
+    left_out.extend([raw, renderer.overlay_hwnd().0 as isize]);
+    left_out.extend(crate::settings_shadow::cast_by(hwnd).map(|cast| cast.window));
+    left_out.sort_unstable();
+    left_out.dedup();
+    let left_out: Vec<HWND> = left_out.into_iter().map(|w| HWND(w as *mut c_void)).collect();
+    let Some(session) = bc.start_capture(winrt_device, monitor, &left_out, wake) else {
+        capture_log(&format!("launch: hwnd={raw:#x}: nothing live behind it"));
+        return;
+    };
+    in_flight.push(InFlightCapture {
+        win_session: Some(session),
+        starting: None,
+        purpose: CapturePurpose::LaunchBehind {
+            hwnd: raw,
+            monitor_bounds: monitor,
+            part,
+            until: Instant::now() + BEHIND_FOLLOWED,
+        },
+    });
 }
 
 /// Active pointer tear-off (`dragging == true`) settles faster so the shrinking window catches
@@ -4172,18 +4260,30 @@ fn poll_in_flight_captures(
                 deadline,
             } => {
                 if let Some(session) = &cap.win_session {
+                    // A window brought forward goes on changing as it takes the front (its marbles
+                    // come on over some frames): its picture follows it for as long as it grows.
+                    let follows = renderer.activation_confirmed(*hwnd).is_some();
+                    if follows {
+                        // The worker wakes for the deadline: one left behind would have it spin.
+                        *deadline = (*deadline).max(now + LIVE_FRAME_WAIT);
+                    }
                     if let Some(frame) = session.take_settled_frame(*settle) {
                         let tex =
                             copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                                 .ok();
                         // An app that just came back may show nothing but its background until it
                         // has drawn itself: the picture stays over it, and is not replaced by that.
-                        let blank = tex.as_ref().is_some_and(|tex| {
-                            renderer
-                                .picture_of(*hwnd)
-                                .or_else(|| cache.peek(*hwnd).map(|before| &before.texture))
-                                .is_some_and(|before| shows_nothing_of(&device, &context, tex, before))
-                        });
+                        // Asked only until a drawn frame is up: it reads both pictures back from
+                        // the GPU, too dear for every frame of a window being followed.
+                        let blank = !renderer.has_live_picture(*hwnd)
+                            && tex.as_ref().is_some_and(|tex| {
+                                renderer
+                                    .picture_of(*hwnd)
+                                    .or_else(|| cache.peek(*hwnd).map(|before| &before.texture))
+                                    .is_some_and(|before| {
+                                        shows_nothing_of(&device, &context, tex, before)
+                                    })
+                            });
                         if blank {
                             if renderer.wait_until_drawn(*hwnd) {
                                 capture_log(&format!("genie: hwnd={hwnd:#x} has not drawn itself yet"));
@@ -4191,7 +4291,7 @@ fn poll_in_flight_captures(
                             }
                             done = now >= *deadline;
                         } else {
-                            done = true;
+                            done = !follows;
                         }
                         if let Some(tex) = tex.filter(|_| !blank) {
                             let cached_rc = extended_frame_bounds(HWND(*hwnd as *mut c_void))
@@ -4388,6 +4488,27 @@ fn poll_in_flight_captures(
                     let _ = frame.Close();
                     if let Some(btex) = btex {
                         renderer.set_backdrop_for(*hwnd, AnimKind::ScaleOpen, btex);
+                    }
+                }
+            }
+            CapturePurpose::LaunchBehind {
+                hwnd,
+                monitor_bounds,
+                part,
+                until,
+            } => {
+                if renderer.behind_of_launch(*hwnd).is_none() || now >= *until {
+                    done = true;
+                } else if let Some(session) = &cap.win_session
+                    // The first frames show bare wallpaper where windows are.
+                    && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
+                {
+                    let btex = backdrop_cap.as_mut().and_then(|bc| {
+                        bc.composite_part(&device, &context, &frame, *monitor_bounds, *part)
+                    });
+                    let _ = frame.Close();
+                    if let Some(btex) = btex {
+                        renderer.set_live_behind(*hwnd, btex);
                     }
                 }
             }

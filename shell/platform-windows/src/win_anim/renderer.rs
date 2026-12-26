@@ -1411,6 +1411,28 @@ impl OverlayRenderer {
         }
     }
 
+    /// The display and the part of it that the still copy behind a window that opens covers, while
+    /// it grows in.
+    pub(crate) fn behind_of_launch(&self, hwnd: isize) -> Option<(ScreenRect, ScreenRect)> {
+        self.anims
+            .iter()
+            .flatten()
+            .find(|a| a.hwnd == hwnd && a.kind == AnimKind::ScaleActivate && a.hold.is_none())
+            .map(|a| (a.monitor_bounds, a.backdrop_rect))
+    }
+
+    /// Puts what is behind a window that opens, as it is now, in place of the copy taken before.
+    /// `tex` covers what the copy did, without the Docks, so nothing is left out under their glass.
+    pub(crate) fn set_live_behind(&mut self, hwnd: isize, tex: GpuTexture) {
+        for anim in self.anims.iter_mut().flatten() {
+            if anim.hwnd == hwnd && anim.kind == AnimKind::ScaleActivate && anim.hold.is_none() {
+                anim.glass_patch = Some(GlassPatch { tex: tex.clone(), rect: anim.backdrop_rect });
+                anim.backdrop_tex = Some(tex.clone());
+                self.last_present_static = false;
+            }
+        }
+    }
+
     /// The windows with an animation of `kind` on now.
     pub(crate) fn hwnds_of_kind(&self, kind: AnimKind) -> impl Iterator<Item = isize> + '_ {
         self.anims.iter().flatten().filter(move |a| a.kind == kind).map(|a| a.hwnd)
@@ -1569,10 +1591,11 @@ impl OverlayRenderer {
                         | AnimKind::GenieRestore
                         | AnimKind::ScaleActivate
                 )
-                && anim.secondary_tex.is_none()
+                // A window brought forward keeps being followed: the newest picture of it wins.
+                && (anim.secondary_tex.is_none() || anim.kind == AnimKind::ScaleActivate)
             {
                 anim.secondary_tex = Some(tex);
-                anim.secondary_attached_at = Some(now);
+                anim.secondary_attached_at.get_or_insert(now);
                 self.last_present_static = false;
                 return;
             }
@@ -1588,6 +1611,14 @@ impl OverlayRenderer {
     /// Whether `hwnd` was last seen with nothing drawn.
     pub(crate) fn is_undrawn(&self, hwnd: isize) -> bool {
         self.undrawn == Some(hwnd)
+    }
+
+    /// Whether the window brought forward or opening at `hwnd` has had a drawn frame of it put on
+    /// the overlay already.
+    pub(crate) fn has_live_picture(&self, hwnd: isize) -> bool {
+        self.anims.iter().flatten().any(|a| {
+            a.hwnd == hwnd && a.kind == AnimKind::ScaleActivate && a.secondary_tex.is_some()
+        })
     }
 
     /// The picture that stands for `hwnd` on the overlay.

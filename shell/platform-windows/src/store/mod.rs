@@ -11,6 +11,8 @@ mod pictures;
 mod scene;
 #[cfg(test)]
 mod snapshots;
+#[cfg(test)]
+pub(crate) use snapshots::run_filmed;
 mod sources;
 #[cfg(test)]
 mod tests;

@@ -99,6 +99,36 @@ pub(crate) fn request_close_cover(hwnd: HWND) -> bool {
 #[cfg(test)]
 pub(super) static TEST_OVERLAY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// The window that has the focus in a test's film, as far as it was told.
+#[cfg(test)]
+pub(super) static FILMED_IN_FRONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Shows `hwnd` under the cover of a test's overlay, if there is one, as
+/// `MakoAppWindow::show_opening` does for the user. It is not given the focus: it is only told that it
+/// has it, and the one before that it lost it.
+#[cfg(test)]
+pub(crate) fn show_filmed(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WM_ACTIVATE,
+    };
+    if overlay().is_none() {
+        return false;
+    }
+    request_cover(hwnd);
+    super::shadow_film::in_front(hwnd);
+    // SAFETY: The test's own window, on its own thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    let before = FILMED_IN_FRONT.swap(hwnd.0 as isize, std::sync::atomic::Ordering::AcqRel);
+    // SAFETY: The test's own windows; the other one is only posted to.
+    unsafe {
+        if before != 0 && before != hwnd.0 as isize {
+            let _ = PostMessageW(Some(HWND(before as *mut c_void)), WM_ACTIVATE, WPARAM(0), LPARAM(0));
+        }
+        SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(1)), None);
+    }
+    true
+}
+
 #[cfg(test)]
 fn overlay() -> Option<HWND> {
     let raw = TEST_OVERLAY.load(std::sync::atomic::Ordering::Acquire);

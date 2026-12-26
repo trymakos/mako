@@ -2805,6 +2805,9 @@ impl AppWindowHandler for SettingsApp {
 }
 
 #[cfg(test)]
+pub(crate) use tests::run_filmed;
+
+#[cfg(test)]
 mod tests {
     use super::scene::{SidebarMotion, SliderMotion, SwitchMotion};
     use super::*;
@@ -2876,6 +2879,22 @@ mod tests {
         app.sidebar.snap(&app.layout);
         app.damage = Damage::CLEAN;
         app
+    }
+
+    /// Runs Settings in a window at `rect` that takes no focus, with edits that go nowhere.
+    pub(crate) fn run_filmed(rect: ScreenRect, dark: bool, made: impl FnOnce(windows::Win32::Foundation::HWND)) {
+        let mut window = MakoAppWindow::create(&AppWindowConfig::settings(rect, dark, true)).unwrap();
+        window.open_quietly();
+        let mut app = offscreen_app(Page::General);
+        app.view.appearance.interface =
+            if dark { shell_core::InterfaceTheme::Dark } else { shell_core::InterfaceTheme::Light };
+        app.wake_handle = Some(window.wake_handle());
+        app.wallpaper.load(window.window_rect(), window.wake_handle());
+        app.damage = Damage::FULL;
+        app.set_focused(true);
+        app.paint(&mut window);
+        made(window.hwnd());
+        window.run_event_loop(&mut app);
     }
 
     fn key(vk: u16) -> AppWindowEvent {

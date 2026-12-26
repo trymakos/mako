@@ -2132,6 +2132,9 @@ pub(crate) fn dwm_capture_loop(
                         state.committed_transient_epoch = transient_epoch;
                     }
                     active_excluded = desired_excluded;
+                    if let Ok(mut state) = shared.state.lock() {
+                        state.left_out.clone_from(&active_excluded);
+                    }
                     active_refresh_epoch = refresh_epoch;
                     (elsewhere, came_behind) = (None, false);
                     built_places = building_places;

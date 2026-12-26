@@ -1999,6 +1999,12 @@ impl BackdropCapturer {
         })
     }
 
+    /// Asks for the wallpaper of `display`, for a capture to be asked for in a moment: nothing is
+    /// composed until it is there.
+    pub(crate) fn prepare(&mut self, display: ScreenRect) {
+        self.load_wallpaper(display);
+    }
+
     /// Starts a 1-frame excluded-window DWM visual capture for `monitor_bounds`.
     /// IMPORTANT: Never calls `set_excluded_from_live_preview` on external app HWNDs —
     /// exclusion is passed strictly through `phwnds_exclude` of `DwmpUpdateSharedMultiWindowVisual`.
@@ -2065,6 +2071,24 @@ impl BackdropCapturer {
         monitor_bounds: ScreenRect,
         excluded_hwnd: Option<isize>,
     ) -> Option<GpuTexture> {
+        let tex = self.composite_part(device, context, frame, monitor_bounds, monitor_bounds)?;
+        self.cached_backdrop = Some((monitor_bounds, excluded_hwnd, tex.clone(), Instant::now()));
+        Some(tex)
+    }
+
+    /// `part` of the display at `monitor_bounds` as the frame has it, over the wallpaper.
+    pub(crate) fn composite_part(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &Direct3D11CaptureFrame,
+        monitor_bounds: ScreenRect,
+        part: ScreenRect,
+    ) -> Option<GpuTexture> {
+        let origin = (
+            u32::try_from(part.x - monitor_bounds.x).ok()?,
+            u32::try_from(part.y - monitor_bounds.y).ok()?,
+        );
         // Nothing to do before the wallpaper is there.
         self.wallpaper_for(monitor_bounds)?;
         let surface = frame.Surface().ok()?;
@@ -2076,8 +2100,8 @@ impl BackdropCapturer {
         unsafe { device.CreateShaderResourceView(&desktop_tex, None, Some(&mut desktop_srv)) }.ok()?;
         let desktop_srv = desktop_srv?;
 
-        let w = monitor_bounds.width.max(1) as u32;
-        let h = monitor_bounds.height.max(1) as u32;
+        let w = part.width.max(1) as u32;
+        let h = part.height.max(1) as u32;
         let out_desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -2108,18 +2132,16 @@ impl BackdropCapturer {
                     &out_rtv,
                     &desktop_srv,
                     self.wallpaper_for(monitor_bounds)?,
-                    (0, 0),
+                    origin,
                     (w, h),
                     None,
                 )
                 .ok()?;
-            let gpu_tex = GpuTexture {
+            Some(GpuTexture {
                 _texture: out_tex,
                 srv: out_srv,
                 bytes: (w as usize) * (h as usize) * 4,
-            };
-            self.cached_backdrop = Some((monitor_bounds, excluded_hwnd, gpu_tex.clone(), Instant::now()));
-            Some(gpu_tex)
+            })
         }
     }
 

@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_FRAME_INFO;
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Interface, w};
 
 use super::blink_tests::{anim, colour_window, play, pump, second_display, show};
@@ -65,7 +66,7 @@ unsafe extern "system" fn app_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 
 /// In front of the windows that are not always on top, as an app's window is and no further: the
 /// overlay goes over it. Of one that does not show now: for a moment it is on top of all.
-fn in_front(window: HWND) {
+pub(super) fn in_front(window: HWND) {
     // SAFETY: Moves a window of the test's own, which never takes the focus.
     unsafe {
         for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
@@ -173,18 +174,18 @@ impl Drop for App {
     }
 }
 
-fn wait(ms: u64) {
+pub(super) fn wait(ms: u64) {
     pump();
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-struct Frame {
-    at: Instant,
-    pixels: Vec<u32>,
+pub(super) struct Frame {
+    pub(super) at: Instant,
+    pub(super) pixels: Vec<u32>,
 }
 
 /// Every frame the display showed of `stage` until `stop`.
-fn film(stage: ScreenRect, stop: &AtomicBool, ready: &AtomicBool) -> Vec<Frame> {
+pub(super) fn film(stage: ScreenRect, stop: &AtomicBool, ready: &AtomicBool) -> Vec<Frame> {
     let (adapter, output, display) = second_display().expect("display");
     let mut frames = Vec::new();
     let (mut device, mut context) = (None, None);
@@ -239,7 +240,8 @@ fn film(stage: ScreenRect, stop: &AtomicBool, ready: &AtomicBool) -> Vec<Frame> 
             if info.LastPresentTime != 0
                 && let Some(tex) = frame.and_then(|f| f.cast::<ID3D11Texture2D>().ok())
             {
-                let at = Instant::now();
+                // When it was put on screen, not when this thread got to it.
+                let at = presented_at(info.LastPresentTime);
                 context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &tex, 0, Some(&raw const part));
                 let mut map = D3D11_MAPPED_SUBRESOURCE::default();
                 context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut map)).expect("map");
@@ -257,6 +259,18 @@ fn film(stage: ScreenRect, stop: &AtomicBool, ready: &AtomicBool) -> Vec<Frame> 
         }
     }
     frames
+}
+
+/// The `Instant` of a time on the performance counter, which `Instant` counts in too.
+fn presented_at(ticks: i64) -> Instant {
+    let (mut now, mut each_second) = (0i64, 0i64);
+    // SAFETY: Both only write to the number given.
+    unsafe {
+        QueryPerformanceCounter(&raw mut now).expect("a performance counter");
+        QueryPerformanceFrequency(&raw mut each_second).expect("its rate");
+    }
+    let ago = now.saturating_sub(ticks).max(0) as u64;
+    Instant::now() - Duration::from_micros(ago.saturating_mul(1_000_000) / each_second.max(1) as u64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,7 +351,7 @@ impl Film {
 
 /// Has the capture take in what opened or closed, as the window tracker does, and waits until it
 /// did.
-fn settle(capture: &DockCapture, stage: ScreenRect) {
+pub(super) fn settle(capture: &DockCapture, stage: ScreenRect) {
     capture.source().request_visual_refresh();
     let until = Instant::now() + Duration::from_secs(3);
     wait(60);

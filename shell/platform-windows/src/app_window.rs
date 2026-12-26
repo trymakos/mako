@@ -942,6 +942,10 @@ impl MakoAppWindow {
     /// Takes `hwnd`, not `&self`: the window's messages are handled while it waits and shows.
     pub(crate) fn show_opening(hwnd: HWND, quiet: bool) {
         if quiet {
+            #[cfg(test)]
+            if crate::win_anim::opening::show_filmed(hwnd) {
+                return;
+            }
             // SAFETY: Displays the app window, and leaves the focus where it is.
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             return;

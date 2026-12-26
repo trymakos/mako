@@ -732,6 +732,9 @@ pub(crate) struct State {
     /// Windows left out of the capture besides the clients: the window-animation overlay, whose
     /// frames reach the crops through `overlay_feed` instead.
     pub(crate) transient_excluded: Vec<isize>,
+    /// What DWM leaves out of the capture now, all of it: for another capture of the screen as the
+    /// glass sees it (`CaptureSource::left_out`).
+    pub(crate) left_out: Vec<isize>,
     /// Bumped by every change of `transient_excluded`.
     pub(crate) transient_epoch: u64,
     /// The newest `transient_epoch` the worker has committed to DWM.
@@ -767,6 +770,7 @@ impl State {
             wallpaper_epoch: 0,
             stop: false,
             transient_excluded: Vec::new(),
+            left_out: Vec::new(),
             transient_epoch: 0,
             committed_transient_epoch: 0,
             overlay_feed: None,
@@ -949,6 +953,11 @@ pub(crate) fn menu_adapter(ctx: &DCompContext) -> Option<IDXGIAdapter> {
 pub struct CaptureSource(Arc<CaptureWorker>);
 
 impl CaptureSource {
+    /// The windows this capture does not see: the Docks and what is theirs, its host, the overlay.
+    pub(crate) fn left_out(&self) -> Vec<isize> {
+        self.0.shared.state.lock().map(|state| state.left_out.clone()).unwrap_or_default()
+    }
+
     /// A capture with no crop yet, which follows the display of the first one asked of it: for
     /// glass on a display with no Dock to share one with. It ends with its last holder.
     pub fn start(ctx: &DCompContext) -> Option<Self> {

@@ -483,7 +483,7 @@ fn write_snap(
     std::fs::write(path, crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
 }
 
-fn model(mode: ViewMode, entries: Vec<FileEntry>, theme_mode: FinderThemeMode) -> FinderModel {
+pub(crate) fn model(mode: ViewMode, entries: Vec<FileEntry>, theme_mode: FinderThemeMode) -> FinderModel {
     let home = PathBuf::from(r"C:\Users\Someone");
     let cfg = FinderConfig {
         theme: theme_mode,
@@ -517,7 +517,7 @@ fn model(mode: ViewMode, entries: Vec<FileEntry>, theme_mode: FinderThemeMode) -
     model
 }
 
-fn files() -> Vec<FileEntry> {
+pub(crate) fn files() -> Vec<FileEntry> {
     let day = 24 * 3600;
     [
         ("Projects", "", NOW),

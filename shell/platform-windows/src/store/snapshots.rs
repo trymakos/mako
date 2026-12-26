@@ -21,6 +21,24 @@ pub(super) fn store(width: u32, height: u32, scale: f32, dark: bool, lang: Langu
     store
 }
 
+/// Runs the store in a window at `rect` that takes no focus and asks nobody for apps.
+pub(crate) fn run_filmed(rect: ScreenRect, dark: bool, made: impl FnOnce(windows::Win32::Foundation::HWND)) {
+    let mut window = MakoAppWindow::create(&AppWindowConfig::store(rect, dark, true)).unwrap();
+    window.open_quietly();
+    let (width, height, scale) = window.client_size_and_dpi();
+    let mut app = store(width, height, scale, dark, Language::EnUs);
+    app.glass_behind = window.has_glass_backdrop();
+    app.wallpaper_asked = true;
+    app.wallpaper.load(window.window_rect(), window.wake_handle());
+    app.focused = true;
+    app.lights.state.on_focus_changed(true);
+    app.lights_changed(true);
+    app.fit_window(&mut window);
+    app.paint(&mut window);
+    made(window.hwnd());
+    window.run_event_loop(&mut app);
+}
+
 impl StoreApp {
     /// Takes in what the threads say until they have been quiet for a while.
     fn wait(&mut self, quiet: Duration, most: Duration) {
