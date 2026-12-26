@@ -9,15 +9,17 @@ const COMES: SpringSpec = SpringSpec { stiffness: 529.0, zeta: 1.5, pos_eps: 0.0
 const LEAVES: SpringSpec = SpringSpec { stiffness: 256.0, zeta: 1.1, pos_eps: 0.001, vel_eps: 0.02 };
 /// How far the page under it gives way, of the width.
 const GIVES_WAY: f32 = 0.25;
-/// How long what comes for the new page waits for it to be in its place, at most.
+/// What comes for the new page waits until it is this near its place, of the width: from there on
+/// it hardly moves.
+const NEAR: f32 = 0.015;
+/// And no longer than this, when no frame is drawn.
 const WAITS: Duration = Duration::from_millis(900);
 
 pub(super) struct Passing {
     /// The window as it was, and as it is now.
     frozen: Vec<u32>,
+    /// Empty until it is drawn.
     pub live: Vec<u32>,
-    /// `live` was not drawn yet, or shows another page's layout.
-    pub stale: bool,
     began: Instant,
     opening: bool,
     /// The whole window goes, sidebar and all: a story. The page under it stays where it is.
@@ -30,13 +32,14 @@ impl Passing {
     pub(super) fn new(frozen: Vec<u32>, opening: bool, whole: bool) -> Self {
         let mut covers = DampedSpring::new(if opening { 0.0 } else { 1.0 }, if opening { COMES } else { LEAVES });
         covers.set_target(if opening { 1.0 } else { 0.0 });
-        Self { frozen, live: Vec::new(), stale: true, began: Instant::now(), opening, whole, covers }
+        Self { frozen, live: Vec::new(), began: Instant::now(), opening, whole, covers }
     }
 
     /// Whether what comes for the page has to wait. The Mac's too fills a page when it has arrived:
     /// to draw all of it again for each picture would take the frames it moves with.
     pub(super) fn holds(&self) -> bool {
-        self.began.elapsed() < WAITS
+        let aim = if self.opening { 1.0 } else { 0.0 };
+        (self.covers.value - aim).abs() > NEAR && self.began.elapsed() < WAITS
     }
 
     /// A frame further. Returns whether it is there.
@@ -101,8 +104,14 @@ mod tests {
     fn it_ends_within_a_second() {
         for opening in [true, false] {
             let mut passing = Passing::new(Vec::new(), opening, false);
-            let frames = (0..200).find(|_| passing.step(1.0 / 60.0)).expect("it ends");
+            let mut held = 0;
+            let frames = (0..200).find(|_| {
+                held += i32::from(passing.holds());
+                passing.step(1.0 / 60.0)
+            });
+            let frames = frames.expect("it ends");
             assert!((12..60).contains(&frames), "{frames}");
+            assert!((10..=frames).contains(&held), "what comes waits for most of it: {held} of {frames}");
         }
     }
 }

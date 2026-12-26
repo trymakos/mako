@@ -178,7 +178,8 @@ fn how_long_frames_take() {
         });
         told("the whole page is drawn", whole);
         let page = store.page.clone();
-        let kinds: [(&str, fn(&What) -> bool); 5] = [
+        type Kind = (&'static str, fn(&What) -> bool);
+        let kinds: [Kind; 5] = [
             ("  nothing of the page", |_| false),
             ("  its pictures", |what| matches!(what, What::Picture { .. })),
             ("  its icons", |what| matches!(what, What::Logo(_))),
@@ -203,11 +204,12 @@ fn how_long_frames_take() {
             told("the click", timed(1, || store.go(route.clone())));
             told("the first frame", timed(1, || store.frame_of_passing()));
             told("a frame", timed(9, || store.frame_of_passing()));
-            let stale = timed(9, || {
-                store.passing.as_mut().expect("it is on its way").stale = true;
+            let scrolled = timed(9, || {
+                store.scroller.jump_to(store.scroll + 14.0);
+                store.scrolled();
                 store.frame_of_passing();
             });
-            told("a frame when something came", stale);
+            told("a frame while it scrolls", scrolled);
             store.damage = Damage::default();
             store.passing = None;
             told("something is learned", timed(3, || {

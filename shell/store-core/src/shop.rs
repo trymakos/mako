@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::found::{named_alike, names_of, plain, same_by_installer};
+use crate::found::{Known, named_alike, names_of, plain, words_of};
 use crate::model::{App, AppId, Details, Here, Price, Source, Work};
 use crate::shelves::ChartKey;
 use crate::words::tidy_name;
@@ -62,7 +62,11 @@ pub struct Shop {
     charts: HashMap<ChartKey, Vec<AppId>>,
     alike: HashMap<AppId, Vec<AppId>>,
     locals: Vec<Local>,
+    /// The names of each of `locals`.
+    known: Vec<Known>,
     opens: Vec<Opens>,
+    /// The words of the name of each of `opens`.
+    called: Vec<Vec<String>>,
     /// For each app known, its place in `locals`.
     here: HashMap<AppId, usize>,
     work: HashMap<AppId, Work>,
@@ -121,8 +125,10 @@ impl Shop {
         let packed = |one: &&Opens| one.family.as_ref().is_some_and(|family| app.families.contains(family));
         self.opens.iter().find(packed).or_else(|| {
             names_of(app).into_iter().find_map(|name| {
-                let near = self.opens.iter().filter(|one| named_alike(name, &one.name));
-                near.min_by_key(|one| (plain(&one.name) != plain(name), one.name.len()))
+                let words = words_of(name);
+                let near = self.opens.iter().zip(&self.called).filter(|(_, called)| named_alike(&words, called));
+                let near = near.min_by_key(|(one, called)| (called.concat() != words.concat(), one.name.len()));
+                near.map(|(one, _)| one)
             })
         })
     }
@@ -145,7 +151,8 @@ impl Shop {
             // package of that name, or another maker's app, is another app.
             .or_else(|| {
                 let other = |local: &Local| !app.families.is_empty() && !local.app.families.is_empty();
-                self.locals.iter().position(|local| !other(local) && same_by_installer(app, &local.app))
+                let app = Known::of(app);
+                self.locals.iter().zip(&self.known).position(|(local, known)| !other(local) && app.is(known))
             });
         match found {
             Some(at) => self.here.insert(id.clone(), at),
@@ -217,7 +224,9 @@ impl Shop {
 
     /// All that this PC has.
     pub fn learn_here(&mut self, locals: Vec<Local>, opens: Vec<Opens>) {
+        self.known = locals.iter().map(|local| Known::of(&local.app)).collect();
         self.locals = locals;
+        self.called = opens.iter().map(|one| words_of(&one.name)).collect();
         self.opens = opens;
         self.looked = true;
         self.here.clear();

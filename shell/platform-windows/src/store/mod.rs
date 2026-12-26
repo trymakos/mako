@@ -244,6 +244,10 @@ struct StoreApp {
     slid: i32,
     turns: Vec<Turn>,
     passing: Option<Passing>,
+    /// A page has just come to its place: all of the window is to be shown again.
+    arrived: bool,
+    /// What happens is the next frame, and not something else between two of them.
+    ticked: bool,
 
     field: TextField,
     typing: bool,
@@ -371,6 +375,8 @@ impl StoreApp {
             slid: 0,
             turns: Vec::new(),
             passing: None,
+            arrived: false,
+            ticked: false,
             field: TextField::new("", 120),
             typing: false,
             choosing: false,
@@ -641,9 +647,6 @@ impl StoreApp {
         }
         self.scroller.set_bounds((self.page.height * self.scale).round(), self.height as f32);
         self.scroll = self.scroller.offset().round();
-        if let Some(passing) = &mut self.passing {
-            passing.stale = true;
-        }
         self.place_bar_button();
         old
     }
@@ -748,12 +751,15 @@ impl StoreApp {
 
     /// Keeps what is on the window, for a page to go over it or away from it.
     fn begin_passing(&mut self, opening: bool, story: bool) -> Option<Passing> {
-        let moving = self.passing.take().is_some();
+        let moving = self.passing.take();
         if self.reduced || self.pixels.is_empty() {
             return None;
         }
         let whole = story || self.place().is_story();
-        let page = if moving { self.layer() } else { self.kept() };
+        let page = match moving {
+            Some(passing) => self.live(passing.live),
+            None => self.kept(),
+        };
         Some(Passing::new(page, opening, whole))
     }
 
@@ -1720,11 +1726,17 @@ impl StoreApp {
             });
             self.mark_buttons(|id| moved.contains(id));
         }
-        if let Some(passing) = &mut self.passing
-            && passing.step(dt)
+        if self.passing.as_mut().is_some_and(|passing| passing.step(dt))
+            && let Some(passing) = self.passing.take()
         {
-            self.passing = None;
-            self.damage.mark_full();
+            // The page is drawn already: it is the window from here on, under the marbles.
+            if passing.live.len() == self.pixels.len() {
+                self.pixels = passing.live;
+                self.arrived = true;
+                self.mark_lights();
+            } else {
+                self.damage.mark_full();
+            }
         }
         if self.goes_round() {
             let round: Vec<AppId> = self.shop.working().map(|(id, _)| id.clone()).collect();
@@ -1756,6 +1768,29 @@ impl StoreApp {
 
     /// Draws what changed. What only went elsewhere is moved there.
     fn draw_page(&mut self) -> (Vec<MovedPixels>, Vec<ScreenRect>) {
+        let mut pixels = std::mem::take(&mut self.pixels);
+        let drawn = self.draw_into(&mut pixels, true);
+        self.pixels = pixels;
+        if std::mem::take(&mut self.arrived) {
+            // What the window shows is still the last frame of two pages.
+            return (Vec::new(), vec![ScreenRect::new(0, 0, self.width as i32, self.height as i32)]);
+        }
+        drawn
+    }
+
+    /// The page that moves as it is now, from `pixels`, which have it as it was.
+    fn live(&mut self, mut pixels: Vec<u32>) -> Vec<u32> {
+        if pixels.len() != self.width as usize * self.height as usize {
+            (self.damage, self.slid) = (Damage::default(), 0);
+            return self.layer();
+        }
+        if self.damage.is_dirty() || self.slid != 0 {
+            self.draw_into(&mut pixels, false);
+        }
+        pixels
+    }
+
+    fn draw_into(&mut self, pixels: &mut [u32], marbles: bool) -> (Vec<MovedPixels>, Vec<ScreenRect>) {
         let (width, height) = (self.width as usize, self.height as usize);
         let mut moved = Vec::new();
         let by = std::mem::take(&mut self.slid);
@@ -1766,7 +1801,7 @@ impl StoreApp {
             if new >= y1 - y0 {
                 self.damage.mark(RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32));
             } else {
-                Canvas::new(&mut self.pixels, width, height).slide(ClipRect { x0, y0, x1, y1 }, 0, -by);
+                Canvas::new(pixels, width, height).slide(ClipRect { x0, y0, x1, y1 }, 0, -by);
                 moved.push(MovedPixels { area: ScreenRect::new(x0, y0, x1 - x0, y1 - y0), dx: 0, dy: -by });
                 let from = if by > 0 { y1 - new } else { y0 };
                 self.damage.mark(RectF::new(x0 as f32, from as f32, (x1 - x0) as f32, new as f32));
@@ -1776,22 +1811,20 @@ impl StoreApp {
         // Glass is drawn whole or not at all.
         let glass = [frame.back(), frame.share()].map(|at| inflate(at, 9.0 * self.scale));
         let rects = self.damage.take_rects((width as i32, height as i32), &glass);
-        let view = view!(self);
+        let mut view = view!(self);
+        view.lights = view.lights.filter(|_| marbles);
         for rect in &rects {
             let clip = ClipRect { x0: rect.x, y0: rect.y, x1: rect.right(), y1: rect.bottom() };
-            self.scene.draw(&mut self.pixels, clip, &view);
+            self.scene.draw(pixels, clip, &view);
         }
         (moved, rects)
     }
 
-    /// Two pages at once: one goes over the other, or away from it.
+    /// Two pages at once: one goes over the other, or away from it. The one that stays scrolls and
+    /// changes meanwhile as if it was there already.
     fn draw_passing(&mut self) -> Vec<ScreenRect> {
         let Some(mut passing) = self.passing.take() else { return Vec::new() };
-        if passing.stale {
-            passing.live = self.layer();
-            passing.stale = false;
-        }
-        (self.damage, self.slid) = (Damage::default(), 0);
+        passing.live = self.live(std::mem::take(&mut passing.live));
         let (width, height) = (self.width as usize, self.height as usize);
         let left = if passing.whole { 0 } else { (SIDEBAR * self.scale).round() as usize };
         passing.compose(&mut self.pixels, width, height, left);
@@ -1847,6 +1880,7 @@ impl AppWindowHandler for StoreApp {
     }
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        self.ticked = matches!(event, AppWindowEvent::AnimationTick);
         match event {
             AppWindowEvent::MouseMove { x, y, .. } => {
                 let lights = self.frame().lights();
@@ -1954,7 +1988,8 @@ impl AppWindowHandler for StoreApp {
             AppWindowEvent::AnimationTick => {
                 let passing = self.passing.is_some();
                 self.step(window.refreshed_at());
-                if passing && self.passing.is_none() {
+                // What came meanwhile waited for the page.
+                if passing && !self.passing.as_ref().is_some_and(Passing::holds) {
                     self.hear(window);
                 }
             }
@@ -1993,6 +2028,13 @@ impl StoreApp {
         }
     }
 
+    /// While something moves, what else happens is drawn with its next frame. A page full of pictures
+    /// that come one by one would otherwise be shown once for each, and the frames would wait.
+    /// `moves`: there is a next frame.
+    fn waits_for_its_frame(&self, moves: bool) -> bool {
+        moves && !self.ticked && self.last_tick.is_some() && (self.passing.is_some() || !self.damage.full)
+    }
+
     fn settle_window(&mut self, window: &mut MakoAppWindow) {
         if self.passing.is_none() && !self.damage.is_dirty() && self.slid == 0 && !self.moves() {
             window.set_animating(false);
@@ -2003,6 +2045,10 @@ impl StoreApp {
         let moves = shown && self.moves();
         if self.damage.full {
             self.tell_window(window);
+        }
+        if self.waits_for_its_frame(moves) {
+            window.set_animating(true);
+            return;
         }
         self.paint(window);
         if !moves {

@@ -25,13 +25,19 @@ pub fn plain(text: &str) -> String {
         .collect()
 }
 
+/// The word that tells a maker from another.
+fn maker_word(maker: &str) -> Option<String> {
+    maker.split_whitespace().map(plain).find(|word| word.len() > 2 && word != "the")
+}
+
+/// Whether two makers' words are one's.
+fn one_maker(one: Option<&str>, other: Option<&str>) -> bool {
+    one.zip(other).is_some_and(|(one, other)| one.starts_with(other) || other.starts_with(one))
+}
+
 /// Whether two makers' names are one's: the first words of both are the same.
 fn same_maker(one: &str, other: &str) -> bool {
-    let first = |maker: &str| maker.split_whitespace().map(plain).find(|word| word.len() > 2 && word != "the");
-    match (first(one), first(other)) {
-        (Some(one), Some(other)) => one.starts_with(&other) || other.starts_with(&one),
-        _ => false,
-    }
+    one_maker(maker_word(one).as_deref(), maker_word(other).as_deref())
 }
 
 /// Whether winget's name for `one` tells `other`'s maker and name: "PenLab.PEN" is PenLab's "PEN",
@@ -56,13 +62,50 @@ pub(crate) fn names_of(app: &App) -> Vec<&str> {
     std::iter::once(whole).chain(without_maker(whole, &app.maker)).collect()
 }
 
-/// Whether what is `here` is `app`: of one name and one maker. An app of that maker with a longer
-/// name is another ("Blender 4.5 LTS", "Firefox ESR"). Not every list says who the maker is; a
-/// package of the Store is taken for another's only when it does.
-pub(crate) fn same_by_installer(app: &App, here: &App) -> bool {
-    let named = || names_of(app).iter().any(|name| names_of(here).iter().any(|other| plain(name) == plain(other)));
-    let unsaid = app.families.is_empty() && (app.maker.is_empty() || here.maker.is_empty());
-    named_by_id(here, app) || (unsaid || same_maker(&app.maker, &here.maker)) && named()
+/// An app's names and its maker's, ready to be compared with many others.
+#[derive(Clone, Debug)]
+pub(crate) struct Known {
+    /// Its name, and the same without its maker's.
+    names: Vec<String>,
+    maker: Option<String>,
+    /// Nobody says who its maker is.
+    unsaid: bool,
+    /// It is a package of the Store.
+    packed: bool,
+    /// Its maker and its name as winget's id has them: "PenLab.PEN" is PenLab's "PEN", though winget
+    /// calls it "PEN media player".
+    by_id: Option<(Option<String>, String)>,
+}
+
+impl Known {
+    pub fn of(app: &App) -> Self {
+        let by_id = app.id.id.split_once('.').filter(|_| app.id.source == Source::Winget);
+        Self {
+            names: names_of(app).into_iter().map(plain).collect(),
+            maker: maker_word(&app.maker),
+            unsaid: app.maker.is_empty(),
+            packed: !app.families.is_empty(),
+            by_id: by_id.map(|(maker, name)| (maker_word(maker), plain(name))),
+        }
+    }
+
+    /// Whether what is `here` is this app: of one name and one maker. An app of that maker with a
+    /// longer name is another ("Blender 4.5 LTS", "Firefox ESR"). Not every list says who the maker
+    /// is; a package of the Store is taken for another's only when it does.
+    pub fn is(&self, here: &Self) -> bool {
+        let maker = self.maker.as_deref();
+        let by_id = here.by_id.as_ref().is_some_and(|(whose, name)| {
+            self.names.first() == Some(name) && one_maker(whose.as_deref(), maker)
+        });
+        let unsaid = !self.packed && (self.unsaid || here.unsaid);
+        by_id
+            || self.names.iter().any(|name| here.names.contains(name))
+                && (unsaid || one_maker(maker, here.maker.as_deref()))
+    }
+}
+
+fn same_by_installer(app: &App, here: &App) -> bool {
+    Known::of(app).is(&Known::of(here))
 }
 
 pub(crate) fn same(one: &App, other: &App) -> bool {
@@ -80,11 +123,15 @@ pub(crate) fn same(one: &App, other: &App) -> bool {
         }
 }
 
-/// Whether `listed`, a name in Windows' list, is an app's called `name`: the same, or one of them
-/// begins with the whole words of the other ("Seven" and "Seven File Manager").
-pub(crate) fn named_alike(name: &str, listed: &str) -> bool {
-    let words = |text: &str| text.split_whitespace().map(plain).filter(|word| !word.is_empty()).collect::<Vec<_>>();
-    let (name, listed) = (words(name), words(listed));
+/// A name's words, as `named_alike` compares them.
+pub(crate) fn words_of(name: &str) -> Vec<String> {
+    name.split_whitespace().map(plain).filter(|word| !word.is_empty()).collect()
+}
+
+/// Whether the name in Windows' list with the words `listed` is an app's whose name has the words
+/// `name`: the same, or one of them begins with the whole words of the other ("Seven" and "Seven
+/// File Manager").
+pub(crate) fn named_alike(name: &[String], listed: &[String]) -> bool {
     let few = name.len().min(listed.len());
     few > 0 && name[..few] == listed[..few]
 }

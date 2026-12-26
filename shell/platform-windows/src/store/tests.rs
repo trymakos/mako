@@ -280,9 +280,63 @@ fn what_comes_while_a_page_moves_waits_for_it() {
     store.go(Route::App(id("one")));
     store.draw_passing();
     let passing = store.passing.as_ref().expect("it comes from the side");
-    assert!(passing.holds() && !passing.stale);
+    assert!(passing.holds());
     store.learn(Told::Picture(Want::Logo(id("two"), 40), None));
-    assert!(!store.passing.as_ref().expect("it goes on").stale, "a picture does not draw the page again");
+    assert!(!store.damage.full, "a picture does not draw the page again");
+}
+
+#[test]
+fn a_page_scrolls_while_it_comes_in_and_while_it_comes_back() {
+    let names: Vec<String> = (0..90).map(|at| format!("app{at}")).collect();
+    for back in [false, true] {
+        let mut store = found(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        store.scroller.set_reduced_motion(true);
+        store.drawn();
+        if back {
+            store.go(Route::App(id("app30")));
+            store.passing = None;
+            store.drawn();
+            store.step_pages(NavButton::Back);
+        } else {
+            store.go(Route::Story("livres".into()));
+        }
+        let mut now = Instant::now();
+        assert!(store.passing.is_some());
+        store.draw_passing();
+        for by in [90.0, 40.0, -30.0] {
+            let before = store.scroll;
+            store.scroll_by(by);
+            assert!(store.scroll != before, "it scrolls while it moves");
+            now += Duration::from_millis(8);
+            store.step(now);
+            store.draw_passing();
+            let whole = store.layer();
+            assert!(store.passing.as_ref().is_some_and(|passing| passing.live == whole), "and that is seen, after {by}");
+        }
+        while store.passing.is_some() {
+            now += Duration::from_millis(8);
+            store.step(now);
+        }
+        assert!(!store.damage.full, "it is not drawn again when it is there");
+        let (moved, rects) = store.draw_page();
+        assert_eq!((moved.len(), rects), (0, vec![ScreenRect::new(0, 0, store.width as i32, store.height as i32)]));
+        let last = store.pixels.clone();
+        assert!(last == store.drawn(), "nothing jumps when it is there");
+    }
+}
+
+#[test]
+fn what_comes_while_something_moves_is_drawn_with_its_next_frame() {
+    let mut store = found(&["one", "two"]);
+    store.drawn();
+    assert!(!store.waits_for_its_frame(store.moves()), "nothing moves: it is drawn at once");
+    store.go(Route::App(id("one")));
+    assert!(!store.waits_for_its_frame(store.moves()), "a click is seen at once");
+    store.draw_passing();
+    store.step(Instant::now());
+    assert!(store.waits_for_its_frame(store.moves()));
+    store.ticked = true;
+    assert!(!store.waits_for_its_frame(store.moves()), "this is the frame");
 }
 
 #[test]
