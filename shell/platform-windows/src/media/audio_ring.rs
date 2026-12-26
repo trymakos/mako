@@ -4,7 +4,9 @@
 //! zero mutexes, and zero blocking I/O inside the audio render callback.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use media_core::{AudioFormat, MasterClock, PlaybackSpeed, SeekGeneration, Volume};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -43,6 +45,8 @@ pub struct AudioClockShared {
     gain_bits: AtomicU32,
     speed_bits: AtomicU32,
     active_speed_bits: AtomicU32,
+    /// The sound of the file is over: nothing else comes until a flush.
+    stream_ended: AtomicBool,
 }
 
 impl AudioClockShared {
@@ -61,6 +65,7 @@ impl AudioClockShared {
             gain_bits: AtomicU32::new(Volume::FULL.as_f32().to_bits()),
             speed_bits: AtomicU32::new(normal_bits),
             active_speed_bits: AtomicU32::new(normal_bits),
+            stream_ended: AtomicBool::new(false),
         }
     }
 
@@ -125,6 +130,7 @@ impl AudioClockShared {
         self.flush_generation.fetch_add(1, Ordering::AcqRel);
         self.queued_frames.store(0, Ordering::Release);
         self.queued_media_us.store(0, Ordering::Release);
+        self.stream_ended.store(false, Ordering::Release);
         self.written_pts_us.store(NO_WRITTEN_PTS, Ordering::Release);
         self.active_speed_bits
             .store(self.speed_bits.load(Ordering::Acquire), Ordering::Release);
@@ -139,6 +145,11 @@ impl AudioClockShared {
     /// Latest reported audio output device latency in microseconds (wall-clock audio time).
     pub fn device_latency_us(&self) -> i64 {
         self.device_latency_us.load(Ordering::Acquire)
+    }
+
+    /// Whether the file has no more sound to give.
+    pub fn has_ended(&self) -> bool {
+        self.stream_ended.load(Ordering::Acquire)
     }
 
     /// Returns `true` when at least one valid post-flush audio chunk has written its PTS.
@@ -169,10 +180,12 @@ impl AudioClockShared {
 
     /// Updates a [`MasterClock`] from the current audio ring state and speed-scaled hardware latency.
     ///
-    /// No-ops safely when no valid post-flush audio PTS has been written yet.
+    /// No-ops safely when no valid post-flush audio PTS has been written yet, and once the sound
+    /// is over and played: the clock then runs by itself, or a picture that lasts longer than its
+    /// sound would stop there and the film would never end.
     pub fn sync_master_clock(&self, clock: &mut MasterClock, monotonic_now_us: i64) {
         let raw_written = self.written_pts_us.load(Ordering::Acquire);
-        if raw_written < 0 {
+        if raw_written < 0 || (self.queued_frames() == 0 && self.has_ended()) {
             return;
         }
         let buffered = self.buffered_duration_us();
@@ -194,6 +207,11 @@ pub struct AudioRingProducer {
 }
 
 impl AudioRingProducer {
+    /// Says that the last of the sound was pushed. A flush takes it back.
+    pub fn mark_ended(&self) {
+        self.shared.stream_ended.store(true, Ordering::Release);
+    }
+
     /// Writes as many frame-aligned interleaved `f32` samples as fit without blocking or allocating.
     ///
     /// `end_pts_us` is the media timestamp at the end of `samples`. Returns the number of frames
@@ -395,11 +413,12 @@ impl AudioRingConsumer {
 
             let consumed_media_us = self.consume_stamps(frames_to_read as u32);
             // Saturating subtract protects against a concurrent flush zeroing counters.
-            let _ = self.shared.queued_frames.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| Some(cur.saturating_sub(frames_to_read)),
-            );
+            let _ =
+                self.shared
+                    .queued_frames
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(frames_to_read))
+                    });
             let _ = self.shared.queued_media_us.try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -618,6 +637,36 @@ mod tests {
         // At 2.0x active speed, 25 ms WASAPI latency = 50 ms media -> 5_200_000 - 100_000 - 50_000.
         shared.sync_master_clock(&mut clock, 1_150_000);
         assert_eq!(clock.snapshot(1_150_000).pts_us, 5_050_000);
+    }
+
+    #[test]
+    fn the_clock_runs_on_when_the_sound_ends_before_the_picture() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut prod, mut cons, shared) = audio_ring_channel(fmt, 120);
+        let samples = vec![0.0f32; 480 * 2];
+        assert_eq!(prod.push_interleaved(&samples, 5_000_000), 480);
+        prod.mark_ended();
+
+        let mut clock = MasterClock::new(SyncSource::AudioMaster);
+        clock.set_paused(false, 1_000_000);
+        shared.sync_master_clock(&mut clock, 1_000_000);
+        assert_eq!(clock.snapshot(1_000_000).pts_us, 4_990_000);
+
+        let mut out = vec![0.0f32; 480 * 2];
+        assert_eq!(cons.read_into_interleaved(&mut out), 480);
+        shared.sync_master_clock(&mut clock, 1_500_000);
+        assert_eq!(clock.snapshot(1_500_000).pts_us, 5_490_000);
+
+        // A seek brings the sound back, and the clock follows it again.
+        shared.request_flush();
+        assert!(!shared.has_ended());
+        cons.read_into_interleaved(&mut out);
+        assert_eq!(prod.push_interleaved(&samples, 2_000_000), 480);
+        shared.sync_master_clock(&mut clock, 1_600_000);
+        assert_eq!(clock.snapshot(1_600_000).pts_us, 1_990_000);
     }
 
     #[test]

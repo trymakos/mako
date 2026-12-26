@@ -1593,6 +1593,9 @@ fn run_mf_worker(
         let is_playing = control.playing.load(Ordering::Acquire);
         if is_playing && let Some((prod, out_fmt)) = audio_output.as_mut() {
             carry.push(prod, out_fmt.channels as usize);
+            if audio_eos && carry.is_empty() {
+                prod.mark_ended();
+            }
         }
         let prerolling_video = seek_preroll_target_us.is_some();
         let want_video = !video_eos

@@ -1531,6 +1531,7 @@ fn audio_worker_main(
                             || !control.is_playing()
                             || !generation.is_current(control.current_generation())
                     });
+                    prod.mark_ended();
                 }
                 control.mark_stream_eos(generation, false);
 

@@ -33,6 +33,9 @@ pub struct AudioDspPipeline {
     speed: PlaybackSpeed,
     drift_ratio: f64,
     stretcher: Option<TimeStretch>,
+    /// Input frames whose sound the stretcher has not given back yet. It is counted here because
+    /// `TimeStretch::buffered` also counts what was played, up to 65,536 frames of it.
+    stretch_pending: f64,
     stretch_scratch: Vec<f32>,
     stretch_out: Vec<f32>,
     resampler: Option<Async<f32>>,
@@ -64,6 +67,7 @@ impl AudioDspPipeline {
             speed: PlaybackSpeed::NORMAL,
             drift_ratio: 1.0,
             stretcher: None,
+            stretch_pending: 0.0,
             stretch_scratch: Vec::new(),
             stretch_out: Vec::new(),
             resampler: None,
@@ -92,21 +96,12 @@ impl AudioDspPipeline {
         self.drift_ratio
     }
 
-    /// Estimated media-time duration (in microseconds) currently buffered inside the DSP stages
-    /// (WSOLA unconsumed lookahead + resampler input queue) not yet emitted to the output ring.
+    /// Media time (in microseconds) that entered the DSP stages and is not in the output yet:
+    /// what the time-stretcher waits to match, and the resampler's input queue. At high speeds
+    /// the last step may stand for a little more than what entered, and this is then negative.
     pub fn buffered_input_duration_us(&self) -> i64 {
         let in_rate = f64::from(self.input_rate.get());
-        let wsola_us = if !self.speed.is_normal()
-            && let Some(stretcher) = self.stretcher.as_ref()
-        {
-            // `wsola::Config::default()` retains ~12 ms of look-behind search history behind the
-            // synthesis cursor; only samples beyond that history represent un-emitted lookahead.
-            let history_frames = ((in_rate * 0.012).round() as usize).max(1);
-            let pending_frames = stretcher.buffered().saturating_sub(history_frames);
-            ((pending_frames as f64 / in_rate) * 1_000_000.0).round() as i64
-        } else {
-            0
-        };
+        let wsola_us = (self.stretch_pending / in_rate * 1_000_000.0).round() as i64;
         let resample_frames = self.resample_queue.len() / self.channels.max(1);
         let resample_us = if resample_frames > 0 {
             ((resample_frames as f64 / in_rate) * 1_000_000.0 * f64::from(self.speed.as_f32()))
@@ -186,6 +181,7 @@ impl AudioDspPipeline {
             stretcher.set_tempo(speed.as_f32());
             if speed.is_normal() && !was_normal {
                 stretcher.reset();
+                self.stretch_pending = 0.0;
             }
         }
     }
@@ -213,6 +209,7 @@ impl AudioDspPipeline {
         if let Some(stretcher) = self.stretcher.as_mut() {
             stretcher.reset();
         }
+        self.stretch_pending = 0.0;
         self.stretch_out.clear();
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
@@ -253,6 +250,7 @@ impl AudioDspPipeline {
                 .as_mut()
                 .expect("stretcher initialized by ensure_stretcher");
             stretcher.push(input);
+            self.stretch_pending += (input.len() / self.channels) as f64;
             loop {
                 match stretcher.pull(&mut self.stretch_scratch) {
                     Ok(written) if written > 0 => {
@@ -267,6 +265,8 @@ impl AudioDspPipeline {
                     }
                 }
             }
+            let given_back = (self.stretch_out.len() / self.channels) as f64;
+            self.stretch_pending -= given_back * f64::from(self.speed.as_f32());
             &self.stretch_out
         };
 
@@ -290,6 +290,7 @@ impl AudioDspPipeline {
             && let Some(stretcher) = self.stretcher.as_mut()
         {
             stretcher.set_draining();
+            self.stretch_pending = 0.0;
             self.stretch_out.clear();
             loop {
                 match stretcher.pull(&mut self.stretch_scratch) {
@@ -487,6 +488,34 @@ mod tests {
         dsp.set_drift_ratio(1.01);
         dsp.process(&input, &mut out).expect("process drift");
         assert!(dsp.has_resampler());
+    }
+
+    #[test]
+    fn the_sound_still_inside_is_counted_without_the_sound_already_played() {
+        // Longer than what the stretcher keeps of the past, which is not a delay.
+        let input = generate_stereo_sine(48_000, 330.0, 1_024);
+        for speed in [0.5, 1.25, 2.0, 4.0] {
+            let mut dsp = AudioDspPipeline::new(48_000, 48_000, 2).expect("init dsp");
+            dsp.set_speed(PlaybackSpeed::new(speed));
+            let (mut out, mut last_end_us) = (Vec::new(), 0);
+            for block in 1..=140_i64 {
+                dsp.process(&input, &mut out).expect("process");
+                let inside_us = dsp.buffered_input_duration_us();
+                assert!(
+                    (-60_000..=60_000).contains(&inside_us),
+                    "{speed}x: {inside_us} us inside after {block} blocks"
+                );
+                let end_us = block * 1_024_000_000 / 48_000 - inside_us;
+                // Each time is rounded to a whole microsecond.
+                assert!(
+                    end_us + 1 >= last_end_us,
+                    "{speed}x: the time of the film went back"
+                );
+                last_end_us = end_us;
+            }
+            dsp.reset();
+            assert_eq!(dsp.buffered_input_duration_us(), 0);
+        }
     }
 
     #[test]
