@@ -43,20 +43,24 @@ pub(crate) fn from_dib(dib: &[u8]) -> Option<Picture> {
 }
 
 fn thumb_of(picture: &[u8]) -> Option<Vec<u8>> {
-    let small = decode_bytes(picture, THUMB_SIDE)?;
+    png_of_icon(&decode_bytes(picture, THUMB_SIDE)?)
+}
+
+/// `picture` as a PNG file, clear where it is clear.
+pub(crate) fn png_of_icon(picture: &IconBitmap) -> Option<Vec<u8>> {
     let factory = factory()?;
     // SAFETY: The bitmap copies the pixels before the call returns.
     let source: IWICBitmapSource = unsafe {
         let bytes = std::slice::from_raw_parts(
-            small.bgra_premul.as_ptr().cast::<u8>(),
-            small.bgra_premul.len() * 4,
+            picture.bgra_premul.as_ptr().cast::<u8>(),
+            picture.bgra_premul.len() * 4,
         );
         let bitmap = factory
             .CreateBitmapFromMemory(
-                small.width,
-                small.height,
+                picture.width,
+                picture.height,
                 &GUID_WICPixelFormat32bppPBGRA,
-                small.width * 4,
+                picture.width * 4,
                 bytes,
             )
             .ok()?;

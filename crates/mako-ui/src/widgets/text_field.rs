@@ -1,5 +1,6 @@
-//! Platform-agnostic single-line text field: caret, keyboard & pointer selection, word motion,
-//! and clipboard trait (zero Win32 dependencies, zero idle cost).
+//! Platform-agnostic text field: caret, keyboard & pointer selection, word motion, and clipboard
+//! trait (zero Win32 dependencies, zero idle cost). It draws itself on one line; one made with
+//! [`TextField::with_lines`] keeps its line breaks, and who shows it lays them out.
 
 use shell_core::{next_cluster_char_offset, prev_cluster_char_offset, text_clusters};
 
@@ -67,12 +68,25 @@ pub struct TextField {
     cursor: usize,
     anchor: usize,
     max_chars: usize,
+    /// Line breaks stay, instead of becoming spaces.
+    lines: bool,
 }
 
 impl TextField {
     pub fn new(text: &str, max_chars: usize) -> Self {
         let mut field = Self {
             max_chars,
+            ..Self::default()
+        };
+        field.set_text(text);
+        field
+    }
+
+    /// One whose text may have more than one line.
+    pub fn with_lines(text: &str, max_chars: usize) -> Self {
+        let mut field = Self {
+            max_chars,
+            lines: true,
             ..Self::default()
         };
         field.set_text(text);
@@ -88,7 +102,7 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.text = clean(text).collect();
+        self.text = clean(text, self.lines).collect();
         if self.max_chars > 0 {
             self.text = self.text.chars().take(self.max_chars).collect();
         }
@@ -212,7 +226,7 @@ impl TextField {
             0 => usize::MAX,
             max => max.saturating_sub(self.len()),
         };
-        let typed: String = clean(text).take(room).collect();
+        let typed: String = clean(text, self.lines).take(room).collect();
         if !typed.is_empty() {
             let at = self.byte_at(self.cursor);
             self.text.insert_str(at, &typed);
@@ -596,16 +610,25 @@ pub fn draw_text_input(
     field.draw(text, canvas, inner, &style, look.focused && !look.dimmed, placeholder);
 }
 
-fn clean(text: &str) -> impl Iterator<Item = char> + '_ {
+fn clean(text: &str, lines: bool) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter(|&ch| ch != '\r')
-        .map(|ch| if matches!(ch, '\n' | '\t') { ' ' } else { ch })
-        .filter(|ch| !ch.is_control())
+        .map(move |ch| if ch == '\t' || ch == '\n' && !lines { ' ' } else { ch })
+        .filter(|&ch| ch == '\n' || !ch.is_control())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_breaks_stay_only_where_they_were_asked_for() {
+        assert_eq!(TextField::new("a\r\nb\tc", 0).text(), "a b c");
+        let mut field = TextField::with_lines("a\r\nb\tc", 0);
+        assert_eq!(field.text(), "a\nb c");
+        assert!(field.insert("\n") && field.insert("\u{7}d"));
+        assert_eq!(field.text(), "a\nb c\nd");
+    }
 
     #[derive(Default)]
     struct FakeClipboard(Option<String>);

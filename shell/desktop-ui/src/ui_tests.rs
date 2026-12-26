@@ -583,6 +583,27 @@ fn each_icon_is_asked_for_once_and_dropped_with_its_file() {
 }
 
 #[test]
+fn a_folder_shows_the_icon_it_was_given() {
+    let mut ui = desktop();
+    ui.set_files(vec![item("Projects", true, 1)]);
+    let look = Look::new(&Appearance::default(), false);
+    let mut scene = Scene::new();
+    let want = scene.wants(&ui).pop().expect("it is asked for");
+    assert!(matches!(want.need, IconNeed::Folder { .. }));
+    let at = icon(&mut ui, "Projects");
+    let middle = |ui: &mut DesktopUi, scene: &mut Scene| {
+        ui.draw_all();
+        let (pixels, (width, _), _) = scene.draw(ui, 0, &look);
+        pixels[at.1 as usize * width + at.0 as usize]
+    };
+    assert_ne!(middle(&mut ui, &mut scene), 0xFF_FF0000, "one that was given none is Mako's");
+    scene.put_icon(want.key, IconBitmap::new(128, 128, vec![0xFF_FF0000; 128 * 128]));
+    assert_eq!(middle(&mut ui, &mut scene), 0xFF_FF0000);
+    ui.set_files(vec![item("Projects", true, 2)]);
+    assert_eq!(scene.wants(&ui).len(), 1, "given another, it is asked for again");
+}
+
+#[test]
 fn a_film_plays_where_the_pointer_rests_and_draws_only_itself() {
     let picture = |colour: u32| IconBitmap::new(128, 128, vec![colour; 128 * 128]);
     let mut ui = desktop();

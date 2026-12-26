@@ -697,6 +697,19 @@ fn extract_high_res_icon_from_exec(exec_path: &str) -> Option<IconBitmap> {
     None
 }
 
+/// The icon numbered `index` in a program, a library or an `.ico`, at `size` pixels.
+pub(crate) fn icon_in_file(file: &str, index: i32, size: u32) -> Option<IconBitmap> {
+    let wide = to_wide_null(&resolve_exec_path(file)?);
+    let mut fixed = [0u16; 260];
+    fixed.get_mut(..wide.len())?.copy_from_slice(&wide);
+    let (mut icon, mut id) = (HICON::default(), 0u32);
+    let icons = Some(std::slice::from_mut(&mut icon));
+    // SAFETY: `fixed` ends in a zero, and the icon it makes is freed by its owner below.
+    let count = unsafe { PrivateExtractIconsW(&fixed, index, size as i32, size as i32, icons, Some(&raw mut id), 0) };
+    let icon = OwnedIcon(icon);
+    (count > 0 && !icon.0.is_invalid()).then(|| hicon_to_bitmap(icon.0)).flatten()
+}
+
 /// Detects the classic Windows `SHIL_JUMBO` quirk where a legacy 48x48 icon sits in the top-left
 /// corner of a 256x256 transparent canvas, and crops tightly to the real icon square.
 pub(crate) fn trim_jumbo_padding_if_needed(bmp: IconBitmap) -> IconBitmap {

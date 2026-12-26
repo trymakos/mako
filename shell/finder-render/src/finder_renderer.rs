@@ -3361,6 +3361,13 @@ impl FinderRenderer {
     ) {
         let os_icons = ctx.os_icons;
         if entry.is_dir && !entry.kind.is_drive() {
+            self.key_buf.clear();
+            let _ = write!(self.key_buf, "own:{}:", entry.modified_unix_secs);
+            push_lowercase(&mut self.key_buf, &entry.path.to_string_lossy());
+            if let Some(own) = os_icons.get(&self.key_buf) {
+                self.blit_cached_bitmap(canvas, own, rect);
+                return;
+            }
             let bmp = self.icons.folder_icon(entry.folder_glyph, size, theme);
             canvas.blit_bitmap(bmp, rect, 1.0);
             return;
@@ -3972,6 +3979,27 @@ mod tests {
             })
             .collect();
         (files, os_icons)
+    }
+
+    #[test]
+    fn a_folder_shows_the_icon_it_was_given() {
+        let (files, own) = many_files(1);
+        assert!(files[0].is_dir && own.contains_key(&files[0].icon_cache_key()));
+        let now_local = LocalDateTime { year: 2026, month: 12, day: 24, hour: 14, minute: 0, second: 0 };
+        let mut renderer = FinderRenderer::new(&SystemFonts::default());
+        let config = FinderConfig { view_mode: ViewMode::Icons, ..Default::default() };
+        let folder = FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Pictures"));
+        let (w, h) = (760, 360);
+        let mut ctrl = FinderController::new(FinderModel::new(config, TagStore::new(), folder, 0), w as f32, h as f32, 1.0);
+        ctrl.model.active_tab_mut().set_entries(files, SortColumn::Name, SortOrder::Asc, true, None);
+        ctrl.recompute_layout();
+        let mut drawn = |os_icons: &HashMap<String, IconBitmap>| {
+            let mut buf = vec![0u32; w * h];
+            let ctx = FinderRenderContext { controller: &ctrl, os_icons, now_local, glass_backdrop: true, film: None };
+            renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+            buf
+        };
+        assert!(drawn(&own) != drawn(&HashMap::new()));
     }
 
     /// A scroll moves everything in the list by the same whole pixels at once: a file's icon, its

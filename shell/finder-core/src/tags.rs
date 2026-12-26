@@ -1,4 +1,5 @@
-//! macOS-style color tags persisted in `%APPDATA%\MakoShell\finder_tags.json`.
+//! macOS-style color tags persisted in `%APPDATA%\MakoShell\finder_tags.json`, and what else is
+//! known of a file by its place alone: its comments and the program it opens with.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,12 @@ pub struct TagStore {
     /// Original display path preserved for Tag view listing on case-preserving filesystems.
     #[serde(default)]
     original_paths: HashMap<String, PathBuf>,
+    /// What was written of a file in its *Get Info* window.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    comments: HashMap<String, String>,
+    /// The program that opens a file from Mako, where it is not the one all of its kind open with.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    programs: HashMap<String, String>,
 }
 
 const fn default_tags_version() -> u32 {
@@ -93,6 +100,8 @@ impl TagStore {
             version: default_tags_version(),
             entries: HashMap::new(),
             original_paths: HashMap::new(),
+            comments: HashMap::new(),
+            programs: HashMap::new(),
         }
     }
 
@@ -137,6 +146,31 @@ impl TagStore {
         self.entries.get(&key).cloned().unwrap_or_default()
     }
 
+    /// Whether anything is kept for `path`.
+    pub fn knows(&self, path: &Path) -> bool {
+        let key = normalize_path_key(path);
+        self.entries.contains_key(&key) || self.comments.contains_key(&key) || self.programs.contains_key(&key)
+    }
+
+    pub fn comment_for(&self, path: &Path) -> &str {
+        self.comments.get(&normalize_path_key(path)).map_or("", String::as_str)
+    }
+
+    /// Nothing is kept of a comment with nothing in it.
+    pub fn set_comment(&mut self, path: &Path, comment: &str) {
+        put(&mut self.comments, path, (!comment.trim().is_empty()).then_some(comment));
+    }
+
+    /// The program chosen for `path` alone.
+    pub fn program_for(&self, path: &Path) -> Option<&str> {
+        self.programs.get(&normalize_path_key(path)).map(String::as_str)
+    }
+
+    /// `None` has it open again with what opens all of its kind.
+    pub fn set_program(&mut self, path: &Path, program: Option<&str>) {
+        put(&mut self.programs, path, program);
+    }
+
     /// Toggles `color` on `path`. Returns `true` if the tag is now present.
     pub fn toggle_tag(&mut self, path: &Path, color: TagColor) -> bool {
         let key = normalize_path_key(path);
@@ -173,9 +207,14 @@ impl TagStore {
         out
     }
 
-    /// Keeps tags attached when a file or folder is renamed or moved.
+    /// Keeps what is known of a file or folder when it is renamed or moved.
     pub fn update_path(&mut self, from: &Path, to: &Path) {
         let old_key = normalize_path_key(from);
+        for map in [&mut self.comments, &mut self.programs] {
+            if let Some(kept) = map.remove(&old_key) {
+                map.insert(normalize_path_key(to), kept);
+            }
+        }
         if let Some(tags) = self.entries.remove(&old_key) {
             self.original_paths.remove(&old_key);
             let new_key = normalize_path_key(to);
@@ -184,12 +223,22 @@ impl TagStore {
         }
     }
 
-    /// Removes tags when an entry is deleted.
+    /// Forgets an entry that was deleted.
     pub fn remove_path(&mut self, path: &Path) {
         let key = normalize_path_key(path);
         self.entries.remove(&key);
         self.original_paths.remove(&key);
+        self.comments.remove(&key);
+        self.programs.remove(&key);
     }
+}
+
+fn put(map: &mut HashMap<String, String>, path: &Path, value: Option<&str>) {
+    let key = normalize_path_key(path);
+    match value {
+        Some(value) => map.insert(key, value.to_owned()),
+        None => map.remove(&key),
+    };
 }
 
 #[cfg(test)]
@@ -212,5 +261,25 @@ mod tests {
 
         assert!(!store.toggle_tag(&p2, TagColor::Red));
         assert_eq!(store.tags_for(&p2), vec![TagColor::Blue]);
+    }
+
+    #[test]
+    fn comments_and_a_program_go_along_with_the_file() {
+        let (here, there) = (Path::new(r"C:\a\Notes.txt"), Path::new(r"C:\b\Notes.txt"));
+        let mut store = TagStore::new();
+        assert!(!store.knows(here));
+        store.set_comment(here, "first\nsecond");
+        store.set_program(here, Some("Paint"));
+        let kept = serde_json::to_string(&store).unwrap();
+        let mut store: TagStore = serde_json::from_str(&kept).unwrap();
+        store.update_path(here, there);
+        assert!(!store.knows(here));
+        assert_eq!((store.comment_for(there), store.program_for(there)), ("first\nsecond", Some("Paint")));
+        store.set_comment(there, "  ");
+        store.set_program(there, None);
+        assert!(!store.knows(there));
+        store.set_comment(there, "x");
+        store.remove_path(there);
+        assert_eq!(store, TagStore::new());
     }
 }

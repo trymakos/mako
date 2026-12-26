@@ -438,6 +438,12 @@ mod windows_finder {
             path: PathBuf,
             size: u32,
         },
+        /// The icon a folder was given, if it was.
+        Folder {
+            key: String,
+            path: PathBuf,
+            size: u32,
+        },
         ImageThumb {
             key: String,
             path: PathBuf,
@@ -475,6 +481,7 @@ mod windows_finder {
             match self {
                 Self::Extension { key, .. }
                 | Self::Path { key, .. }
+                | Self::Folder { key, .. }
                 | Self::ImageThumb { key, .. }
                 | Self::PdfThumb { key, .. }
                 | Self::FilmThumb { key, .. } => Some(key),
@@ -1016,7 +1023,7 @@ mod windows_finder {
             for job in jobs {
                 match job {
                     IconJob::FilmThumb { .. } => q.films.push(job),
-                    IconJob::Extension { .. } | IconJob::Path { .. } => q.icons.push(job),
+                    IconJob::Extension { .. } | IconJob::Path { .. } | IconJob::Folder { .. } => q.icons.push(job),
                     _ => q.thumbs.push(job),
                 }
             }
@@ -1599,6 +1606,12 @@ mod windows_finder {
                                     wake_worker.wake();
                                 }
                             }
+                            IconJob::Folder { key, path, size } => {
+                                if let Some(bitmap) = platform_windows::file_info::folder_icon(&path, size) {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake_worker.wake();
+                                }
+                            }
                             IconJob::ImageThumb {
                                 key,
                                 path,
@@ -1833,15 +1846,15 @@ mod windows_finder {
         animating: bool,
         system_reduce_motion: bool,
         wallpaper: WallpaperProbe,
+        player: FilmPlayer,
+        /// The film that plays, and where.
+        film: Option<PlayingFilm>,
         /// Where the answer of a picker goes, until it is there.
         picker_result: Option<PathBuf>,
         /// What Windows was asked to open and has not yet.
         opening: Vec<std::thread::JoinHandle<()>>,
         /// Nobody has asked for files yet, and the window is not seen.
         stands_by: bool,
-        player: FilmPlayer,
-        /// The film that plays, and where.
-        film: Option<PlayingFilm>,
     }
 
     impl Drop for FinderApp {
@@ -2161,7 +2174,9 @@ mod windows_finder {
             const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
             const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
             if entry.is_dir {
-                return None;
+                let is_plain = !is_network && !entry.kind.is_drive();
+                let (key, path) = (entry.icon_cache_key(), entry.path.clone());
+                return is_plain.then_some(IconJob::Folder { key, path, size });
             }
             // Local images and PDFs that are not too large, and films, of which only one place is
             // read, however long they are.
@@ -4249,14 +4264,14 @@ mod windows_finder {
             animating: false,
             system_reduce_motion,
             wallpaper: WallpaperProbe::default(),
-            picker_result: cli.picker_result,
             stands_by,
-            opening: Vec::new(),
             player: {
                 let wake = coalesced_wake.clone();
                 FilmPlayer::new(move || wake.wake())
             },
             film: None,
+            picker_result: cli.picker_result,
+            opening: Vec::new(),
         };
         {
             let wake_handle = coalesced_wake;

@@ -53,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadImageW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
     RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXICON,
     SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetCursor,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_INITMENU, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
@@ -715,6 +715,8 @@ pub struct MakoAppWindow {
     hwnd: HWND,
     min_size: (i32, i32),
     golden_gate_frame: bool,
+    /// How round its corners are, in DIPs.
+    corner: f32,
     auto_capture_on_lbutton: bool,
     resizable: bool,
     dib: Option<DibSurface>,
@@ -866,6 +868,7 @@ impl MakoAppWindow {
             hwnd,
             min_size: (min_w, min_h),
             golden_gate_frame: config.golden_gate_frame,
+            corner: mako_ui::CornerRadius::WINDOW,
             auto_capture_on_lbutton: config.auto_capture_on_lbutton,
             resizable: config.capabilities.resizable,
             dib: None,
@@ -1102,6 +1105,29 @@ impl MakoAppWindow {
         ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
     }
 
+    /// How round the corners of a small window are, in DIPs, where Mako draws them.
+    pub(crate) fn set_corner(&mut self, radius_dip: f32) {
+        self.corner = radius_dip;
+        crate::settings_shadow::set_radius(self.hwnd, radius_dip);
+        self.update_window_corners();
+    }
+
+    /// Makes the window `height` pixels tall, with its top where it is. The caller draws it at
+    /// that size: [`AppWindowEvent::Resized`] only comes once its handler is done.
+    pub(crate) fn set_height(&self, height: i32) {
+        self.place(ScreenRect { height, ..self.window_rect() });
+    }
+
+    /// Puts the window at `rect`, as [`Self::set_height`] does.
+    pub(crate) fn place(&self, rect: ScreenRect) {
+        if rect == self.window_rect() {
+            return;
+        }
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
+        // SAFETY: Moves and resizes this thread's own window.
+        let _ = unsafe { SetWindowPos(self.hwnd, None, rect.x, rect.y, rect.width, rect.height, flags) };
+    }
+
     pub fn monitor_rect(&self) -> ScreenRect {
         display_rect(self.hwnd).unwrap_or_else(|| primary_monitor_metrics().screen_rect)
     }
@@ -1161,7 +1187,7 @@ impl MakoAppWindow {
         let radius = if square {
             0.0
         } else {
-            (mako_ui::CornerRadius::WINDOW * dpi).round()
+            (self.corner * dpi).round()
         };
         if let Some(ref mut hb) = self.host_backdrop {
             let _ = hb.set_corner_radius(radius);
@@ -2121,7 +2147,7 @@ unsafe extern "system" fn app_wnd_proc(
 mod full_screen_tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SET_WINDOW_POS_FLAGS, SWP_NOOWNERZORDER, WS_BORDER, WS_MAXIMIZE,
+        SET_WINDOW_POS_FLAGS, WS_BORDER, WS_MAXIMIZE,
     };
 
     const STANDARD: u32 = WS_OVERLAPPED.0

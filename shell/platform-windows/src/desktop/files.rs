@@ -376,6 +376,7 @@ fn icon_loop(wanted: &Receiver<IconWant>, teller: &Teller) {
                 .ok()
                 .map(|(raw, _, _)| frame_film_thumbnail(&raw, size)),
             IconNeed::Own { path } => icons.get_path_icon(path, size),
+            IconNeed::Folder { path } => crate::file_info::folder_icon(path, size),
             IconNeed::Kind { extension } => icons.get_extension_icon(extension, size),
         };
         if let Some(bitmap) = found {
@@ -436,7 +437,7 @@ impl Doer {
 
     fn moved(&self, from: &Path, to: &Path) {
         if let Ok(mut tags) = self.read_tags()
-            && !tags.tags_for(from).is_empty()
+            && tags.knows(from)
         {
             tags.update_path(from, to);
             if tags.save(&self.tags_path).is_ok() {

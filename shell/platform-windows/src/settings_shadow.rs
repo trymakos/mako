@@ -66,6 +66,10 @@ pub(crate) fn attach(owner: HWND, radius_dip: f32, dark: bool) -> bool {
     true
 }
 
+pub(crate) fn set_radius(owner: HWND, radius_dip: f32) {
+    with_owner(owner, |a| a.radius = radius_dip);
+}
+
 pub(crate) fn set_dark(owner: HWND, dark: bool) {
     with_owner(owner, |a| a.dark = dark);
 }
@@ -267,7 +271,10 @@ impl SettingsShadow {
         h: i32,
         keep_surface: bool,
     ) -> bool {
+        // What the bitmap has in it, while it is kept.
+        let mut before = self.painted.filter(|_| self.surface.is_some());
         if !self.surface.as_ref().is_some_and(|s| s.holds(w, h)) {
+            before = None;
             // Dropped first, so the old bitmap is gone before the new one is made.
             self.surface = None;
             let (sw, sh) = surface_alloc_size(w, h, keep_surface);
@@ -277,11 +284,13 @@ impl SettingsShadow {
             return false;
         };
         let stride = surface.width as usize;
-        render_into(surface.pixels(), stride, look, margin, w, h);
+        if !before.is_some_and(|before| slide_into(surface.pixels(), stride, before, look, margin)) {
+            render_into(surface.pixels(), stride, look, margin, w, h);
+        }
         let ok = surface.present(self.hwnd, x, y, w, h);
         // `UpdateLayeredWindow` already copied the layered bitmap into DWM synchronously.
         // Outside an interactive resize drag, drop our CPU DIB section immediately to free 8–15 MiB.
-        if !keep_surface {
+        if !keep_surface || !ok {
             self.surface = None;
         }
         ok
@@ -436,6 +445,36 @@ fn render_into(pixels: &mut [u32], stride: usize, look: Look, margin: i32, w: i3
             *pixel = shade.at(px as f32 + 0.5, fy);
         }
     }
+}
+
+/// Makes the shadow of `look` from that of `before`, which `pixels` has, when only the height is
+/// another: what is under the window goes up or down, and its sides are longer or shorter. A
+/// window that opens a part of itself is another height in every frame, and has the time of one
+/// refresh for it. Returns whether it could.
+fn slide_into(pixels: &mut [u32], stride: usize, before: Look, look: Look, margin: i32) -> bool {
+    if (Look { height: look.height, ..before }) != look {
+        return false;
+    }
+    let tall = |look: Look| (look.height + margin * 2).max(0) as usize;
+    // How many rows there are over the first that crosses the body between its corners, and under
+    // the last.
+    let ends = |look: Look| {
+        let shade = Shade::of(look, margin);
+        let is_straight = |py: &usize| shade.rows_past(*py as f32 + 0.5).iter().all(|&past| past <= 0.0);
+        let first = (0..tall(look)).find(is_straight)?;
+        let last = (first..tall(look)).rfind(is_straight)?;
+        Some((first, tall(look) - 1 - last))
+    };
+    let (Some((over, under)), Some(now)) = (ends(before), ends(look)) else { return false };
+    if (over, under) != now {
+        return false;
+    }
+    let (from, to) = (tall(before) - under, tall(look) - under);
+    pixels.copy_within(from * stride..(from + under) * stride, to * stride);
+    for py in from..to {
+        pixels.copy_within(over * stride..(over + 1) * stride, py * stride);
+    }
+    true
 }
 
 unsafe extern "system" fn shadow_wnd_proc(
@@ -637,6 +676,29 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn a_window_that_grows_or_shrinks_keeps_the_shadow_it_would_have() {
+        let (margin, width, stride) = (60, 265, 400);
+        let look = |height| Look { width, height, radius: 16.0, dpi: 1.0, active: true, dark: true };
+        let w = width + margin * 2;
+        let mut pixels = vec![0u32; stride * 1200];
+        render_into(&mut pixels, stride, look(400), margin, w, 400 + margin * 2);
+        let mut before = look(400);
+        for height in [401, 460, 459, 785, 784, 300, 301] {
+            assert!(slide_into(&mut pixels, stride, before, look(height), margin));
+            before = look(height);
+            let whole = render(before, margin, w, height + margin * 2);
+            for (n, row) in whole.chunks(w as usize).enumerate() {
+                let slid = &pixels[n * stride..n * stride + w as usize];
+                let near = |(a, b): (&u32, &u32)| (a >> 24).abs_diff(b >> 24) <= 1;
+                assert!(slid.iter().zip(row).all(near), "row {n} of {height}");
+            }
+        }
+        // Another width, or one so short that its corners meet, is drawn anew.
+        assert!(!slide_into(&mut pixels, stride, before, Look { width: 266, ..before }, margin));
+        assert!(!slide_into(&mut pixels, stride, before, look(30), margin));
     }
 
     #[test]

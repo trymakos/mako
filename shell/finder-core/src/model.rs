@@ -406,10 +406,12 @@ impl FileEntry {
         }
     }
 
-    /// Cache key for OS icon lookups: per-path for `.exe`/`.ico`/`.lnk`, per-extension otherwise.
+    /// Cache key for OS icon lookups: per-path for `.exe`/`.ico`/`.lnk` and for a folder, which may
+    /// have been given an icon, per-extension otherwise.
     pub fn icon_cache_key(&self) -> String {
         if self.is_dir {
-            format!("dir:{:?}", self.folder_glyph)
+            // The date too: a folder that is given another icon has a new file in it.
+            format!("own:{}:{}", self.modified_unix_secs, self.path.to_string_lossy().to_ascii_lowercase())
         } else if matches!(self.extension.as_str(), "exe" | "ico" | "lnk") {
             format!("path:{}", self.path.to_string_lossy().to_ascii_lowercase())
         } else if !self.extension.is_empty() {

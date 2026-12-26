@@ -33,7 +33,7 @@ pub fn programs(path: &Path) -> Vec<String> {
     shell_open::programs(path)
 }
 
-/// Opens `path` with the program it is opened with. Windows may ask something first, whether to run
+/// Opens `path` with the program it is opened with, or the one chosen for it alone. Windows may ask something first, whether to run
 /// a program that was downloaded for one, and it comes back only once that is answered.
 pub fn open(path: &Path) {
     let _com = ComStaGuard::init();

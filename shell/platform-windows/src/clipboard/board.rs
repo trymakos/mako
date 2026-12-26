@@ -77,11 +77,16 @@ impl Drop for OpenBoard {
     }
 }
 
+/// Whether what was copied is there in `format`. The clipboard need not be open.
+pub(super) fn offers(format: Format) -> bool {
+    let number = format.number();
+    // SAFETY: Asks about a format.
+    number != 0 && unsafe { IsClipboardFormatAvailable(number) }.is_ok()
+}
+
 impl Board for OpenBoard {
     fn has(&self, format: Format) -> bool {
-        let number = format.number();
-        // SAFETY: Asks about a format.
-        number != 0 && unsafe { IsClipboardFormatAvailable(number) }.is_ok()
+        offers(format)
     }
 
     fn bytes(&self, format: Format, most: usize) -> Option<Vec<u8>> {

@@ -89,6 +89,8 @@ pub enum IconNeed {
     Preview { path: PathBuf, of: Previewed },
     /// The icon a file has of its own.
     Own { path: PathBuf },
+    /// The icon a folder was given, if it was.
+    Folder { path: PathBuf },
     /// The icon of every file with this extension.
     Kind { extension: String },
 }
@@ -268,17 +270,17 @@ impl Scene {
         alpha: f32,
     ) {
         let entry = &item.entry;
+        if let Some((key, _)) = need_of(item, preview)
+            && let Some(icon) = self.icons.get(&key)
+        {
+            blit(canvas, &icon.bitmap, rect, alpha, moving);
+            return;
+        }
         if item.is_folder() {
             let folder = self
                 .atlas
                 .folder_icon(entry.folder_glyph, size, &look.theme);
             blit(canvas, folder, rect, alpha, moving);
-            return;
-        }
-        if let Some((key, _)) = need_of(item, preview)
-            && let Some(icon) = self.icons.get(&key)
-        {
-            blit(canvas, &icon.bitmap, rect, alpha, moving);
             return;
         }
         let own = self.atlas.file_icon(entry.kind, &entry.extension, size);
@@ -738,7 +740,8 @@ pub fn count_of_items(count: usize) -> String {
 fn need_of(item: &DesktopItem, preview: bool) -> Option<(String, IconNeed)> {
     let entry = &item.entry;
     if entry.is_dir {
-        return None;
+        let key = format!("folder:{}:{}", item.key.0, entry.modified_unix_secs);
+        return item.disk.is_none().then(|| (key, IconNeed::Folder { path: entry.path.clone() }));
     }
     if preview
         && let Some(of) = Previewed::of(&entry.extension)

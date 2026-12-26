@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use shell_core::IconBitmap;
 use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, IWICImagingFactory,
@@ -25,7 +26,7 @@ use windows::Win32::UI::Shell::{
     IShellItem, IShellItemArray, IShellLinkW, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
     SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SEE_MASK_UNICODE, SHAssocEnumHandlers,
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHELLEXECUTEINFOW,
-    SHObjectProperties, SHOP_FILEPATH, SHOpenWithDialog, Shell, ShellExecuteExW, ShellLink,
+    SHLoadIndirectString, SHObjectProperties, SHOP_FILEPATH, SHOpenWithDialog, Shell, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -83,9 +84,15 @@ fn execute(path: &Path, verb: PCWSTR, how: u32) -> bool {
     unsafe { ShellExecuteExW(&raw mut info) }.is_ok()
 }
 
-/// Opens a file with the program it is opened with. One from the internet may be asked about first
-/// (`crate::from_internet`).
+/// Opens a file with the program it is opened with: the one chosen for it alone in its *Get Info*
+/// window, while there is such a program, or the one of all its kind. One from the internet may be
+/// asked about before that (`crate::from_internet`).
 pub(crate) fn open(path: &Path) {
+    let tags = crate::settings::dock_config_path().with_file_name("finder_tags.json");
+    let tags = finder_core::TagStore::load_or_default(&tags);
+    if tags.program_for(path).is_some_and(|name| start(&[path.to_path_buf()], name)) {
+        return;
+    }
     if !crate::from_internet::opens(path) {
         run_verb(path, PCWSTR::null());
     }
@@ -196,22 +203,50 @@ fn name_of(handler: &IAssocHandler) -> Option<String> {
 
 /// Opens `paths` with the program called `name` in [`programs`].
 pub(crate) fn open_with(paths: &[PathBuf], name: &str) {
-    let Some(first) = paths.first() else {
-        return;
-    };
-    if usual_program(first).as_deref() == Some(name) {
+    if paths.first().is_some_and(|first| usual_program(first).as_deref() == Some(name)) {
         for path in paths {
-            open(path);
+            run_verb(path, PCWSTR::null());
         }
         return;
     }
-    let handler = handlers(first)
-        .into_iter()
-        .find(|handler| name_of(handler).as_deref() == Some(name));
-    if let (Some(handler), Ok(data)) = (handler, build_shell_data_object(paths)) {
-        // SAFETY: Starts the program with the files, as Explorer's menu does.
-        let _ = unsafe { handler.Invoke(&data) };
+    start(paths, name);
+}
+
+/// Whether `paths` were given to a program called `name`.
+fn start(paths: &[PathBuf], name: &str) -> bool {
+    let handler = paths.first().and_then(|first| handler_of(first, name));
+    let (Some(handler), Ok(data)) = (handler, build_shell_data_object(paths)) else {
+        return false;
+    };
+    // SAFETY: Starts the program with the files, as Explorer's menu does.
+    unsafe { handler.Invoke(&data) }.is_ok()
+}
+
+fn handler_of(path: &Path, name: &str) -> Option<IAssocHandler> {
+    handlers(path).into_iter().find(|handler| name_of(handler).as_deref() == Some(name))
+}
+
+/// The icon of the program called `name` in [`programs`], at least `size` pixels where it has one.
+pub(crate) fn program_icon(path: &Path, name: &str, size: u32) -> Option<IconBitmap> {
+    let handler = handler_of(path, name)?;
+    let (mut place, mut index) = (PWSTR::null(), 0i32);
+    // SAFETY: The string is a copy the caller frees.
+    let place = unsafe {
+        handler.GetIconLocation(&raw mut place, &raw mut index).ok()?;
+        let text = place.to_string().ok();
+        CoTaskMemFree(Some(place.0.cast::<c_void>()));
+        text.filter(|text| !text.is_empty())?
+    };
+    if !place.starts_with('@') {
+        return crate::icons::icon_in_file(&place, index, size);
     }
+    // An app of the Store's names a picture among its resources.
+    let mut file = [0u16; 512];
+    // SAFETY: Writes at most `file`'s length, and ends it in a zero.
+    unsafe { SHLoadIndirectString(&HSTRING::from(place), &mut file, None) }.ok()?;
+    let length = file.iter().position(|unit| *unit == 0)?;
+    let picture = std::fs::read(String::from_utf16_lossy(&file[..length])).ok()?;
+    crate::app_kit::image::decode_bytes(&picture, size.max(32))
 }
 
 /// Windows' own list of every program.

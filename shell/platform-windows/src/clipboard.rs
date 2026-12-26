@@ -44,8 +44,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use board::OpenBoard;
+use formats::{Board, Format};
 pub use paste::{ClipAim, clip_aim, clipboard_panel_open};
 pub(crate) use paste::{panel_on_screen, put_back, reveal};
+pub(crate) use picture::png_of_icon;
 pub(crate) use store::unix_now;
 use store::{ClipStore, Told};
 use vault::Vault;
@@ -172,6 +174,29 @@ impl Clips {
     pub fn tell_no_more(&self, number: u64) {
         self.0.clips.tell_no_more(number);
     }
+}
+
+/// Whether there is a text to paste.
+pub(crate) fn has_text() -> bool {
+    board::offers(Format::Text)
+}
+
+/// The picture that was copied, as the bytes of a PNG file. COM is to be started on this thread.
+pub(crate) fn copied_picture() -> Option<Vec<u8>> {
+    const MOST: usize = 160 << 20;
+    let board = OpenBoard::open(None)?;
+    let png = board.bytes(Format::Png, MOST);
+    let dib = if png.is_none() { board.bytes(Format::Dib, MOST) } else { None };
+    drop(board);
+    png.or_else(|| Some(picture::from_dib(&dib?)?.png))
+}
+
+/// Copies `picture`, for `window`, so that any app may paste it.
+pub(crate) fn copy_picture(window: HWND, picture: &IconBitmap) -> bool {
+    let Some(png) = png_of_icon(picture) else { return false };
+    let mut forms = vec![(Format::Png, png)];
+    forms.extend(picture::to_dib(&forms[0].1).map(|dib| (Format::Dib, dib)));
+    OpenBoard::open(Some(window)).is_some_and(|board| board.put(&forms))
 }
 
 /// Empties what is kept on the disk, but for what is pinned, when no Dock runs to do it.
