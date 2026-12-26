@@ -20,8 +20,8 @@ pub mod text;
 pub use finder_renderer::{FinderRenderContext, FinderRenderer, Painted, PlayingFilm};
 pub use icon_cache::IconLruCache;
 pub use icons::{
-    FileIconVariant, MacIconAtlas, ToolbarIconKind, frame_film_thumbnail, frame_image_thumbnail, frame_pdf_thumbnail,
-    generate_finder_dock_icon,
+    FileIconVariant, MacIconAtlas, ToolbarIconKind, frame_film_thumbnail, frame_icon_file,
+    frame_icon_file_on_sheet, frame_image_thumbnail, frame_pdf_thumbnail, generate_finder_dock_icon,
 };
 pub use primitives::{Canvas, ClipRect};
 pub use text::{FontFace, TextEngine};

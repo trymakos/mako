@@ -141,7 +141,7 @@ impl FileKind {
         }
         match ext {
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "svg"
-            | "avif" | "heic" => Self::Image,
+            | "avif" | "heic" | "icns" => Self::Image,
             "pdf" => Self::Pdf,
             "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "csv" | "ppt" | "pptx" => {
                 Self::Document
@@ -166,8 +166,15 @@ impl FileKind {
     pub fn is_previewable_image(ext: &str) -> bool {
         matches!(
             ext,
-            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "tif" | "tiff"
+            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "icns" | "tif" | "tiff"
         )
+    }
+
+    /// Whether it is an icon file as macOS has them, shown as the icon in it on Mako's sheet for such
+    /// files.
+    #[inline]
+    pub fn is_icon_file(ext: &str) -> bool {
+        ext.eq_ignore_ascii_case("icns")
     }
 
     /// Returns `true` if Finder can render page 1 of this entry as a PDF preview/thumbnail.
@@ -210,7 +217,7 @@ impl FileKind {
                 "gif" => return of(t.image_of, "GIF"),
                 "svg" => return of(t.image_of, "SVG"),
                 "bmp" => return of(t.image_of, "BMP"),
-                "ico" => t.icon_image,
+                "ico" | "icns" => t.icon_image,
                 _ => t.image,
             },
             Self::Audio => match ext {

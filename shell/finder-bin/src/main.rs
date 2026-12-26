@@ -41,7 +41,7 @@ mod windows_finder {
     use finder_render::quick_look::film_rect;
     use finder_render::{
         FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, PlayingFilm, frame_film_thumbnail,
-        frame_image_thumbnail, frame_pdf_thumbnail,
+        frame_icon_file, frame_image_thumbnail, frame_pdf_thumbnail,
     };
     use finder_ui::{
         ChromeHitTarget, ContextMenuKind, DirtyRegion, FinderCommand, FinderController,
@@ -1625,7 +1625,14 @@ mod windows_finder {
                                 let bmp = fs
                                     .load_image_thumbnail(&path, size)
                                     .ok()
-                                    .map(|raw| frame_image_thumbnail(&raw, size));
+                                    .map(|raw| {
+                                        let ext = path.extension().unwrap_or_default().to_string_lossy();
+                                        if FileKind::is_icon_file(&ext) {
+                                            frame_icon_file(&raw, size)
+                                        } else {
+                                            frame_image_thumbnail(&raw, size)
+                                        }
+                                    });
                                 if let Some(start) = t0 {
                                     perf::record("thumb_image", start.elapsed());
                                 }

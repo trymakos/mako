@@ -279,14 +279,43 @@ pub(crate) fn icon_for_target(target: &str, side: u32) -> Option<IconBitmap> {
 }
 
 fn read_file(path: &Path) -> Result<IconBitmap, CustomIconError> {
-    let size = std::fs::metadata(path)
-        .map_err(|_| CustomIconError::Unreadable)?
-        .len();
-    if size == 0 || size > MAX_FILE_BYTES {
-        return Err(CustomIconError::Unreadable);
+    bytes_of(path).and_then(|bytes| read_picture(&bytes)).ok_or(CustomIconError::Unreadable)
+}
+
+fn bytes_of(path: &Path) -> Option<Vec<u8>> {
+    let size = std::fs::metadata(path).ok()?.len();
+    (1..=MAX_FILE_BYTES).contains(&size).then(|| std::fs::read(path).ok())?
+}
+
+/// Whether the file is an icon file as macOS has them, by its extension.
+pub(crate) fn is_icon_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("icns"))
+}
+
+/// How many pixels wide the largest icon in an icon file is.
+pub(crate) fn side_of_icon_file(path: &Path) -> Option<u32> {
+    Some(read_icns(&bytes_of(path)?).ok()?.first()?.side())
+}
+
+/// The icon in an icon file, square, and how many pixels wide the largest one in it is. It has them in
+/// several sizes: of those at least `side` wide the smallest is read, or the largest when none is.
+/// COM is to be started on this thread.
+pub(crate) fn icon_in_file(path: &Path, side: u32) -> Option<(IconBitmap, u32)> {
+    let mut images = read_icns(&bytes_of(path)?).ok()?;
+    let largest = images.first()?.side();
+    images.sort_by_key(|image| {
+        let own = image.side();
+        if own >= side { (false, own) } else { (true, u32::MAX - own) }
+    });
+    let icon = fit_square(images.into_iter().find_map(pixels_of)?);
+    icon.is_valid().then_some((icon, largest))
+}
+
+fn pixels_of(image: IcnsImage) -> Option<IconBitmap> {
+    match image {
+        IcnsImage::Encoded { data, .. } => decode(&data),
+        IcnsImage::Rgba { side, rgba } => rgba_to_bitmap(side, &rgba),
     }
-    let bytes = std::fs::read(path).map_err(|_| CustomIconError::Unreadable)?;
-    read_picture(&bytes).ok_or(CustomIconError::Unreadable)
 }
 
 /// The picture in `bytes` as an icon: square (a picture that is not is centred whole), at most
@@ -295,13 +324,7 @@ fn read_file(path: &Path) -> Result<IconBitmap, CustomIconError> {
 pub(crate) fn read_picture(bytes: &[u8]) -> Option<IconBitmap> {
     let picture = if is_icns(bytes) {
         // The largest picture in it that reads: a JPEG 2000 one may have no decoder here.
-        read_icns(bytes)
-            .ok()?
-            .into_iter()
-            .find_map(|image| match image {
-                IcnsImage::Encoded { data, .. } => decode(&data),
-                IcnsImage::Rgba { side, rgba } => rgba_to_bitmap(side, &rgba),
-            })?
+        read_icns(bytes).ok()?.into_iter().find_map(pixels_of)?
     } else {
         decode(bytes)?
     };

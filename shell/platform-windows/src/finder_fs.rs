@@ -820,6 +820,11 @@ impl FilesystemPort for Win32Filesystem {
 
     fn load_image_thumbnail(&self, path: &Path, max_side: u32) -> Result<IconBitmap, PortError> {
         let side = max_side.clamp(24, 128);
+        if crate::custom_icons::is_icon_file(path) {
+            // Twice as large, to be made small well.
+            return icon_in_file(path, side * 2)
+                .map(|(icon, _)| downscale_area_premul(crate::app_icons::without_margin(icon), side * 2));
+        }
         if let Some(cached) = extract_cached_shell_thumbnail(path, side) {
             return Ok(cached);
         }
@@ -1007,6 +1012,14 @@ fn with_picture_reader<R>(
     result
 }
 
+/// The icon in an icon file (`.icns`), which Windows' decoders do not know, and how large the largest
+/// one in it is.
+fn icon_in_file(path: &Path, side: u32) -> Result<(IconBitmap, u32), PortError> {
+    with_picture_reader(|_| {
+        crate::custom_icons::icon_in_file(path, side).ok_or(PortError::Unsupported("icon_in_file"))
+    })
+}
+
 /// Fast-path lookup in Windows' persistent on-disk thumbnail cache (`SIIGBF_INCACHEONLY`).
 /// Never triggers slow shell extraction; returns `None` immediately on cache miss.
 fn extract_cached_shell_thumbnail(path: &Path, max_side: u32) -> Option<IconBitmap> {
@@ -1125,6 +1138,11 @@ fn decode_wic_image_scaled_with_size(
     max_h: u32,
     allow_embedded_thumb: bool,
 ) -> Result<(IconBitmap, u32, u32), PortError> {
+    if crate::custom_icons::is_icon_file(path) {
+        let side = max_w.min(max_h);
+        let (icon, natural) = icon_in_file(path, side)?;
+        return Ok((downscale_area_premul(icon, side), natural, natural));
+    }
     with_picture_reader(|reader| {
         let wide = to_wide_null(&path.to_string_lossy());
         // SAFETY: All WIC interfaces are reference-counted COM pointers released on drop.

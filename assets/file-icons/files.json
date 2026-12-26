@@ -24,6 +24,7 @@
   "site": "url",
   "backup": "bak",
   "font": "ttf otf woff2",
+  "icon": "icns",
   "cube": "blend obj stl fbx glb",
   "subtitles": "srt",
   "mail": "eml",

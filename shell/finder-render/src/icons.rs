@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use finder_core::{FileKind, FinderTheme, FinderThemeMode, SidebarIconKind, SpecialFolderGlyph};
 use shell_core::IconBitmap;
 use shell_ports::DiskKind;
+use shell_ui::RectF;
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
 
-use crate::file_art::FileArt;
+use crate::file_art::{FileArt, LETTERS_FROM};
 
 /// Toolbar and UI control monochrome glyphs (canonical definition in `mako-ui`).
 pub use mako_ui::icons::ToolbarIconKind;
@@ -567,6 +568,103 @@ pub fn frame_film_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
     IconBitmap::new(size, size, px)
 }
 
+/// Around the icon of an icon file, of its picture's side: room for its shadow.
+const ICON_ROOM: f32 = 0.07;
+/// Where that icon goes on Mako's sheet for such files, of the sheet's side: from the left, from the
+/// top, and how large. The lines of `assets/file-icons/icon.svg` run along its edges.
+const ICON_ON_SHEET: [f32; 3] = [122.0 / 512.0, 66.0 / 512.0, 268.0 / 512.0];
+
+/// The icon that is in an icon file, with its shadow, `target_size` pixels a side.
+pub fn frame_icon_file(raw: &IconBitmap, target_size: u32) -> IconBitmap {
+    let size = target_size.clamp(16, 256);
+    let s = size as usize;
+    let mut px = vec![0u32; s * s];
+    if !raw.is_valid() {
+        return IconBitmap::new(size, size, px);
+    }
+    let room = size as f32 * (1.0 - 2.0 * ICON_ROOM);
+    let scale = room / raw.width.max(raw.height) as f32;
+    let fit = |side: u32| ((side as f32 * scale).round() as u32).clamp(1, size);
+    let (wide, high) = (fit(raw.width), fit(raw.height));
+    let picture = mako_ui::canvas::downscale_bitmap_exact(raw, wide, high);
+    let (left, top) = ((size - wide) as usize / 2, (size - high) as usize / 2);
+
+    // Of the icon's own shape, whatever it is, a little below it.
+    let below = (size as f32 * 0.02).round() as usize;
+    let mut shadow = vec![0.0f32; s * s];
+    for (y, row) in picture.bgra_premul.chunks_exact(wide as usize).enumerate() {
+        let at = (top + y + below).min(s - 1) * s + left;
+        for (cell, pixel) in shadow[at..at + wide as usize].iter_mut().zip(row) {
+            *cell = (pixel >> 24) as f32 / 255.0;
+        }
+    }
+    for _ in 0..2 {
+        soften(&mut shadow, s, (size as usize / 48).max(1));
+    }
+    for (pixel, dark) in px.iter_mut().zip(&shadow) {
+        *pixel = pack_premul_argb(ColorRgb::BLACK, dark * 0.36);
+    }
+    for (y, row) in picture.bgra_premul.chunks_exact(wide as usize).enumerate() {
+        let at = (top + y) * s + left;
+        for (under, over) in px[at..at + wide as usize].iter_mut().zip(row) {
+            *under = blend_premul_over(*under, *over);
+        }
+    }
+    IconBitmap::new(size, size, px)
+}
+
+/// Each cell of a square `side` wide becomes the average of those up to `reach` from it.
+fn soften(cells: &mut [f32], side: usize, reach: usize) {
+    let mut line = vec![0.0f32; side];
+    let share = 1.0 / (2 * reach + 1) as f32;
+    for (step, next_line) in [(1, side), (side, 1)] {
+        for start in (0..side).map(|n| n * next_line) {
+            for (n, kept) in line.iter_mut().enumerate() {
+                *kept = cells[start + n * step];
+            }
+            let mut sum: f32 = line[..reach.min(side)].iter().sum();
+            for n in 0..side {
+                sum += line.get(n + reach).copied().unwrap_or(0.0);
+                cells[start + n * step] = (sum * share).clamp(0.0, 1.0);
+                sum -= n.checked_sub(reach).map_or(0.0, |gone| line[gone]);
+            }
+        }
+    }
+}
+
+/// Whether an icon file shown `side` pixels wide is on Mako's sheet, with its extension: smaller, the
+/// letters could not be read, and only the icon in it is shown.
+pub fn has_icon_sheet(side: f32) -> bool {
+    side.round() >= LETTERS_FROM as f32
+}
+
+/// Where what `frame_icon_file` makes goes on the sheet that is at `sheet`.
+pub fn icon_on_sheet(sheet: RectF) -> RectF {
+    let [left, top, picture] = ICON_ON_SHEET.map(|part| part * sheet.width);
+    let side = picture / (1.0 - 2.0 * ICON_ROOM);
+    RectF::new(sheet.x + left - side * ICON_ROOM, sheet.y + top - side * ICON_ROOM, side, side)
+}
+
+/// An icon file as it is shown `target_size` pixels a side: the icon in it on Mako's sheet, or that
+/// icon alone when it is small.
+pub fn frame_icon_file_on_sheet(raw: &IconBitmap, target_size: u32) -> IconBitmap {
+    let size = target_size.clamp(16, 256);
+    let Some(sheet) = FileArt::of("icns").filter(|_| raw.is_valid() && has_icon_sheet(size as f32)) else {
+        return frame_icon_file(raw, size);
+    };
+    let mut sheet = sheet.icon(size);
+    let place = icon_on_sheet(RectF::new(0.0, 0.0, size as f32, size as f32));
+    let icon = frame_icon_file(raw, place.width.round() as u32);
+    let (left, top) = (place.x.round() as usize, place.y.round() as usize);
+    let rows = sheet.bgra_premul.chunks_exact_mut(size as usize).skip(top);
+    for (row, over) in rows.zip(icon.bgra_premul.chunks_exact(icon.width as usize)) {
+        for (under, over) in row[left..].iter_mut().zip(over) {
+            *under = blend_premul_over(*under, *over);
+        }
+    }
+    sheet
+}
+
 /// Frames a rendered PDF page-1 thumbnail inside a macOS Tahoe rounded vertical document card
 /// with a realistic curled top-right dog-ear corner, fold shadow, and soft drop shadow.
 pub fn frame_pdf_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
@@ -955,6 +1053,37 @@ mod tests {
         assert_eq!(framed_pdf.bgra_premul[32 * 64 + 32] >> 24, 255);
         // Top-right corner is clipped by the dog-ear diagonal
         assert_eq!(framed_pdf.bgra_premul[8 * 64 + 54] >> 24, 0);
+    }
+
+    #[test]
+    fn an_icon_file_shows_its_icon_on_the_sheet_and_alone_when_small() {
+        let raw = IconBitmap::new(256, 256, vec![0xFF_3060C0; 256 * 256]);
+        let of_icon = |icon: &IconBitmap| icon.bgra_premul.iter().filter(|&&px| px == 0xFF_3060C0).count();
+        let sheet = FileArt::of("icns").expect("drawn").icon(128);
+        let shown = frame_icon_file_on_sheet(&raw, 128);
+        assert_eq!((shown.width, shown.height), (128, 128));
+        // Between the lines of the sheet, and its letters as they were.
+        let wide = (of_icon(&shown) as f32).sqrt();
+        assert!((65.0..=68.5).contains(&wide), "{wide} pixels of the icon across");
+        assert_eq!(shown.bgra_premul[92 * 128..], sheet.bgra_premul[92 * 128..]);
+        assert!(shown.bgra_premul[88 * 128..102 * 128] != frame_icon_file(&raw, 128).bgra_premul[88 * 128..102 * 128]);
+
+        // Alone, with nothing at its corner but the end of its shadow.
+        for size in [16, 20, 48] {
+            let alone = frame_icon_file_on_sheet(&raw, size);
+            assert_eq!((alone.width, alone.height), (size, size));
+            assert!(of_icon(&alone) * 10 > (size * size) as usize * 6, "{size}");
+            assert!(alone.bgra_premul[0] >> 24 < 40);
+        }
+        // Not square, next to nothing, and nothing at all.
+        for (width, height) in [(200, 40), (1, 1), (3, 256), (0, 0)] {
+            let raw = IconBitmap::new(width, height, vec![0xFF_3060C0; (width * height) as usize]);
+            for size in [16, 64, 256] {
+                let shown = frame_icon_file_on_sheet(&raw, size);
+                assert_eq!((shown.width, shown.height), (size, size), "{width}x{height}");
+                assert_eq!(of_icon(&shown) > 0, width > 0, "{width}x{height} at {size}");
+            }
+        }
     }
 
     #[test]

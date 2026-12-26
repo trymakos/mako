@@ -3386,7 +3386,15 @@ impl FinderRenderer {
             let _ = write!(self.key_buf, "thumb:{}:", entry.modified_unix_secs);
             push_lowercase(&mut self.key_buf, &entry.path.to_string_lossy());
             if let Some(thumb_bmp) = os_icons.get(&self.key_buf) {
-                self.blit_cached_bitmap(canvas, thumb_bmp, rect);
+                let mut place = rect;
+                if finder_core::FileKind::is_icon_file(&entry.extension)
+                    && crate::icons::has_icon_sheet(rect.width)
+                {
+                    let sheet = self.icons.file_icon(entry.kind, &entry.extension, size);
+                    canvas.blit_bitmap(sheet, rect, 1.0);
+                    place = crate::icons::icon_on_sheet(rect);
+                }
+                self.blit_cached_bitmap(canvas, thumb_bmp, place);
                 return;
             }
         }

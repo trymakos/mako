@@ -13,7 +13,7 @@ use table::{DRAWINGS, FILES};
 /// Pixels a side, as packed.
 const SIDE: usize = 256;
 /// Below this many pixels a side the letters could not be read: the drawing without them is shown.
-const LETTERS_FROM: u32 = 64;
+pub(crate) const LETTERS_FROM: u32 = 64;
 
 /// What `DRAWINGS` and `FILES` point into, each part deflated by itself.
 static ART: &[u8] = include_bytes!("file_art/art.bin");
