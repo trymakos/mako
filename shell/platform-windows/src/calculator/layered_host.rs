@@ -23,7 +23,8 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetDC, ReleaseDC,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromRect, ReleaseDC,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -36,20 +37,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, SC_MINIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WA_INACTIVE, WDA_NONE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INITMENU, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SC_MINIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WA_INACTIVE,
+    WDA_NONE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INITMENU, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSCOLORCHANGE, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -257,6 +257,81 @@ pub(crate) fn compute_dirty_bounds(rects: &[ScreenRect], width: i32, height: i32
     })
 }
 
+/// Clamps a layered window's outer frame origin so its visible body (`frame` inset by `margin_px`)
+/// remains completely inside `work_area` after mode or sidebar resizes.
+pub(crate) fn clamp_frame_to_work_area(
+    frame_pos: (i32, i32),
+    frame_size: (i32, i32),
+    margin_px: i32,
+    work_area: ScreenRect,
+) -> (i32, i32) {
+    let body_w = (frame_size.0 - margin_px * 2).max(1);
+    let body_h = (frame_size.1 - margin_px * 2).max(1);
+    let min_x = work_area.x - margin_px;
+    let max_x = (work_area.right() - body_w - margin_px).max(min_x);
+    let min_y = work_area.y - margin_px;
+    let max_y = (work_area.bottom() - body_h - margin_px).max(min_y);
+    (frame_pos.0.clamp(min_x, max_x), frame_pos.1.clamp(min_y, max_y))
+}
+
+/// Absolute-deadline animation frame clock immune to pointer/message wakeup starvation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AnimClock {
+    next_due: Option<Instant>,
+}
+
+impl AnimClock {
+    pub(crate) fn ensure_armed(&mut self, now: Instant) {
+        if self.next_due.is_none() {
+            self.next_due = Some(now);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.next_due = None;
+    }
+
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.next_due.is_some_and(|due| now >= due)
+    }
+
+    pub(crate) fn schedule_next(&mut self, now: Instant, period: Duration) {
+        self.next_due = Some(now + period);
+    }
+
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.next_due.map(|due| due.saturating_duration_since(now))
+    }
+}
+
+fn monitor_work_area_for_rect(rect: ScreenRect) -> ScreenRect {
+    let rc = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Read-only monitor work-area query with properly sized `MONITORINFO`.
+    let ok = unsafe {
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(hmon, &mut info).as_bool()
+    };
+    if ok {
+        ScreenRect::new(
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right - info.rcWork.left,
+            info.rcWork.bottom - info.rcWork.top,
+        )
+    } else {
+        rect
+    }
+}
+
 /// Thread-safe handle allowing the IPC thread to wake the UI thread with zero polling.
 #[derive(Clone, Copy)]
 pub(crate) struct CalcWakeHandle(isize);
@@ -280,6 +355,8 @@ pub(crate) struct CalcHostCtx<'a> {
     request_quit: &'a mut bool,
     always_on_top: &'a mut bool,
     start_anim: &'a mut bool,
+    anchor_right_px: &'a mut Option<i32>,
+    frame_right_px: i32,
 }
 
 impl CalcHostCtx<'_> {
@@ -298,6 +375,14 @@ impl CalcHostCtx<'_> {
     pub(crate) fn request_animation(&mut self) {
         *self.start_anim = true;
         *self.needs_present = true;
+    }
+
+    /// Pins the window's current right edge while expanding/collapsing panes leftward (macOS feel).
+    #[inline]
+    pub(crate) fn anchor_right_for_resize(&mut self) {
+        if self.anchor_right_px.is_none() {
+            *self.anchor_right_px = Some(self.frame_right_px);
+        }
     }
 
     #[inline]
@@ -403,8 +488,12 @@ struct HostState<H: CalcHostHandler> {
     idle: IdleMemoryPolicy,
     /// Optional hidden Win32 menu published for Mako's top Menu Bar (`Mako.AppMenu`).
     menus: Option<Published>,
-    /// Anchor right edge X (screen px) when expanding leftward for the History sidebar.
+    /// Anchor right edge X (screen px) when expanding leftward for History/mode switches.
     anchor_right_px: Option<i32>,
+    /// Absolute deadline for the next animation frame so pointer moves never starve springs.
+    anim_clock: AnimClock,
+    /// True while this host itself is updating window position/size.
+    updating_window: bool,
 }
 
 impl<H: CalcHostHandler> HostState<H> {
@@ -421,6 +510,7 @@ impl<H: CalcHostHandler> HostState<H> {
     }
 
     fn with_handler<R>(&mut self, f: impl FnOnce(&mut H, &mut CalcHostCtx<'_>) -> R) -> R {
+        let frame_right_px = self.frame_pos.0 + self.frame_size.0;
         let mut ctx = CalcHostCtx {
             hwnd: self.hwnd,
             wake: CalcWakeHandle(self.hwnd.0 as isize),
@@ -429,6 +519,8 @@ impl<H: CalcHostHandler> HostState<H> {
             request_quit: &mut self.request_quit,
             always_on_top: &mut self.always_on_top,
             start_anim: &mut self.start_anim,
+            anchor_right_px: &mut self.anchor_right_px,
+            frame_right_px,
         };
         f(&mut self.handler, &mut ctx)
     }
@@ -460,15 +552,22 @@ impl<H: CalcHostHandler> HostState<H> {
 
     fn present(&mut self, force_full: bool) {
         let scale = self.handler.dpi_scale();
+        let margin_i = shadow_margin_px(scale).round() as i32;
         let (bw, bh) = self.handler.body_dip();
         let (new_w, new_h) = window_frame_size_px(bw, bh, scale);
         let resized = (new_w, new_h) != self.frame_size;
         if resized {
+            let work = monitor_work_area_for_rect(self.body_screen_rect());
             if let Some(right) = self.anchor_right_px {
                 self.frame_pos.0 = right - new_w;
             }
+            self.frame_pos =
+                clamp_frame_to_work_area(self.frame_pos, (new_w, new_h), margin_i, work);
             self.frame_size = (new_w, new_h);
             self.handler.set_window_rect(self.body_screen_rect());
+        }
+        if !self.idle.animating {
+            self.anchor_right_px = None;
         }
         let recreated = self.ensure_dib(new_w, new_h);
         let full = force_full || resized || recreated || self.full_redraw;
@@ -514,6 +613,7 @@ impl<H: CalcHostHandler> HostState<H> {
             compute_dirty_bounds(&dirty, new_w, new_h)
         };
         // SAFETY: Presents premultiplied BGRA DIB directly to DWM via `UpdateLayeredWindowIndirect`.
+        self.updating_window = true;
         unsafe {
             let screen_dc = GetDC(None);
             let info = UPDATELAYEREDWINDOWINFO {
@@ -530,11 +630,28 @@ impl<H: CalcHostHandler> HostState<H> {
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
             };
-            let _ = UpdateLayeredWindowIndirect(self.hwnd, &info);
+            let ok = UpdateLayeredWindowIndirect(self.hwnd, &info).as_bool();
+            if !ok && resized {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    pt_dst.x,
+                    pt_dst.y,
+                    size.cx,
+                    size.cy,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let retry = UPDATELAYEREDWINDOWINFO {
+                    prcDirty: std::ptr::null(),
+                    ..info
+                };
+                let _ = UpdateLayeredWindowIndirect(self.hwnd, &retry);
+            }
             if !screen_dc.is_invalid() {
                 let _ = ReleaseDC(None, screen_dc);
             }
         }
+        self.updating_window = false;
         self.needs_present = false;
         self.idle.note_activity(Instant::now());
     }
@@ -560,7 +677,8 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         let hmodule = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
+            // No `CS_DBLCLKS`: rapid clicks on calculator buttons must never be swallowed as double-clicks.
+            style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
             lpfnWndProc: Some(calc_wnd_proc::<H>),
             hInstance: hmodule.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -610,6 +728,8 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         idle: IdleMemoryPolicy::new(now),
         menus: Published::new(hwnd),
         anchor_right_px: None,
+        anim_clock: AnimClock::default(),
+        updating_window: false,
     });
     let state_ptr = (&mut *state) as *mut HostState<H>;
     // SAFETY: `state` outlives the message loop and is cleared in `WM_DESTROY`/cleanup.
@@ -684,7 +804,25 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         }
         if state.start_anim {
             state.start_anim = false;
-            state.idle.set_animating(true, Instant::now());
+            let now = Instant::now();
+            state.idle.set_animating(true, now);
+            state.anim_clock.ensure_armed(now);
+        }
+        if state.idle.animating && !state.idle.minimized {
+            let tick_now = Instant::now();
+            if state.anim_clock.is_due(tick_now) {
+                let still = state.handler.step_animations(tick_now);
+                state.idle.set_animating(still, tick_now);
+                if still {
+                    state
+                        .anim_clock
+                        .schedule_next(tick_now, display_period(state.body_screen_rect()));
+                } else {
+                    state.anim_clock.clear();
+                    state.anchor_right_px = None;
+                }
+                state.needs_present = true;
+            }
         }
         if state.needs_present && !state.idle.minimized {
             state.present(false);
@@ -700,11 +838,11 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         }
 
         // Choose wait strategy:
-        // 1) Animating -> exact display refresh period via waitable timer + MsgWaitForMultipleObjectsEx
-        // 2) Pending idle/startup timer -> sleep until exact deadline (instant wake on input/IPC)
+        // 1) Animating -> absolute display-rate deadline (pointer moves never starve springs)
+        // 2) Pending idle/startup/tooltip deadline -> sleep until exact deadline
         // 3) Settled & released -> pure blocking `GetMessageW` (0.00% CPU, 0 wakeups!)
         let wait_dur = if state.idle.animating {
-            Some(display_period(state.body_screen_rect()))
+            state.anim_clock.remaining(Instant::now())
         } else {
             let host_dl = state.idle.next_deadline();
             let handler_dl = state.handler.next_deadline();
@@ -740,17 +878,9 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
                     DispatchMessageW(&msg);
                 }
             }
-            if woke == WAIT_OBJECT_0 && !state.idle.minimized {
+            if woke == WAIT_OBJECT_0 && !state.idle.minimized && !state.idle.animating {
                 let tick_now = Instant::now();
-                if state.idle.animating {
-                    let still = state.handler.step_animations(tick_now);
-                    state.idle.set_animating(still, tick_now);
-                    if still || state.needs_present {
-                        state.present(false);
-                    }
-                } else {
-                    state.with_handler(|h, ctx| h.on_deadline(tick_now, ctx));
-                }
+                state.with_handler(|h, ctx| h.on_deadline(tick_now, ctx));
             }
         } else {
             // Pure blocking wait: 0.00% CPU and 0.00% GPU at rest.
@@ -871,9 +1001,9 @@ unsafe extern "system" fn calc_wnd_proc<H: CalcHostHandler + 'static>(
             state.with_handler(|h, ctx| h.on_pointer_leave(ctx));
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             let (bx, by) = cursor_to_body_px(state, lparam);
-            let btn = if msg == WM_LBUTTONDOWN {
+            let btn = if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                 CalcMouseButton::Left
             } else {
                 CalcMouseButton::Right
@@ -967,6 +1097,18 @@ unsafe extern "system" fn calc_wnd_proc<H: CalcHostHandler + 'static>(
         }
         WM_ENTERSIZEMOVE => {
             state.idle.in_size_move = true;
+            state.anchor_right_px = None;
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            if !state.updating_window && !state.idle.minimized {
+                let nx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let ny = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if nx > -10_000 && ny > -10_000 {
+                    state.frame_pos = (nx, ny);
+                    state.handler.set_window_rect(state.body_screen_rect());
+                }
+            }
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
@@ -1106,5 +1248,29 @@ mod tests {
         policy.note_activity(t0 + Duration::from_secs(5));
         policy.minimized = true;
         assert!(policy.should_release_dib(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn clamp_frame_keeps_body_inside_work_area_and_anim_clock_survives_interruptions() {
+        let work = ScreenRect::new(0, 0, 1920, 1032);
+        // Expanding past right edge pulls frame left so entire body remains visible.
+        assert_eq!(clamp_frame_to_work_area((1136, 374), (824, 496), 20, work), (1116, 374));
+        // Expanding past left edge clamps body cleanly to work.x.
+        assert_eq!(clamp_frame_to_work_area((-120, 374), (824, 496), 20, work), (-20, 374));
+        // Expanding past bottom edge pulls upward above taskbar.
+        assert_eq!(clamp_frame_to_work_area((100, 700), (556, 566), 20, work), (100, 486));
+
+        let t0 = Instant::now();
+        let mut clock = AnimClock::default();
+        clock.ensure_armed(t0);
+        assert!(clock.is_due(t0));
+        clock.schedule_next(t0, Duration::from_millis(8));
+        // Simulated pointer wakeup at +3 ms must NOT push the deadline forward.
+        clock.ensure_armed(t0 + Duration::from_millis(3));
+        assert!(!clock.is_due(t0 + Duration::from_millis(3)));
+        assert_eq!(clock.remaining(t0 + Duration::from_millis(3)), Some(Duration::from_millis(5)));
+        assert!(clock.is_due(t0 + Duration::from_millis(8)));
+        clock.clear();
+        assert_eq!(clock.remaining(t0 + Duration::from_millis(20)), None);
     }
 }

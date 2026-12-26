@@ -623,6 +623,7 @@ impl CalculatorApp {
         self.kb_focus = None;
         self.display_scroll_px = 0.0;
         self.clear_tooltip();
+        ctx.anchor_right_for_resize();
         if mode == CalcMode::Programmer {
             self.mode_spring.snap(0.0);
             self.scene.release_glass();
@@ -767,6 +768,7 @@ impl CalculatorApp {
         self.prefs.history_open = open;
         self.hovered = None;
         self.pressed = None;
+        ctx.anchor_right_for_resize();
         if open {
             self.ensure_history_loaded();
             self.ensure_wallpaper_probe(ctx.wake);
@@ -1322,7 +1324,6 @@ impl CalcHostHandler for CalculatorApp {
 
     fn set_window_rect(&mut self, body_screen: ScreenRect) {
         self.window_rect = body_screen;
-        self.scene.release_glass();
     }
 
     fn on_wake(&mut self, ctx: &mut CalcHostCtx<'_>) {
