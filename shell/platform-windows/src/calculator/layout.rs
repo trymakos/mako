@@ -506,7 +506,6 @@ pub(crate) struct CalcLayout {
     pub(crate) sidebar_card: Option<RectF>,
     pub(crate) sidebar_list_rect: Option<RectF>,
     pub(crate) history_items: Vec<HistoryItemLayout>,
-    pub(crate) history_content_h: f32,
     pub(crate) history_max_scroll: f32,
     pub(crate) traffic_lights: TrafficLightsLayout,
     pub(crate) sidebar_btn: RectF,
@@ -973,7 +972,7 @@ impl CalcLayout {
         });
 
         // History list items (only laid out when sidebar is visible).
-        let (sidebar_list_rect, history_items, history_content_h, history_max_scroll) =
+        let (sidebar_list_rect, history_items, history_max_scroll) =
             if let Some(card) = sidebar_card {
                 let list_x = card.x + 6.0 * scale;
                 let list_y = card.y + 42.0 * scale;
@@ -1027,9 +1026,9 @@ impl CalcLayout {
                         }
                     }
                 }
-                (Some(list_rect), items, cursor_y, max_scroll)
+                (Some(list_rect), items, max_scroll)
             } else {
-                (None, Vec::new(), 0.0, 0.0)
+                (None, Vec::new(), 0.0)
             };
 
         Self {
@@ -1040,7 +1039,6 @@ impl CalcLayout {
             sidebar_card,
             sidebar_list_rect,
             history_items,
-            history_content_h,
             history_max_scroll,
             traffic_lights,
             sidebar_btn,

@@ -4894,6 +4894,7 @@ mod tests {
             Control::Defaults(DefaultsControl::FinderEveryApp),
             Control::Defaults(DefaultsControl::FinderSystem),
             Control::Defaults(DefaultsControl::ActivityShortcut),
+            Control::Defaults(DefaultsControl::CalculatorKey),
             Control::Defaults(DefaultsControl::ActivitySystem),
             Control::Defaults(DefaultsControl::MediaSystem),
             Control::GeneralReplaceTaskbar,
@@ -4927,6 +4928,8 @@ mod tests {
         assert!(!app.view.appearance.defaults.finder_for_mako_folders);
         app.activate(Control::Defaults(DefaultsControl::ActivityShortcut));
         assert!(app.view.appearance.defaults.activity_ctrl_shift_esc);
+        app.activate(Control::Defaults(DefaultsControl::CalculatorKey));
+        assert!(app.view.appearance.defaults.calculator_key);
         run_and_check(&mut app, "toggle folders and activity shortcut");
         assert!(!app.needs_frame(false), "runtime toggles settled to 0% idle");
 

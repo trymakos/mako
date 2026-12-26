@@ -25,12 +25,14 @@ flowchart TB
         FC["finder-core\nNav, sort, tags, config"]
         FU["finder-ui\nController, layout, hit-test, scroll"]
         FR["finder-render\nCPU Finder renderer & icon LRU"]
+        CC["calc-core\nCalcDecimal, PEMDAS, RPN, programmer, convert"]
         NC["notes-core\nNoteDoc, editor, math, markdown, drawing"]
         MC["media-core\nPlayback, clock, subtitles, prefs"]
 
         PL["platform-linux\nWayland stub & portable FS"]
         SB["shell-bin (mako-shell.exe)"]
         FB["finder-bin (mako-finder.exe)"]
+        CB["calculator-bin (mako-calculator.exe)"]
         NB["notes-bin (mako-notes.exe)"]
         MB["media-bin (mako-media.exe)"]
     end
@@ -111,6 +113,8 @@ flowchart TB
 | `shell/store-core` | `#![forbid(unsafe_code)]` | What Mako Store knows of apps: the answers of the Microsoft Store and of winget, the same app in both joined into one, what each button says, and the shelves of its pages. |
 | `shell/store-winget` | FFI | winget through its COM interface: search, details, install, update and uninstall. Needs `Microsoft.Management.Deployment.winmd` beside the program. |
 | `shell/store-bin` | `#![forbid(unsafe_code)]` | `mako-store.exe` single-instance native Mako Store application (`\\.\pipe\mako-store-<user>`). |
+| `shell/calc-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Calculator (24 B `CalcDecimal`, PEMDAS/`%`, Scientific + `Rand`, 32-slot RPN stack, 64-bit Programmer + ASCII/Unicode, 15-category Converter state, 200-entry History, preferences). |
+| `shell/calculator-bin` | `#![forbid(unsafe_code)]` | `mako-calculator.exe` single-instance native Mako Calculator (zero-D3D11 layered host, `\\.\pipe\mako-calculator-<user>`). |
 | `shell/notes-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Notes (`NoteDoc`, rich blocks, undo/redo, `#tags`, `>>` links, Smart Folders, grouping, Markdown codec, Math Notes, vector drawing). |
 | `shell/notes-bin` | `#![forbid(unsafe_code)]` | `mako-notes.exe` single-instance native Mako Notes application (SQLite WAL + FTS5, SHA-256 attachments, 9-tool Markup, WaveIn/WaveOut audio, CNG BCrypt Locked Notes, `\\.\pipe\mako-notes-<user>`). |
 | `shell/media-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Media (`PlaybackSession`, `MasterClock`, `FrameScheduler`, `Playlist`, `MediaPreferences`, `ScrubPreviewState`, SRT/WebVTT/ASS subtitle parsers, color/HDR descriptors). |
@@ -157,13 +161,24 @@ flowchart TB
   - A picture of 2 million dots or more is whole on that card only (`media/still_photo.rs`): it is read 2 MB at a time, each part of it that shows is made there, and it leaves four seconds after the last look. Without a card it is kept in memory and the processor makes the parts, by the same arithmetic. A picture that moves goes there too, whatever its size: each frame once and as large as it is, however large it is looked at.
 - **Wrappings (`media_core::wraps`, `media_core::music`, `media/wrapped.rs`):** a file in a wrapping Media Foundation does not know is shown to it in one it does, through a stream that makes only the wrapping and takes the rest out of the old file as it is read. Files of notes (MIDI) become sound the same way, on the instruments of Windows' `gm.dls`.
 
+### Mako Calculator (`mako-calculator.exe`)
+
+- **Ultra-Light Zero-D3D11 Layered Host (`platform-windows/src/calculator/layered_host.rs`):**
+  - Renders directly into an in-place 32-bit `DIBSection` via `mako_ui::Canvas` and presents dirty rectangles with `UpdateLayeredWindowIndirect` (`WDA_NONE`, integrated 20 DIP shadow, zero `SettingsShadow` HWND).
+  - Makes zero runtime calls to `D3D11CreateDevice`, `ID2D1Factory`, `OleInitialize`, or WinRT composition (even though static PE imports from shared `platform-windows` map those system DLLs unused), and paces frames via a single `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer on the UI thread with zero-polling deadline scheduling for hover tooltips.
+  - Drops the DIB surface and trims working set automatically after 2 s idle or immediately on minimize, settling into blocking `GetMessageW` at ~0.0% idle CPU/GPU.
+  - Uses `TextCacheBudget::COMPACT` (zero emoji atlas, lazy `FontFace::Mono` loaded strictly inside Programmer mode) and keeps all 15 Converter categories / 53 fiat currencies in `.rdata` `const` tables, spawning an ephemeral WinHTTP thread only when Currency mode needs a refresh beyond the 6 h atomic cache (`calculator-rates.json`).
+- **Ecosystem Integration:**
+  - Single-instance IPC over `\\.\pipe\mako-calculator-<user>` (`Focus`, `OpenExpression` capped at 160 bytes with control-char rejection, `SetMode`, `AppearanceChanged`, `Close`).
+  - Publishes its native menu bar (`File`/`Edit`/`View`/`Window`/`Help`) via `Mako.AppMenu`, opens expressions in Mako Notes via `NotesMessage::CreateQuickNote`, appears in Spotlight with a direct *Open in Calculator* action, supports opt-in `VK_LAUNCH_APP2` interception in *Settings → Default Apps*, and exposes `calculator open|close` on `mako-ctl`'s closed command list.
+
 ## Dock ↔ Finder IPC (`shell-ipc`)
 
 `mako-shell.exe` and `mako-finder.exe` run as independent processes and communicate over per-user Windows named pipes using newline-delimited JSON:
 
 - **Finder pipe:** `\\.\pipe\mako-finder-<sanitized_user>`
 - **Dock pipe:** `\\.\pipe\mako-dock-<sanitized_user>`, heard only from programs in Mako's own folder ([NOTES.md](../NOTES.md) has what guards it)
-- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,notes,activity,space,store,media,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
+- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,calculator,notes,activity,space,store,media,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
 - **Control pipe:** `\\.\pipe\mako-control-<sanitized_user>-<session>`, for `mako-ctl` only, and only while *Settings → General → Let tools control Mako* is on. The server is `platform-windows/src/control/`; [NOTES.md](../NOTES.md) has what guards it.
 
 | Direction | Message Type | Purpose |
