@@ -478,7 +478,9 @@ mod tests {
         // A shortcut is what it opens; one from the internet itself is left to Windows.
         let link = folder.join("i.lnk");
         shell_open::make_shortcut(&marked, &link).unwrap();
-        assert_eq!(asked(&link), Some(marked));
+        // A shortcut gives its target's long name, and the temporary folder may be written short.
+        let real = |path: PathBuf| std::fs::canonicalize(path).unwrap();
+        assert_eq!(asked(&link).map(real), Some(real(marked)));
         std::fs::write(format!("{}:Zone.Identifier", link.display()), "ZoneId=3").unwrap();
         assert_eq!(asked(&link), None);
         let _ = std::fs::remove_dir_all(&folder);

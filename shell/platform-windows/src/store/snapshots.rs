@@ -14,7 +14,11 @@ pub(super) fn store(width: u32, height: u32, scale: f32, dark: bool, lang: Langu
     appearance.interface = if dark { shell_core::InterfaceTheme::Dark } else { shell_core::InterfaceTheme::Light };
     let (_, heard) = mpsc::channel();
     let fonts = super::fonts();
-    StoreApp::new(&fonts, appearance, dark, lang, (width, height, scale), heard)
+    let mut store = StoreApp::new(&fonts, appearance, dark, lang, (width, height, scale), heard);
+    // The tests are about how things move, whatever the machine that runs them has set.
+    store.reduced = false;
+    store.scroller.set_reduced_motion(false);
+    store
 }
 
 impl StoreApp {
