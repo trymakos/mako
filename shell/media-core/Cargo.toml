@@ -7,6 +7,7 @@ license.workspace = true
 description = "Pure platform-agnostic media playback domain model, A/V master clock, playlist queue, HDR/track descriptors, preferences, and backend ports for Mako Media."
 
 [dependencies]
+flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -5,15 +5,24 @@
 
 pub mod clock;
 pub mod color;
+pub mod documents;
 pub mod error;
+pub mod flow;
+pub mod kinds;
+pub mod lists;
+pub mod look;
 pub mod metadata;
+pub mod music;
+pub mod pictures;
 pub mod playback;
 pub mod playlist;
 pub mod ports;
 pub mod prefs;
 pub mod scrubbing;
 pub mod subtitles;
+pub mod texts;
 pub mod tracks;
+pub mod wraps;
 
 pub use clock::{
     ClockSnapshot, FrameDecision, FrameScheduler, MasterClock, SchedulerConfig, SyncSource,
