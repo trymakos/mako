@@ -54,12 +54,7 @@ impl ClipboardPanel<'_> {
         }
         self.draw_field(c);
         self.draw_more(c);
-        c.draw_overlay_scrollbar(
-            self.view(),
-            self.scroll.value.clamp(0.0, self.scroll_end()),
-            self.scroll_end(),
-            self.moves.bar.value,
-        );
+        c.draw_scroll_bar(self.view(), &self.scroll);
     }
 
     fn draw_rows(&mut self, c: &mut PanelCanvas<'_>) {

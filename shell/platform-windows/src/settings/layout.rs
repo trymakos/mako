@@ -1014,15 +1014,16 @@ impl Layout {
         page: Page,
         t: &'static SettingsStrings,
     ) -> Self {
-        Self::with_apps(width, height, scale, scroll, page, t, &[])
+        Self::with_apps(width, height, scale, (scroll, 0.0), page, t, &[])
     }
 
     /// With a switch for each of `apps` where Settings lists them.
+    /// `scroll` is how far the page is scrolled, and how far it is pulled past an end.
     pub fn with_apps(
         width: u32,
         height: u32,
         scale: f32,
-        scroll: f32,
+        scroll: (f32, f32),
         page: Page,
         t: &'static SettingsStrings,
         apps: &[AppExe],
@@ -2531,7 +2532,7 @@ impl Layout {
         };
 
         let max_scroll = (y + 18.0 - h).max(0.0);
-        let scroll = scroll.clamp(0.0, max_scroll);
+        let scroll = scroll.0.clamp(0.0, max_scroll) + scroll.1;
         let map = |rect: RectF| {
             pixels(
                 RectF::new(rect.x, rect.y - scroll, rect.width, rect.height),

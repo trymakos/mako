@@ -172,7 +172,7 @@ impl Timeline {
             more,
             view,
             columns,
-            scroll: px(scroll.clamp(0.0, max_scroll)),
+            scroll: px(scroll),
             max_scroll,
             blocks: Vec::new(),
             scale,
@@ -548,8 +548,7 @@ mod tests {
         assert_eq!(top.view, down.view, "only the hours move");
         assert_eq!(top.bars, down.bars);
 
-        let end = week(99_999.0, 1.0);
-        assert_eq!(end.scroll, end.max_scroll);
+        let end = week(top.max_scroll, 1.0);
         // The last hour's line is on show, with its label's room under it.
         let last = end.y_of(24.0 * 60.0);
         assert!(last < end.view.bottom() && last > end.view.bottom() - 16.0);

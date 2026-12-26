@@ -1033,6 +1033,12 @@ unsafe extern "system" fn panel_wnd_proc(
                 };
                 rt.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
             }
+            let mut next_hover = rt.inside_card(lx, ly).then_some((lx, ly));
+            if on_scroll_bar(&mut *rt.controller, rt.scale, |bar, view, scale| {
+                bar.bar_hover(view, (lx, ly), scale)
+            }) {
+                next_hover = None;
+            }
             if rt.dragging {
                 if rt.last_hover_render.elapsed() >= Duration::from_millis(8) {
                     let dirty = rt.controller.drag_dirty(lx, ly);
@@ -1043,7 +1049,6 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            let next_hover = rt.inside_card(lx, ly).then_some((lx, ly));
             if next_hover == rt.hover_pt {
                 return LRESULT(0);
             }
@@ -1065,6 +1070,10 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_MOUSELEAVE => {
             rt.tracking_leave = false;
+            on_scroll_bar(&mut *rt.controller, rt.scale, |bar, _, _| {
+                bar.bar_leave();
+                false
+            });
             if rt.hover_pt.is_some() && !rt.dragging {
                 let alike = hover_draws_alike(&rt.hover_zones, rt.hover_pt, None);
                 rt.hover_pt = None;
@@ -1084,17 +1093,25 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.close_unanswered();
                 return LRESULT(0);
             }
+            if on_scroll_bar(&mut *rt.controller, rt.scale, |bar, view, scale| {
+                bar.bar_press(view, (lx, ly), scale)
+            }) {
+                return LRESULT(0);
+            }
             rt.dragging = true;
             let action = rt.controller.on_click(lx, ly);
             rt.apply_action(action);
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let lx = x - rt.cap_x;
+            let ly = y - rt.cap_y;
+            on_scroll_bar(&mut *rt.controller, rt.scale, |bar, view, scale| {
+                bar.bar_let_go(view, (lx, ly), scale)
+            });
             if rt.dragging {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let lx = x - rt.cap_x;
-                let ly = y - rt.cap_y;
                 rt.dragging = false;
                 let action = rt.controller.on_release(lx, ly);
                 rt.controller.on_drag_end();
@@ -1137,7 +1154,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
-            if rt.controller.on_wheel(delta * 3.0) {
+            let travel = crate::wheel::travel(msg, wparam);
+            if turn_wheel(&mut *rt.controller, delta * 3.0, travel, rt.scale) {
                 rt.redraw();
             }
             return LRESULT(0);
@@ -1787,4 +1805,33 @@ pub(super) fn run_glass_panel<'a>(
         let _ = DestroyWindow(hwnd);
     }
     outcome
+}
+
+/// The wheel turned over a panel: what scrolls in it goes `travel`, and the panel hears of
+/// `lines`. Whether to redraw it now.
+pub(super) fn turn_wheel(
+    panel: &mut dyn GlassPanelController,
+    lines: f32,
+    travel: Travel,
+    scale: f32,
+) -> bool {
+    let redraw = panel.on_wheel(lines);
+    if let Some(Scrolled { scroller, line, .. }) = panel.scrolled() {
+        scroller.wheel(travel, line, scale);
+    }
+    redraw
+}
+
+/// Has the scrollbar of the panel, if there is one, hear of the pointer; what `of` says.
+fn on_scroll_bar(
+    panel: &mut dyn GlassPanelController,
+    scale: f32,
+    of: impl FnOnce(&mut SmoothScroller, mako_ui::RectF, f32) -> bool,
+) -> bool {
+    match panel.scrolled() {
+        Some(Scrolled { scroller, view: Some(view), .. }) => {
+            of(scroller, mako_ui::RectF::new(view.x, view.y, view.w, view.h), scale)
+        }
+        _ => false,
+    }
 }

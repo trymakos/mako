@@ -4,7 +4,8 @@
 use shell_core::calendar::{Date, Event};
 use shell_core::{LauncherSize, MediaPlaybackState};
 
-use super::super::{MenuPalette, PanelFonts, xrgb_to_rgb};
+use super::super::host::turn_wheel;
+use super::super::{MenuPalette, PanelFonts, Travel, xrgb_to_rgb};
 use super::plan::{FOOT_INSET, INSET};
 use super::side::{Level, Quick};
 use super::*;
@@ -683,23 +684,23 @@ fn every_app_is_listed_by_name_and_scrolls_to_the_last() {
         .collect();
     assert!(names.is_sorted(), "{names:?}");
     assert!(panel.scroll_end() > 0.0);
-    panel.on_wheel(-100.0);
+    turn_wheel(&mut panel, -100.0, Travel::Lines(1_000.0), 1.0);
     settle(&mut panel);
-    assert_eq!(panel.scroll.value, panel.scroll_end());
+    assert_eq!(panel.scroll.offset(), panel.scroll_end());
     // The keyboard brings what it reaches into view.
     panel.active = Some(Control::App(1));
     panel.on_key(VK_LEFT.0);
     settle(&mut panel);
     assert_eq!(panel.active, Some(Control::App(0)));
-    assert!(panel.scroll.value.abs() < 0.5);
+    assert!(panel.scroll.offset().abs() < 0.5);
     // Left and come back to, it is where it was.
-    panel.on_wheel(-2.0);
+    turn_wheel(&mut panel, -2.0, Travel::Lines(6.8), 1.0);
     settle(&mut panel);
-    let was = panel.scroll.value;
+    let was = panel.scroll.offset();
     panel.on_navigate_history(-1);
     assert_eq!(panel.page, Page::Tab(LauncherTab::Home));
     panel.on_navigate_history(1);
-    assert_eq!((panel.page, panel.scroll.value), (apps, was));
+    assert_eq!((panel.page, panel.scroll.offset()), (apps, was));
     // An app slid out of the view takes no clicks.
     let first = panel.rect_of(Control::App(0)).unwrap();
     assert!(!matches!(

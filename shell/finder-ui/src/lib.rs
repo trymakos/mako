@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Layout geometry, viewport virtualization, smooth spring scrolling, hit-testing,
+//! Layout geometry, viewport virtualization, scrolling, hit-testing,
 //! and interaction controller for Mako Finder.
 
 pub mod controller;

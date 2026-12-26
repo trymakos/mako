@@ -18,6 +18,7 @@ use mako_chrome::{
     ChromeHitTarget, ChromeLayout, ResizeEdge, TrafficLightKind, TrafficLightMetrics,
     WindowCapabilities,
 };
+use mako_ui::scroll::Travel;
 use shell_core::app_menus::{AppCommand, AppMenu, Key};
 use shell_core::{GlassProfile, MovedPixels, ScreenRect};
 use shell_ports::PortError;
@@ -601,8 +602,11 @@ pub enum AppWindowEvent {
     Wheel {
         x: f32,
         y: f32,
+        /// The notches, for what goes one step for each. What scrolls goes by `travel`.
         delta_x: f32,
         delta_y: f32,
+        /// How far to scroll, to the right when `delta_x` turned and down when `delta_y` did.
+        travel: Travel,
         mods: WinModifiers,
     },
     KeyDown {
@@ -1233,6 +1237,25 @@ impl MakoAppWindow {
         if over {
             apply_cursor(shape);
         }
+    }
+
+    /// Lets the scrollbar of what is seen in `view` have `event` first, and says what is left of it
+    /// for the rest of the window. While the thumb is held the pointer is this window's.
+    pub(crate) fn past_bar(
+        &self,
+        scroller: &mut mako_ui::scroll::SmoothScroller,
+        view: mako_ui::RectF,
+        scale: f32,
+        event: AppWindowEvent,
+    ) -> Option<AppWindowEvent> {
+        let held = scroller.bar_is_held();
+        let left = crate::wheel::past_bar(scroller, view, scale, event);
+        match (held, scroller.bar_is_held()) {
+            (false, true) => self.capture_pointer(),
+            (true, false) => self.release_pointer(),
+            _ => {}
+        }
+        left
     }
 
     pub fn release_pointer(&self) {
@@ -1933,6 +1956,7 @@ unsafe extern "system" fn app_wnd_proc(
                     y: pt.y as f32,
                     delta_x: dx,
                     delta_y: dy,
+                    travel: crate::wheel::travel(msg, wparam),
                     mods,
                 },
             );

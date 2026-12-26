@@ -24,7 +24,7 @@ pub(super) mod moves;
 pub(super) mod scene;
 
 use blur::Blur;
-use moves::{Aims, Moves, Why, step_px};
+use moves::{Aims, Moves, Why};
 use super::place::{Arrow, place, pointer_box};
 use super::pour::{CLOSING, gone, pads, shrink};
 use super::query_field::{FieldPlaces, place_in_query};
@@ -65,7 +65,8 @@ const TONE_X: [f32; 6] = [30.0, 98.5, 147.0, 195.0, 243.0, 291.0];
 const HOLD_MS: u32 = 200;
 const REST_MS: u32 = 900;
 /// One line of the wheel.
-const WHEEL_LINE: f32 = 34.0;
+/// What a page goes with a press beside the thumb, and what it leaves of the one before.
+const PAGE: [f32; 2] = [REST - CELLS[0] - 21.0, 10.0];
 
 /// What a run of cells is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +225,7 @@ pub(super) struct EmojiPanel<'a> {
     /// The cells whose pictures were asked for, where the page is and where it goes, and those on the card that still had none.
     asked: Option<[(usize, usize); 2]>,
     missing: Vec<usize>,
-    scroll: Spring,
+    scroll: SmoothScroller,
     /// The cell reached with the keyboard, or the first of the group just gone to.
     active: Option<usize>,
     /// The button that has the keyboard; the field and the cells have it otherwise.
@@ -292,7 +293,7 @@ impl<'a> EmojiPanel<'a> {
             parts: Vec::new(),
             asked: None,
             missing: Vec::new(),
-            scroll: Spring::at(0.0),
+            scroll: SmoothScroller::new(),
             active: None,
             button: None,
             pressed: None,
@@ -447,7 +448,7 @@ impl<'a> EmojiPanel<'a> {
             }
         }
         self.active = self.active.filter(|&i| i < self.cells.len());
-        self.scroll_at(self.scroll.target);
+        self.bound_scroll();
     }
 
     /// Lists the cells without those that are no longer to be: the one reached stays the one reached.
@@ -481,7 +482,7 @@ impl<'a> EmojiPanel<'a> {
                 Some((self.cells[i].text.clone(), (r.x + on.0, r.y + on.1)))
             })
             .collect();
-        self.scroll = Spring::at(0.0);
+        self.scroll.jump_to(0.0);
         self.list();
         self.moves.ripple_from((FIELD[0], FIELD[1]), Why::Found);
         let stayed = self.seen(0.0).filter_map(|i| {
@@ -548,7 +549,7 @@ impl<'a> EmojiPanel<'a> {
 
     /// The button of the run at the top; none while something is looked for.
     fn button_now(&self) -> Option<usize> {
-        let top = self.scroll.target + self.px(100.0);
+        let top = self.scroll.target() + self.px(100.0);
         let now = self
             .parts
             .iter()
@@ -556,14 +557,14 @@ impl<'a> EmojiPanel<'a> {
             .find(|part| part.y <= top)
             .or(self.parts.first())?;
         // The last ones may be too few to reach the top.
-        let end = self.scroll_end() > 0.0 && self.scroll.target >= self.scroll_end();
+        let end = self.scroll_end() > 0.0 && self.scroll.target() >= self.scroll_end();
         let now = if end { self.parts.last()? } else { now };
         (0..self.buttons()).find(|&i| self.button(i).1 == Button::Go(now.kind))
     }
 
     /// How far the page is slid up now, in whole pixels.
     fn slid(&self) -> f32 {
-        self.scroll.value.round() - self.moves.past.value.round()
+        self.scroll.offset().round()
     }
 
     /// The cell at `i`, where it is now.
@@ -623,7 +624,7 @@ impl<'a> EmojiPanel<'a> {
             return None;
         }
         let h = (track.h * track.h / (track.h + end)).max(self.px(THUMB));
-        let y = track.y + (track.h - h) * (self.scroll.value / end).clamp(0.0, 1.0);
+        let y = track.y + (track.h - h) * (self.scroll.offset() / end).clamp(0.0, 1.0);
         Some(UiRect::new(track.x, y, track.w, h))
     }
 
@@ -701,21 +702,27 @@ impl<'a> EmojiPanel<'a> {
 
     /// Goes there at once.
     fn scroll_at(&mut self, to: f32) {
-        self.scroll = Spring::at(to.clamp(0.0, self.scroll_end()).round());
+        self.bound_scroll();
+        self.scroll.jump_to(to.round());
     }
 
     fn scroll_to(&mut self, to: f32) {
-        self.scroll.target = to.clamp(0.0, self.scroll_end()).round();
-        if self.moves.calm {
-            self.scroll = Spring::at(self.scroll.target);
-        }
+        self.bound_scroll();
+        self.scroll.scroll_to(to.round());
+    }
+
+    fn bound_scroll(&mut self) {
+        let (end, seen) = (self.scroll_end(), self.px(PAGE[0] + PAGE[1]));
+        self.scroll.set_reduced_motion(self.moves.calm);
+        self.scroll.set_bounds(end + seen, seen);
     }
 
     /// Goes there, from no further than a card and a half away.
     fn glide_to(&mut self, to: f32) {
+        self.bound_scroll();
+        let (to, far) = (to.clamp(0.0, self.scroll_end()), self.card().1 * 1.5);
+        self.scroll.jump_to(self.scroll.offset().clamp(to - far, to + far));
         self.scroll_to(to);
-        let (to, far) = (self.scroll.target, self.card().1 * 1.5);
-        self.scroll.value = self.scroll.value.clamp(to - far, to + far);
     }
 
     /// Where the run of `kind` begins.
@@ -747,7 +754,7 @@ impl<'a> EmojiPanel<'a> {
             Kind::Group(EmojiGroup::ALL[0])
         });
         // The other page is there at once, and comes out of the button that turned to it.
-        self.scroll = Spring::at(self.scroll.target);
+        self.scroll.jump_to(self.scroll.target());
         let from = if more { BAR_X[1] } else { MORE_BAR_X[0] };
         self.moves.ripple_from((from, BAR_Y), Why::Turned);
         // All of it is new, whatever the search made of its cells.
@@ -783,10 +790,11 @@ impl<'a> EmojiPanel<'a> {
         };
         let to = self
             .scroll
-            .target
+            .target()
             .min(top)
             .max(y + r.h - self.px(CELLS[1] - 3.0));
-        self.scroll_to(to);
+        self.bound_scroll();
+        self.scroll.show_at(to.round());
     }
 
     /// Goes a row down, or up, across the groups; `false` when there are no more.
@@ -1035,11 +1043,11 @@ impl<'a> EmojiPanel<'a> {
             .parts
             .iter()
             .rev()
-            .find(|part| top(part) <= self.scroll.target)
+            .find(|part| top(part) <= self.scroll.target())
             .or(self.parts.first())?;
         Some(Left {
             kind: part.kind,
-            down: (self.scroll.target - top(part)) / self.scale,
+            down: (self.scroll.target() - top(part)) / self.scale,
         })
     }
 
@@ -1255,7 +1263,7 @@ impl GlassPanelController for EmojiPanel<'_> {
             Some(UiRect::new(r.x, r.y - panel.slid(), r.w, r.h))
         };
         let (before, was) = (self.slid(), pill(self));
-        step_px(&mut self.scroll, dt, 420.0, 1.0);
+        self.scroll.step(dt);
         let step = self.moves.step(dt);
         // The group at the top may be another one now.
         self.aim();
@@ -1280,7 +1288,7 @@ impl GlassPanelController for EmojiPanel<'_> {
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover: Option<(f32, f32)>) {
         if c.dark != self.dark {
             self.dark = c.dark;
-            let scroll = self.scroll;
+            let scroll = self.scroll.clone();
             self.open_pictures();
             self.scroll = scroll;
         }
@@ -1312,10 +1320,10 @@ impl GlassPanelController for EmojiPanel<'_> {
                 self.due = Some(Due::Tones(i));
                 self.alarm = Some(HOLD_MS);
             }
-            Some(Spot::Thumb) => self.held = (self.scroll.value, y),
+            Some(Spot::Thumb) => self.held = (self.scroll.offset(), y),
             Some(Spot::Track { down }) => {
-                let page = self.px(REST - CELLS[0] - 21.0);
-                self.scroll_to(self.scroll.target + if down { page } else { -page });
+                self.bound_scroll();
+                self.scroll.page_by(if down { 1.0 } else { -1.0 }, self.scale);
             }
             _ => {}
         }
@@ -1368,21 +1376,20 @@ impl GlassPanelController for EmojiPanel<'_> {
         PanelAction::Redraw
     }
 
-    fn on_wheel(&mut self, lines: f32) -> bool {
+    fn on_wheel(&mut self, _lines: f32) -> bool {
         if self.tones.is_some() {
             return false;
         }
         let named = self.name.is_some();
         self.forget_pointer();
-        let to = self.scroll.target - lines * self.px(WHEEL_LINE);
-        self.scroll_to(to);
-        // At its end the page gives a little, and comes back.
-        if (self.scroll.value - self.scroll.target).abs() < self.px(24.0) {
-            self.moves.pull(to - self.scroll.target, self.scale);
-        }
         self.aim();
-        // The spring draws it; with none, this does.
-        named || !self.is_animating()
+        named
+    }
+
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        self.bound_scroll();
+        let still = self.tones.is_none();
+        still.then_some(Scrolled { scroller: &mut self.scroll, line: LINE, view: None })
     }
 
     fn on_navigate_history(&mut self, _delta: i32) -> PanelAction {

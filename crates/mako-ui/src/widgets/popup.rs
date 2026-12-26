@@ -20,6 +20,7 @@ use crate::glass_surface::{glass_panel, glass_rim};
 use crate::sdf::segment;
 use crate::text::{FontFace, TextEngine};
 use crate::tokens::{ThemeTokens, Typography};
+use crate::scroll::Travel;
 use crate::widgets::scrollbar::draw_overlay_scrollbar;
 
 /// Standard pop-up button height, in DIPs.
@@ -288,12 +289,19 @@ impl<Id: Copy> PopupList<Id> {
         self.max_scroll
     }
 
+    /// Has the rows go by `delta` pixels. Whether they went anywhere.
     pub fn scroll_by(&mut self, delta: f32) -> bool {
         if self.max_scroll <= 0.5 {
             return false;
         }
         let next = (self.scroll + delta).clamp(0.0, self.max_scroll);
         std::mem::replace(&mut self.scroll, next) != next
+    }
+
+    /// A turn of the wheel over the rows. Whether they went anywhere.
+    pub fn wheel(&mut self, travel: Travel) -> bool {
+        let far = travel.pixels(MENU_ITEM_HEIGHT_DIPS, self.viewport().height, self.s);
+        self.scroll_by(far.abs().ceil().copysign(far))
     }
 
     fn viewport(&self) -> RectF {
@@ -713,9 +721,10 @@ mod tests {
             now,
         );
         assert!(long_list.max_scroll() > 0.5);
-        assert!(long_list.scroll_by(40.0));
+        assert!(long_list.wheel(Travel::Lines(2.0)));
+        assert_eq!(long_list.scroll, 2.0 * MENU_ITEM_HEIGHT_DIPS);
         long_list.highlight(Some(11));
-        assert!(long_list.scroll > 40.0);
+        assert!(long_list.scroll > 2.0 * MENU_ITEM_HEIGHT_DIPS);
 
         // Empty list never sets an out-of-bounds highlight index.
         let mut empty =

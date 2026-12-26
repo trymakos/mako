@@ -26,7 +26,7 @@ use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
 };
 use mako_ui::geom::inflate;
-use mako_ui::motion::SmoothScroller;
+use mako_ui::scroll::SmoothScroller;
 use mako_ui::widgets::chrome::Lights;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
 use shell_core::app_menus::AppMenu;
@@ -73,7 +73,6 @@ use self::scene::{RenderView, Scene};
 
 const DEFAULT_SIZE: (f32, f32) = (1060.0, 660.0);
 const PRESENT_ATTEMPTS: u8 = 3;
-const WHEEL_STEP: f32 = 72.0;
 const STATUS_DURATION: Duration = Duration::from_secs(4);
 const VK_C: u16 = b'C' as u16;
 const VK_F: u16 = b'F' as u16;
@@ -519,8 +518,12 @@ impl ActivityApp {
             inspect_children: children.as_deref(),
         });
         let content_h = self.visible_rows.len() as f32 * (ROW_H * self.scale).round();
+        let before = self.scroller.offset();
         self.scroller
             .set_bounds(content_h, self.layout.table_viewport.height);
+        if self.scroller.offset() != before {
+            return self.recompute_layout();
+        }
         self.tab_glide
             .aim(self.prefs.tab, self.layout.tab_rect(self.prefs.tab));
     }
@@ -779,17 +782,17 @@ impl ActivityApp {
             }
         }
         let before_scroll = self.scroller.offset();
-        let before_alpha = self.scroller.scrollbar_alpha;
+        let before_bar = self.scroller.bar();
         if self.scroller.step(dt) {
             let off_changed = (self.scroller.offset() - before_scroll).abs() > 1e-4;
             if off_changed {
                 self.recompute_layout();
                 self.scene.forget_overlay_glass();
                 self.mark_rect(self.layout.table_viewport);
-            } else if (self.scroller.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+            } else if self.scroller.bar() != before_bar {
                 let s = self.scale;
                 let vp = self.layout.table_viewport;
-                self.mark_rect(RectF::new(vp.right() - 14.0 * s, vp.y, 14.0 * s, vp.height));
+                self.mark_rect(RectF::new(vp.right() - 16.0 * s, vp.y, 16.0 * s, vp.height));
             }
             moved = true;
         }
@@ -833,7 +836,7 @@ impl ActivityApp {
             search: &self.search,
             search_focused: self.search_focused,
             scroll: self.scroller.offset(),
-            scrollbar_alpha: self.scroller.scrollbar_alpha,
+            scrollbar: self.scroller.bar(),
             status_message: self.status.as_ref().map(|s| s.text.as_str()),
             tab_pill: self.tab_glide.motion(),
             buttons: &self.buttons,
@@ -1730,16 +1733,11 @@ impl ActivityApp {
             vk::TAB => self.step_focus(mods.shift),
             vk::UP => self.move_selection(-1),
             vk::DOWN => self.move_selection(1),
-            vk::PAGE_UP => {
-                let page = (self.layout.table_viewport.height / (ROW_H * self.scale)).floor() as isize;
-                self.move_selection(-page.max(1));
-            }
-            vk::PAGE_DOWN => {
-                let page = (self.layout.table_viewport.height / (ROW_H * self.scale)).floor() as isize;
-                self.move_selection(page.max(1));
-            }
-            vk::HOME => self.move_selection(isize::MIN / 2),
-            vk::END => self.move_selection(isize::MAX / 2),
+            // As on the Mac, these move what is seen and not what is chosen.
+            vk::PAGE_UP => self.scroller.page_by(-1.0, self.scale),
+            vk::PAGE_DOWN => self.scroller.page_by(1.0, self.scale),
+            vk::HOME => self.scroller.scroll_to(0.0),
+            vk::END => self.scroller.scroll_to(f32::MAX),
             vk::LEFT | vk::RIGHT => {
                 if matches!(self.keyboard_focus, Some(Hit::Tab(_))) {
                     let delta = if key == vk::RIGHT { 1 } else { -1 };
@@ -1998,6 +1996,18 @@ impl AppWindowHandler for ActivityApp {
     }
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        let on_top = self.quit_dialog.is_some() || self.inspect_pid.is_some();
+        let passed = if on_top || self.column_drag.is_some() {
+            self.scroller.bar_drop();
+            Some(event)
+        } else {
+            let view = self.layout.table_viewport;
+            window.past_bar(&mut self.scroller, view, self.scale, event)
+        };
+        let Some(event) = passed else {
+            window.set_animating(self.needs_frame());
+            return;
+        };
         match event {
             AppWindowEvent::WorkerWake => {
                 self.drain_background(window);
@@ -2206,19 +2216,15 @@ impl AppWindowHandler for ActivityApp {
                     window.capture_pointer();
                 }
             }
-            AppWindowEvent::Wheel { x, y, delta_y, .. } => {
+            AppWindowEvent::Wheel { x, y, delta_y, travel, .. } => {
                 if self.column_drag.is_some()
                     || self.quit_dialog.is_some()
                     || self.inspect_pid.is_some()
                 {
                     return;
                 }
-                if self.layout.table_viewport.contains(x, y) && self.layout.max_scroll > 0.0 {
-                    let step = -delta_y * WHEEL_STEP * self.scale;
-                    self.scroller.scroll_by(step);
-                    self.recompute_layout();
-                    self.scene.forget_overlay_glass();
-                    self.mark_rect(self.layout.table_viewport);
+                if delta_y != 0.0 && self.layout.table_viewport.contains(x, y) {
+                    self.scroller.wheel(travel, ROW_H, self.scale);
                 }
             }
             AppWindowEvent::KeyDown { vk: key, mods } => {
@@ -3014,11 +3020,8 @@ mod tests {
         );
         app.scroller.set_bounds(2000.0, 400.0);
         app.scroller.scroll_by(144.0);
-        assert_eq!(
-            app.scroller.offset(),
-            144.0,
-            "scroller offset must snap immediately under reduce_motion"
-        );
+        app.scroller.step(1.0 / 60.0);
+        assert_eq!(app.scroller.offset(), 144.0, "there in one frame under reduce_motion");
         assert_eq!(app.scroller.offset(), app.scroller.target());
 
         // Overlay scrollbar fades out cleanly and returns to 0% GPU idle.

@@ -333,7 +333,7 @@ impl Layout {
         let row_h = (ROW_H * s).round();
         let total_content_h = input.rows.len() as f32 * row_h;
         let max_scroll = (total_content_h - table_viewport.height).max(0.0);
-        let scroll = input.scroll.clamp(0.0, max_scroll);
+        let scroll = input.scroll;
 
         let first_idx = ((scroll / row_h).floor() as isize).max(0) as usize;
         let visible_count = (table_viewport.height / row_h).ceil() as usize + 2;

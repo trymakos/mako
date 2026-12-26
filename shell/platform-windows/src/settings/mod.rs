@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget, TrafficLightKind};
 use mako_ui::Canvas;
 use mako_ui::geom::inflate;
-use mako_ui::motion::SmoothScroller;
+use mako_ui::scroll::{LINE, SmoothScroller};
 use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::sidebar::SidebarRows;
@@ -1941,7 +1941,7 @@ impl SettingsApp {
         self.sync_preset_pill();
         self.scroller.jump_to(self.layout.scroll);
         self.scroller.scrollbar_alpha = 0.0;
-        self.view.scrollbar_alpha = 0.0;
+        self.view.scrollbar = self.scroller.bar();
         self.scroll_tick = None;
         self.sync_nav();
         self.damage = Damage::FULL;
@@ -1991,9 +1991,9 @@ impl SettingsApp {
     fn mark_scrollbar(&mut self) {
         let s = self.layout.scale;
         self.damage.mark(RectF::new(
-            self.layout.pane.right() - 14.0 * s,
+            self.layout.pane.right() - 16.0 * s,
             self.layout.viewport.y,
-            14.0 * s,
+            16.0 * s,
             self.layout.viewport.height,
         ));
     }
@@ -2005,23 +2005,25 @@ impl SettingsApp {
     }
 
     fn scroll_by(&mut self, amount: f32) {
-        if amount.abs() < 1e-4 {
-            return;
-        }
+        self.scroll(|scroller| scroller.scroll_by(amount));
+    }
+
+    /// Has the page go as `by` tells its scroller to, which goes by DIPs.
+    fn scroll(&mut self, by: impl FnOnce(&mut SmoothScroller)) {
         if !self.scroller.is_animating() {
             // A glide starting from rest times its first step afresh.
             self.scroll_tick = None;
         }
-        let before_alpha = self.view.scrollbar_alpha;
         self.sync_scroller_bounds();
-        self.scroller.scroll_by(amount);
-        self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
-        if (self.view.scrollbar_alpha - before_alpha).abs() > 1e-4 {
+        by(&mut self.scroller);
+        self.show_scrollbar();
+    }
+
+    /// Has the scrollbar drawn again if it is not as it was drawn.
+    fn show_scrollbar(&mut self) {
+        let bar = self.scroller.bar();
+        if std::mem::replace(&mut self.view.scrollbar, bar) != bar {
             self.mark_scrollbar();
-        }
-        if self.scroller.reduced_motion() {
-            self.update_layout(self.scroller.offset());
-            self.mark_pane();
         }
     }
 
@@ -2031,7 +2033,7 @@ impl SettingsApp {
             w,
             h,
             dpi,
-            scroll,
+            (scroll, self.scroller.stretch()),
             self.page,
             strings_for(&self.view.appearance),
             &self.window_apps,
@@ -2148,22 +2150,16 @@ impl SettingsApp {
                 .scroll_tick
                 .map_or(1.0 / 60.0, |then| now.duration_since(then).as_secs_f32().min(0.05));
             let before_off = self.scroller.offset();
-            let before_alpha = self.view.scrollbar_alpha;
             self.scroller.step(dt);
-            self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
+            self.show_scrollbar();
             if (self.scroller.offset() - before_off).abs() > 1e-4 {
                 self.update_layout(self.scroller.offset());
                 self.mark_pane();
-            } else if (self.view.scrollbar_alpha - before_alpha).abs() > 1e-4 {
-                self.mark_scrollbar();
             }
             self.scroll_tick = self.scroller.is_animating().then_some(now);
         } else {
             self.scroll_tick = None;
-            if (self.view.scrollbar_alpha - self.scroller.scrollbar_alpha).abs() > 1e-4 {
-                self.view.scrollbar_alpha = self.scroller.scrollbar_alpha;
-                self.mark_scrollbar();
-            }
+            self.show_scrollbar();
         }
     }
 
@@ -2213,8 +2209,8 @@ impl SettingsApp {
             0.0
         };
         if shift.abs() > 0.5 {
-            self.scroller.jump_to(self.layout.scroll);
-            self.scroll_by(shift / self.layout.scale);
+            let to = self.layout.scroll + shift / self.layout.scale;
+            self.scroll(|scroller| scroller.show_at(to));
         }
     }
 
@@ -2398,6 +2394,11 @@ impl AppWindowHandler for SettingsApp {
             window.set_animating(self.needs_frame(window.is_minimized()));
             return;
         }
+        let (view, scale) = (self.layout.viewport, self.layout.scale);
+        let Some(event) = window.past_bar(&mut self.scroller, view, scale, event) else {
+            window.set_animating(self.needs_frame(window.is_minimized()));
+            return;
+        };
         match event {
             AppWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods.alt),
             AppWindowEvent::MouseLeave => {
@@ -2617,10 +2618,10 @@ impl AppWindowHandler for SettingsApp {
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
-            AppWindowEvent::Wheel { x, y, delta_y, .. }
-                if self.layout.viewport.contains(x, y) && self.drag.is_none() =>
+            AppWindowEvent::Wheel { x, y, delta_y, travel, .. }
+                if delta_y != 0.0 && self.layout.viewport.contains(x, y) && self.drag.is_none() =>
             {
-                self.scroll_by(-delta_y * 54.0);
+                self.scroll(|scroller| _ = scroller.wheel(travel, LINE, 1.0));
             }
             AppWindowEvent::KeyDown { vk, mods } => {
                 if vk == VK_F && mods.ctrl && !self.layout.compact {
@@ -2683,12 +2684,8 @@ impl AppWindowHandler for SettingsApp {
                         vk::BROWSER_BACK => self.go(NavButton::Back),
                         vk::BROWSER_FORWARD => self.go(NavButton::Forward),
                         vk::TAB => self.select_next_control(mods.shift),
-                        vk::PAGE_UP => {
-                            self.scroll_by(-self.layout.viewport.height / self.layout.scale * 0.85)
-                        }
-                        vk::PAGE_DOWN => {
-                            self.scroll_by(self.layout.viewport.height / self.layout.scale * 0.85)
-                        }
+                        vk::PAGE_UP => self.scroll(|scroller| scroller.page_by(-1.0, 1.0)),
+                        vk::PAGE_DOWN => self.scroll(|scroller| scroller.page_by(1.0, 1.0)),
                         vk::ENTER | vk::SPACE => {
                             if let Some(control) = self.view.keyboard_focus {
                                 if self.is_glass_button(control) {
@@ -2807,6 +2804,7 @@ impl AppWindowHandler for SettingsApp {
 mod tests {
     use super::scene::{SidebarMotion, SliderMotion, SwitchMotion};
     use super::*;
+    use mako_ui::scroll::Travel;
     use shell_core::{DefaultsPreferences, DockEdgeLight};
     use shell_core::i18n::en_us::SETTINGS;
 
@@ -2963,6 +2961,7 @@ mod tests {
             y,
             delta_x: 0.0,
             delta_y: -3.0,
+            travel: Travel::Lines(9.0),
             mods,
         };
         assert!(app.list_event(&wheel));
@@ -3603,9 +3602,9 @@ mod tests {
             } else {
                 ((782.0 * scale) as u32, (720.0 * scale) as u32)
             };
-            let mut layout = Layout::with_apps(w, h, scale, 0.0, page, strings, &apps);
+            let mut layout = Layout::with_apps(w, h, scale, (0.0, 0.0), page, strings, &apps);
             let scroll = scroll.min(layout.max_scroll);
-            layout = Layout::with_apps(w, h, scale, scroll, page, strings, &apps);
+            layout = Layout::with_apps(w, h, scale, (scroll, 0.0), page, strings, &apps);
             let mut appearance = Appearance {
                 interface,
                 ..Appearance::default()
@@ -4499,7 +4498,7 @@ mod tests {
         let apps: Vec<AppExe> =
             (0..40).map(|n| AppExe::new(&format!("app{n:02}.exe")).unwrap()).collect();
         let t = strings_for(&Appearance::default());
-        let page = |page, apps: &[AppExe]| Layout::with_apps(782, 720, 1.0, 0.0, page, t, apps);
+        let page = |page, apps: &[AppExe]| Layout::with_apps(782, 720, 1.0, (0.0, 0.0), page, t, apps);
         let long = page(Page::DesktopDock, &apps).max_scroll;
         assert_eq!(long, page(Page::DesktopDock, &[]).max_scroll, "however many are open");
         let list = page(Page::WindowButtons, &apps);
@@ -5122,9 +5121,10 @@ mod tests {
         app.set_appearance(appearance);
         assert!(app.reduced_motion());
 
-        // Scrolling snaps immediately to the target offset.
+        // Scrolling gets to the target offset in one frame.
         app.scroll_by(40.0);
-        assert!((app.scroller.offset() - app.scroller.target()).abs() < 1e-3);
+        app.scroller.step(1.0 / 60.0);
+        assert!(!app.scroller.is_moving() && app.scroller.offset() > 0.0);
 
         // Switching presets snaps the gliding pill immediately without requesting frames.
         let other = app

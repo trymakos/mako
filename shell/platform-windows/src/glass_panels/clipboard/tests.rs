@@ -262,18 +262,19 @@ fn the_card_is_as_high_as_its_list_and_shows_the_chosen_one() {
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     let (clips, _) = copied(&texts);
     let mut panel = panel_of(&clips, NOBODY);
-    assert_eq!((panel.height, panel.scroll.value), (HEIGHTS[1], 0.0));
+    assert_eq!((panel.height, panel.scroll.offset()), (HEIGHTS[1], 0.0));
     let is_whole = |panel: &ClipboardPanel<'_>| {
         let r = panel.on_card(panel.list.row(panel.active.unwrap()).unwrap());
         r.y >= LIST_TOP && r.bottom() <= panel.height
     };
     for key in [VK_DOWN.0; 12].into_iter().chain([VK_NEXT.0, VK_NEXT.0, VK_PRIOR.0, VK_END.0]) {
         panel.on_key(key);
+        panel.animate_dirty(FRAME);
         assert!(is_whole(&panel), "after {key:#x}");
     }
-    assert_eq!(panel.scroll.target, panel.scroll_end());
+    assert_eq!(panel.scroll.target(), panel.scroll_end());
     panel.on_key(VK_HOME.0);
-    assert_eq!(panel.scroll.target, 0.0, "with the title of its part");
+    assert_eq!(panel.scroll.target(), 0.0, "with the title of its part");
 }
 
 #[test]
@@ -298,12 +299,12 @@ fn everything_comes_to_rest() {
     assert_eq!(ghosts.len(), 1);
     settle(&mut panel);
     assert!(panel.moves.ghosts().0.is_empty());
-    panel.on_wheel(3.0);
+    turn_wheel(&mut panel, 3.0, Travel::Dips(-300.0), 1.0);
     settle(&mut panel);
-    assert_eq!(panel.scroll.value, 0.0);
-    panel.on_wheel(-300.0);
+    assert_eq!(panel.scroll.offset(), 0.0);
+    turn_wheel(&mut panel, -300.0, Travel::Lines(1_000.0), 1.0);
     settle(&mut panel);
-    assert_eq!((panel.scroll.value, panel.moves.bar.value), (panel.scroll_end(), 0.0));
+    assert_eq!((panel.scroll.offset(), panel.scroll.scrollbar_alpha), (panel.scroll_end(), 0.0));
     assert_eq!(panel.on_close(), Some(CLOSING));
     settle(&mut panel);
 }
@@ -366,7 +367,9 @@ fn clipboard_panel_snapshot() {
             panel.on_hover(Some(middle(r)));
         }),
         ("scrolled", Language::PtBr, true, |panel| {
-            panel.on_wheel(-2.5);
+            let scale = panel.scale;
+            turn_wheel(panel, -2.5, Travel::Lines(8.5), scale);
+            panel.animate_dirty(FRAME);
         }),
         ("search", Language::PtBr, true, |panel| typed(panel, "bloco")),
         ("nothing", Language::PtBr, true, |panel| typed(panel, "zzqx")),

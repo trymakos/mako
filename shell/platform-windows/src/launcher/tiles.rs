@@ -87,7 +87,7 @@ impl LauncherPanel {
             .chain(deeds)
             .map(|(deed, r)| {
                 let r = self.px(r);
-                (deed, UiRect::new(r.x, r.y - self.scroll.value, r.w, r.h))
+                (deed, UiRect::new(r.x, r.y - self.scroll.offset(), r.w, r.h))
             })
             .collect()
     }

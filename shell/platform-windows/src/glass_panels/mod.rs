@@ -56,6 +56,7 @@ use windows::core::w;
 
 use mako_ui::ThemeTokens;
 use mako_ui::motion::spring_substep;
+use mako_ui::scroll::{LINE, SmoothScroller, Travel};
 use mako_ui::widgets::state::Modifiers as UiModifiers;
 use mako_ui::widgets::text_field::{FieldEvent, TextField};
 
@@ -157,6 +158,16 @@ use motion::*;
 // Generic Modal Tidal Glass Panel Runner
 // ---------------------------------------------------------------------------
 
+/// A list or a page of a panel that scrolls. The host has the wheel and the scrollbar move it, and
+/// the panel shows where it is (`animate_dirty`).
+struct Scrolled<'a> {
+    scroller: &'a mut SmoothScroller,
+    /// How tall a line is, in DIPs.
+    line: f32,
+    /// Where it is seen, with the scrollbar at its right; `None` with a scrollbar of its own.
+    view: Option<UiRect>,
+}
+
 trait GlassPanelController {
     fn size_dip(&self) -> (f32, f32);
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>);
@@ -174,8 +185,14 @@ trait GlassPanelController {
     fn on_context_menu(&mut self, _id: u32) -> PanelAction {
         PanelAction::None
     }
+    /// The wheel turned: by lines, for what goes one step for each, or to get ready for what
+    /// `scrolled` tells to go. Whether to redraw.
     fn on_wheel(&mut self, _delta_lines: f32) -> bool {
         false
+    }
+    /// What the wheel scrolls now, told how far there is to go.
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        None
     }
     fn on_drag(&mut self, _lx: f32, _ly: f32) -> bool {
         false

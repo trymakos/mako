@@ -26,7 +26,7 @@ use mako_chrome::{
     render_traffic_lights_animated,
 };
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
-use mako_ui::motion::SmoothScroller;
+use mako_ui::scroll::{LINE, SmoothScroller};
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::{Canvas, FontFace, RectF, TextEngine, ThemeTokens};
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
@@ -451,7 +451,7 @@ impl Painter {
                     &view.entry.extension,
                     *truncated,
                     view.scroller.offset(),
-                    view.scroller.scrollbar_alpha.max(0.45),
+                    view.scroller.bar(),
                     &t,
                     s,
                 );
@@ -741,10 +741,11 @@ impl QuickLook {
         }
     }
 
-    fn scroll(&mut self, by: f32) {
+    /// Has the text go as `by` tells its scroller to.
+    fn scroll(&mut self, by: impl FnOnce(&mut SmoothScroller)) {
         if matches!(self.view.seen, Seen::Text { .. }) {
             self.view.sync_scroll_bounds(self.size, self.painter.scale);
-            self.view.scroller.scroll_by(by);
+            by(&mut self.view.scroller);
         }
     }
 
@@ -775,14 +776,19 @@ impl QuickLook {
             0x27 => self.step(1),
             // Up, down, PageUp, PageDown.
             0x26 | 0x28 | 0x21 | 0x22 => {
-                let on = matches!(vk, 0x28 | 0x22);
+                let on = if matches!(vk, 0x28 | 0x22) { 1.0 } else { -1.0 };
                 if matches!(self.view.seen, Seen::Page { .. }) {
-                    self.turn_page(on);
+                    self.turn_page(on > 0.0);
                     return None;
                 }
-                let lines = if matches!(vk, 0x21 | 0x22) { 20.0 } else { 3.0 };
-                let by = lines * PREVIEW_LINE_HEIGHT_DIP * self.painter.scale;
-                self.scroll(if on { by } else { -by });
+                let scale = self.painter.scale;
+                self.scroll(|text| {
+                    if matches!(vk, 0x21 | 0x22) {
+                        text.page_by(on, scale);
+                    } else {
+                        text.show_at(text.target() + on * 3.0 * PREVIEW_LINE_HEIGHT_DIP * scale);
+                    }
+                });
             }
             _ => return None,
         }
@@ -804,6 +810,11 @@ impl AppWindowHandler for QuickLook {
     }
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        let (view, scale) = (View::text_viewport(self.size, self.painter.scale), self.painter.scale);
+        let Some(event) = window.past_bar(&mut self.view.scroller, view, scale, event) else {
+            window.set_animating(self.is_animating());
+            return;
+        };
         match event {
             AppWindowEvent::KeyDown { vk, mods } => match self.key(vk, mods.ctrl) {
                 Some(true) => return window.request_close(),
@@ -812,9 +823,11 @@ impl AppWindowHandler for QuickLook {
                 }
                 None => return,
             },
-            AppWindowEvent::Wheel { delta_y, .. } => {
-                let by = -delta_y * 3.0 * PREVIEW_LINE_HEIGHT_DIP * self.painter.scale;
-                self.scroll(by);
+            AppWindowEvent::Wheel { delta_y, travel, .. } => {
+                if delta_y != 0.0 {
+                    let scale = self.painter.scale;
+                    self.scroll(|text| _ = text.wheel(travel, LINE, scale));
+                }
             }
             AppWindowEvent::MouseMove { x, y, .. } => {
                 let tl_changed = self

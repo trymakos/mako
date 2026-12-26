@@ -44,7 +44,6 @@ pub(super) struct Aims {
     pub cross: bool,
     /// The pointer is on the button beside the field.
     pub more: bool,
-    pub bar: bool,
     pub over: Option<u64>,
 }
 
@@ -54,7 +53,6 @@ pub(super) struct Step {
     pub rows: bool,
     pub pill: bool,
     pub top: bool,
-    pub bar: bool,
     pub lifted: Vec<u64>,
 }
 
@@ -66,7 +64,6 @@ pub(super) struct Moves {
     pub ring: Spring,
     pub cross: Spring,
     pub more: Spring,
-    pub bar: Spring,
     lifts: Vec<Lift>,
     shift: Option<Shift>,
 }
@@ -80,7 +77,6 @@ impl Moves {
             ring: Spring::at(0.0),
             cross: Spring::at(0.0),
             more: Spring::at(0.0),
-            bar: Spring::at(0.0),
             lifts: Vec::new(),
             shift: None,
         }
@@ -103,7 +99,6 @@ impl Moves {
         go(&mut self.ring, there(to.ring), calm);
         go(&mut self.cross, there(to.cross), calm);
         go(&mut self.more, there(to.more), calm);
-        go(&mut self.bar, there(to.bar), calm);
         if let Some(id) = to.over
             && !self.lifts.iter().any(|lift| lift.id == id)
         {
@@ -155,7 +150,7 @@ impl Moves {
             || self.shift.is_some()
             || self.pill.is_moving()
             || self.lifts.iter().any(|lift| lift.there.is_moving())
-            || [&self.ring, &self.cross, &self.more, &self.bar].into_iter().any(Spring::is_moving)
+            || [&self.ring, &self.cross, &self.more].into_iter().any(Spring::is_moving)
     }
 
     pub(super) fn step(&mut self, dt: f32) -> Step {
@@ -165,7 +160,6 @@ impl Moves {
             rows: self.shift.is_some(),
             pill: self.pill.is_moving(),
             top: [&self.ring, &self.cross, &self.more].into_iter().any(Spring::is_moving),
-            bar: self.bar.is_moving(),
             lifted: Vec::new(),
         };
         self.shift.take_if(|shift| {
@@ -179,8 +173,6 @@ impl Moves {
         self.ring.step(dt, 520.0, 0.8);
         self.cross.step(dt, 700.0, 0.75);
         self.more.step(dt, 700.0, 1.0);
-        // It comes at once and goes slowly.
-        self.bar.step(dt, if self.bar.target > 0.0 { 700.0 } else { 60.0 }, 1.0);
         for lift in self.lifts.iter_mut().filter(|lift| lift.there.is_moving()) {
             lift.there.step(dt, 700.0, 1.0);
             step.lifted.push(lift.id);

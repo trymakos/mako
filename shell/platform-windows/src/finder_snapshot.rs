@@ -141,7 +141,7 @@ fn finder_snapshot() {
                     ],
                     truncated: false,
                 },
-                scroll_y: 0.0,
+                scroll: mako_ui::scroll::SmoothScroller::new(),
             });
             let ctrl_ql = FinderController::new(m_ql, w2 as f32, h2 as f32, 2.0);
             write_snap(&mut renderer, &ctrl_ql, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-quicklook-code-{theme_name}-2x.png")));

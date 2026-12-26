@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
 use finder_ui::FinderCommand;
+use mako_ui::scroll::Travel;
 use shell_core::app_menus::{AppCommand, AppMenu, AppMenuRow};
 use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
@@ -44,7 +45,7 @@ pub enum FinderWindowEvent {
     MouseDown { x: f32, y: f32, button: u8, mods: WinModifiers },
     MouseUp { x: f32, y: f32, button: u8, mods: WinModifiers },
     DoubleClick { x: f32, y: f32, mods: WinModifiers },
-    Wheel { x: f32, y: f32, delta_x: f32, delta_y: f32, mods: WinModifiers },
+    Wheel { x: f32, y: f32, delta_x: f32, delta_y: f32, travel: Travel, mods: WinModifiers },
     KeyDown { vk: u16, mods: WinModifiers },
     Char(char),
     Resized { width: u32, height: u32, dpi_scale: f32, maximized: bool },
@@ -88,12 +89,14 @@ impl FinderWindowEvent {
                 y,
                 delta_x,
                 delta_y,
+                travel,
                 mods,
             } => Self::Wheel {
                 x,
                 y,
                 delta_x,
                 delta_y,
+                travel,
                 mods,
             },
             AppWindowEvent::KeyDown { vk, mods } => Self::KeyDown { vk, mods },

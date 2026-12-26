@@ -114,7 +114,7 @@ impl EmojiPanel<'_> {
 
     /// Asks for the pictures on the card, then for those near it.
     pub(super) fn want_pictures(&mut self) {
-        let to = self.scroll.target;
+        let to = self.scroll.target();
         let ranges = [self.slid(), to].map(|slid| {
             let mut seen = self.seen_at(slid, 0.0);
             let first = seen.next().unwrap_or(0);

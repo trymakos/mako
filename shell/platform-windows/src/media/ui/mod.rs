@@ -3382,6 +3382,7 @@ impl AppWindowHandler for MediaApp {
                 delta_x,
                 delta_y,
                 mods,
+                ..
             } => {
                 if self.dragging.is_none() {
                     if self.playlist_open && self.layout.playlist_list_rect.contains(x, y) {

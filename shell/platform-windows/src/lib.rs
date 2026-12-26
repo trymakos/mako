@@ -215,6 +215,7 @@ mod window_shadows;
 pub mod video_pictures;
 #[cfg(windows)]
 mod web;
+mod wheel;
 #[cfg(windows)]
 mod z_order;
 

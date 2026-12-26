@@ -4,13 +4,10 @@
 //! the pointer rests on the arrow, or as the keys reach them. Positions are from the top of the
 //! first row.
 
-use tidal_glass::math::{Spring1D, SpringParams};
+use mako_ui::scroll::{SmoothScroller, Travel};
 
-const SPRING: SpringParams = SpringParams { stiffness: 520.0, damping: 44.0 };
 /// How fast the rows go by with the pointer on an arrow, in rows a second.
 const ROWS_PER_SECOND: f32 = 14.0;
-/// How many rows a notch of the wheel is.
-const ROWS_PER_NOTCH: f32 = 3.0;
 /// Of a row, how much has to show for it to be read and chosen.
 const READABLE: f32 = 0.9;
 /// Of a row, how much shows when it is no more than a trace.
@@ -30,16 +27,19 @@ pub(crate) struct MenuScroll {
     row: f32,
     /// How tall an arrow is, once there is as much beyond it.
     arrow: f32,
-    offset: Spring1D,
+    scroller: SmoothScroller,
 }
 
 impl MenuScroll {
     pub(crate) fn new(view: f32, content: f32, row: f32) -> Self {
-        Self { view, content, row, arrow: row * 0.8, offset: Spring1D::new(0.0) }
+        let mut scroller = SmoothScroller::new();
+        scroller.set_reduced_motion(crate::app_kit::input::system_prefers_reduced_motion());
+        scroller.set_bounds(content, view);
+        Self { view, content, row, arrow: row * 0.8, scroller }
     }
 
     pub(crate) fn offset(&self) -> f32 {
-        self.offset.value
+        self.scroller.offset()
     }
 
     pub(crate) fn scrolls(&self) -> bool {
@@ -52,7 +52,7 @@ impl MenuScroll {
 
     /// How much of the arrow at `end` there is: it grows as the first rows go under it.
     pub(crate) fn arrow(&self, end: End) -> f32 {
-        self.arrow_at(end, self.offset.value)
+        self.arrow_at(end, self.offset())
     }
 
     fn arrow_at(&self, end: End, offset: f32) -> f32 {
@@ -87,7 +87,7 @@ impl MenuScroll {
     }
 
     fn shown(&self, y: f32, height: f32) -> f32 {
-        let offset = self.offset.value;
+        let offset = self.offset();
         let top = offset + self.arrow(End::Top);
         let bottom = offset + self.view - self.arrow(End::Bottom);
         ((y + height).min(bottom) - y.max(top)).max(0.0) / height.max(1.0)
@@ -119,22 +119,19 @@ impl MenuScroll {
     /// Goes to the row from `y`, `height` tall, if it does not show whole.
     pub(crate) fn reveal(&mut self, y: f32, height: f32) {
         let (first, last) = (self.with_first(y), self.with_last(y + height));
-        let target = self.offset.target;
+        let target = self.scroller.target();
         if target > first {
-            self.offset.set_target(first);
+            self.scroller.show_at(first);
         } else if target < last {
-            self.offset.set_target(last);
+            self.scroller.show_at(last);
         }
     }
 
-    /// `notches` of the wheel, up being more than 0. `rows` is where each row begins and ends.
-    /// Whether there was anywhere to go.
-    pub(crate) fn wheel(&mut self, notches: f32, rows: impl Iterator<Item = (f32, f32)>) -> bool {
-        let was = self.offset.target;
-        let end = if notches > 0.0 { End::Top } else { End::Bottom };
-        let to = was - notches * ROWS_PER_NOTCH * self.row;
-        self.offset.set_target(self.whole_rows(to, end, rows));
-        self.offset.target != was
+    /// The wheel turned, a row being a line of it. Whether there was anywhere to go.
+    pub(crate) fn wheel(&mut self, travel: Travel, scale: f32) -> bool {
+        let was = self.scroller.target();
+        self.scroller.wheel(travel, self.row / scale, scale);
+        self.scrolls() && (self.scroller.target() != was || matches!(travel, Travel::Dips(_)))
     }
 
     /// The place nearest to `offset` where the row at `end` is whole.
@@ -156,19 +153,19 @@ impl MenuScroll {
         if let Some(end) = held {
             let by = ROWS_PER_SECOND * self.row * dt;
             let to = match end {
-                End::Top => self.offset.value - by,
-                End::Bottom => self.offset.value + by,
+                End::Top => self.offset() - by,
+                End::Bottom => self.offset() + by,
             };
-            self.offset = Spring1D::new(to.clamp(0.0, self.limit()));
+            self.scroller.jump_to(to);
             return self.arrow(end) > 0.0;
         }
-        self.offset.step(dt, SPRING);
-        !self.offset.is_settled()
+        self.scroller.step(dt);
+        self.scroller.is_moving()
     }
 
     /// The pointer left the arrow at `end`: the row there is left whole.
     pub(crate) fn let_go(&mut self, end: End, rows: impl Iterator<Item = (f32, f32)>) {
-        self.offset.set_target(self.whole_rows(self.offset.value, end, rows));
+        self.scroller.scroll_to(self.whole_rows(self.offset(), end, rows));
     }
 }
 
@@ -196,7 +193,7 @@ mod tests {
     #[test]
     fn a_menu_that_fits_has_no_arrows_and_stays() {
         let mut scroll = MenuScroll::new(10.0 * ROW, 10.0 * ROW, ROW);
-        assert!(!scroll.scrolls() && !scroll.wheel(-1.0, rows(10)));
+        assert!(!scroll.scrolls() && !scroll.wheel(Travel::Lines(3.0), 1.0));
         assert_eq!((scroll.arrow(End::Top), scroll.arrow(End::Bottom)), (0.0, 0.0));
         assert_eq!(whole(&scroll, 10).len(), 10);
         assert_eq!(scroll.arrow_under(1.0), None);
@@ -204,24 +201,21 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_stops_at_whole_rows_and_at_the_ends() {
+    fn the_wheel_goes_as_far_as_it_turned_and_stops_at_the_ends() {
         let mut scroll = MenuScroll::new(10.0 * ROW, 40.0 * ROW, ROW);
         assert_eq!((scroll.arrow(End::Top), scroll.arrow(End::Bottom)), (0.0, 0.8 * ROW));
         assert_eq!(whole(&scroll, 40), (0..9).collect::<Vec<_>>());
 
-        assert!(scroll.wheel(-1.0, rows(40)));
+        assert!(scroll.wheel(Travel::Lines(2.5), 1.0));
         settle(&mut scroll);
-        // The last whole row ends where the arrow begins.
-        let last = *whole(&scroll, 40).last().unwrap();
-        let bottom = (last + 1) as f32 * ROW - scroll.offset();
-        assert!((bottom - (10.0 * ROW - scroll.arrow(End::Bottom))).abs() < 0.5, "{bottom}");
+        assert_eq!(scroll.offset(), 2.5 * ROW);
         assert_eq!(scroll.arrow(End::Top), 0.8 * ROW);
 
-        while scroll.wheel(-5.0, rows(40)) {}
+        while scroll.wheel(Travel::Lines(15.0), 1.0) {}
         settle(&mut scroll);
         assert_eq!(scroll.arrow(End::Bottom), 0.0);
         assert_eq!(whole(&scroll, 40).last(), Some(&39));
-        while scroll.wheel(5.0, rows(40)) {}
+        while scroll.wheel(Travel::Lines(-15.0), 1.0) {}
         settle(&mut scroll);
         assert_eq!(scroll.offset(), 0.0);
     }

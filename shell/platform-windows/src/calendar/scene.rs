@@ -221,13 +221,13 @@ pub(super) struct ScrollView {
     pub timers: f32,
     pub laps: f32,
     pub world: f32,
-    pub hours_alpha: f32,
-    pub agenda_alpha: f32,
-    pub alarms_alpha: f32,
-    pub timers_alpha: f32,
-    pub laps_alpha: f32,
-    pub world_alpha: f32,
-    pub picker_alpha: f32,
+    pub hours_bar: (f32, bool),
+    pub agenda_bar: (f32, bool),
+    pub alarms_bar: (f32, bool),
+    pub timers_bar: (f32, bool),
+    pub laps_bar: (f32, bool),
+    pub world_bar: (f32, bool),
+    pub picker_bar: (f32, bool),
 }
 
 /// What lies over the pane under the alarm editor and the city picker, as under a sheet: what
@@ -1666,14 +1666,14 @@ impl Scene {
                 RectF::new(timeline.strip.x, card.y, hairline, card.height),
                 palette.separator,
             );
-            if timeline.max_scroll > 0.5 && view.scroll.hours_alpha > 0.01 {
+            if timeline.max_scroll > 0.5 && view.scroll.hours_bar.0 > 0.01 {
                 draw_overlay_scrollbar(
                     &mut inner,
                     timeline.view,
                     timeline.scroll,
                     timeline.max_scroll * s,
-                    view.scroll.hours_alpha,
-                    false,
+                    view.scroll.hours_bar.0,
+                    view.scroll.hours_bar.1,
                     palette,
                     s,
                 );
@@ -2593,14 +2593,14 @@ impl Scene {
                 with_alpha(palette.secondary, 0.9),
             );
         }
-        if layout.agenda_max_scroll > 0.5 && view.scroll.agenda_alpha > 0.01 {
+        if layout.agenda_max_scroll > 0.5 && view.scroll.agenda_bar.0 > 0.01 {
             draw_overlay_scrollbar(
                 &mut list,
                 layout.agenda_view,
                 view.scroll.agenda * s,
                 layout.agenda_max_scroll * s,
-                view.scroll.agenda_alpha,
-                false,
+                view.scroll.agenda_bar.0,
+                view.scroll.agenda_bar.1,
                 palette,
                 s,
             );
@@ -2911,14 +2911,14 @@ impl Scene {
                 }
             }
         }
-        if list.max_scroll > 0.5 && view.scroll.alarms_alpha > 0.01 {
+        if list.max_scroll > 0.5 && view.scroll.alarms_bar.0 > 0.01 {
             draw_overlay_scrollbar(
                 canvas,
                 list.area,
                 view.scroll.alarms * s,
                 list.max_scroll * s,
-                view.scroll.alarms_alpha,
-                false,
+                view.scroll.alarms_bar.0,
+                view.scroll.alarms_bar.1,
                 palette,
                 s,
             );

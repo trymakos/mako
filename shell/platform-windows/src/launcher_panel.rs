@@ -36,8 +36,9 @@ use super::stack_panel::{StackIconJob, StackIconWorker};
 use super::{
     AnchorPlacement, CalendarData, ContentDirty, DateTime, DockTheme, FieldEvent,
     GlassBackdropContext, GlassDrop, GlassFace, GlassFuse, GlassPanelController, GlassTile,
-    MediaCommand, MediaWatcher, Motion, PanelAction, PanelCanvas, PanelGlyph, PanelOutcome,
-    PanelWake, PowerAction, Runtime, SECOND_SLACK_MS, SystemClipboard, TextAlign, TextField,
+    LINE, MediaCommand, MediaWatcher, Motion, PanelAction, PanelCanvas, PanelGlyph, PanelOutcome,
+    PanelWake, PowerAction, Runtime, SECOND_SLACK_MS, Scrolled, SmoothScroller, SystemClipboard,
+    TextAlign, TextField,
     UiRect, copy_text_to_clipboard, current_ui_modifiers, draw_result_badge, draw_search_icon,
     menu_item, mix_rgb, open_shell_target, panel_glyphs, prebake_rounded_bitmap, rgb_from_u32,
     run_glass_panel, send_media_command, set_bluetooth_enabled, set_dnd_enabled, set_master_mute,
@@ -98,10 +99,6 @@ const DROP_LEAD: SpringParams = SpringParams {
 const DROP_TAIL: SpringParams = SpringParams {
     stiffness: 230.0,
     damping: 27.0,
-};
-const SCROLL_SPRING: SpringParams = SpringParams {
-    stiffness: 340.0,
-    damping: 37.0,
 };
 /// The strip of pages: it has some weight, so it runs a hair past its place and comes back.
 const PAGE_SPRING: SpringParams = SpringParams {
@@ -415,7 +412,7 @@ struct LauncherPanel {
     pouring: Option<PouringGlass>,
     /// The Dock stays up on this display while this is here.
     holds_dock: Option<OpenLauncher>,
-    scroll: Spring1D,
+    scroll: SmoothScroller,
     /// How far in the page has come, in hundredths, and from which side: `-1..=1` (`0`: it does
     /// not slide, it fades in over the one before).
     entering: Spring1D,
@@ -542,7 +539,7 @@ impl LauncherPanel {
             closing: false,
             pouring: None,
             holds_dock: None,
-            scroll: Spring1D::new(0.0),
+            scroll: SmoothScroller::new(),
             entering: Spring1D::new(100.0),
             from_side: 0.0,
             leaving: None,
@@ -659,7 +656,7 @@ impl LauncherPanel {
         // The selection stays where it is, if there is still something there.
         let active = active.filter(|&control| self.rect_of(control).is_some());
         self.point_at(active);
-        self.scroll_to(self.scroll.target);
+        self.bound_scroll();
         self.aim_lens();
         true
     }
@@ -793,7 +790,7 @@ impl LauncherPanel {
     /// Where the cell `at` of `grid` is now.
     fn cell_now(&self, grid: &Grid, at: usize) -> UiRect {
         let cell = self.px(grid.cell(at));
-        UiRect::new(cell.x, cell.y - self.scroll.value, cell.w, cell.h)
+        UiRect::new(cell.x, cell.y - self.scroll.offset(), cell.w, cell.h)
     }
 
     fn results_shown(&self) -> usize {
@@ -1141,7 +1138,8 @@ impl LauncherPanel {
         self.sought = false;
         self.lay_chips();
         self.aim_chip(true);
-        self.scroll = Spring1D::new(scrolled.clamp(0.0, self.scroll_end()));
+        self.bound_scroll();
+        self.scroll.jump_to(scrolled);
         self.set_split(false);
         // The safe answer first.
         let safe = matches!(page, Page::Confirm(_)).then_some(Control::Cancel);
@@ -1157,7 +1155,7 @@ impl LauncherPanel {
         // One question takes the place of another: answering it leads back to what was before both.
         let asks = |page| matches!(page, Page::Confirm(_));
         if page != self.page && !(asks(page) && asks(self.page)) {
-            self.past.push((self.page, self.scroll.target));
+            self.past.push((self.page, self.scroll.target()));
             self.ahead.clear();
         }
         self.turn_to(page, 0.0)
@@ -1174,7 +1172,7 @@ impl LauncherPanel {
         // back it has to be stopped first.
         let speed = self.entering.velocity * self.from_side * side;
         self.pressed = None;
-        self.scroll = Spring1D::new(0.0);
+        self.scroll = SmoothScroller::new();
         self.entering = Spring1D::new(0.0);
         self.entering.velocity = speed;
         self.entering.set_target(100.0);
@@ -1240,7 +1238,7 @@ impl LauncherPanel {
     /// How far what is scrolled fades out at the top and the bottom of its view: as far as there
     /// is more of it there.
     fn scroll_fades(&self) -> [f32; 2] {
-        [self.scroll.value, self.scroll_end() - self.scroll.value]
+        [self.scroll.offset(), self.scroll_end() - self.scroll.offset()]
             .map(|hidden| hidden.clamp(0.0, SCROLL_FADE * self.scale))
     }
 
@@ -1257,7 +1255,7 @@ impl LauncherPanel {
             (&mut self.past, &mut self.ahead)
         };
         let (page, scrolled) = from.pop()?;
-        to.push((self.page, self.scroll.target));
+        to.push((self.page, self.scroll.target()));
         Some(self.turn_to(page, scrolled))
     }
 
@@ -1301,7 +1299,7 @@ impl LauncherPanel {
             self.turn(0.0);
             self.sought = searching;
         }
-        self.scroll = Spring1D::new(0.0);
+        self.scroll = SmoothScroller::new();
         if self.searching() {
             self.find();
             let first = (!self.results.is_empty()).then_some(Control::Result(0));
@@ -1329,8 +1327,22 @@ impl LauncherPanel {
         ((tall + self.plan.beyond) * self.scale - self.view_rect().h).max(0.0)
     }
 
+    fn bound_scroll(&mut self) {
+        let (end, seen) = (self.scroll_end(), self.view_rect().h);
+        self.scroll.set_reduced_motion(!windows_animates());
+        self.scroll.set_bounds(end + seen, seen);
+    }
+
     fn scroll_to(&mut self, to: f32) {
-        self.scroll.set_target(to.clamp(0.0, self.scroll_end()));
+        self.bound_scroll();
+        self.scroll.scroll_to(to);
+    }
+
+    /// Where the page is seen, with its scrollbar in the gutter beside it: 3 DIPs in from the edge
+    /// and 6 wide, it is in the middle of the gutter.
+    fn scrolled_rect(&self) -> UiRect {
+        let view = self.view_rect();
+        UiRect::new(view.x, view.y, view.w + 16.0 * self.scale, view.h)
     }
 
     /// Brings what was reached with the keyboard into view.
@@ -1342,13 +1354,9 @@ impl LauncherPanel {
             return;
         };
         let view = self.view_rect();
-        let y = now.y + self.scroll.value;
-        let to = self
-            .scroll
-            .target
-            .min(y - view.y)
-            .max(y + now.h - view.bottom());
-        self.scroll_to(to);
+        let top = now.y + self.scroll.offset() - view.y;
+        self.bound_scroll();
+        self.scroll.ensure_visible(top, top + now.h, view.h);
     }
 
     fn area_of(&self, control: Control) -> Area {
@@ -1557,7 +1565,7 @@ impl LauncherPanel {
             _ => {}
         }
         self.aim_chip(chosen.is_none());
-        self.scroll = Spring1D::new(0.0);
+        self.scroll = SmoothScroller::new();
         PanelAction::Redraw
     }
 
@@ -2265,7 +2273,7 @@ impl GlassPanelController for LauncherPanel {
         // Now that they are known, a folder may belong among the folders.
         if read && self.pressed.is_none() && self.files_of != FileKind::All {
             self.sort_files();
-            self.scroll_to(self.scroll.target);
+            self.bound_scroll();
         }
         came | read
     }
@@ -2294,7 +2302,7 @@ impl GlassPanelController for LauncherPanel {
     }
 
     fn is_animating(&self) -> bool {
-        let springs = [&self.open, &self.scroll, &self.entering, &self.dial, &self.tabs_in];
+        let springs = [&self.open, &self.entering, &self.dial, &self.tabs_in];
         let moving = springs
             .into_iter()
             .chain(&self.lens)
@@ -2303,7 +2311,7 @@ impl GlassPanelController for LauncherPanel {
             .chain(&self.glow)
             .chain(&self.grown)
             .any(|spring| !spring.is_settled());
-        let parts = self.side.is_moving() || self.split.is_moving();
+        let parts = self.scroll.is_animating() || self.side.is_moving() || self.split.is_moving();
         moving || parts || self.stale.is_dirty() || self.dock_sliding()
     }
 
@@ -2326,8 +2334,9 @@ impl GlassPanelController for LauncherPanel {
         };
         self.chip[0].step(dt, left);
         self.chip[1].step(dt, right);
-        let scrolls = !self.scroll.is_settled();
-        self.scroll.step(dt, SCROLL_SPRING);
+        let seen = (self.scroll.offset(), self.scroll.bar());
+        self.scroll.step(dt);
+        let scrolls = seen != (self.scroll.offset(), self.scroll.bar());
         self.entering.step(dt, PAGE_SPRING);
         if self.entering.is_settled() {
             self.leaving = None;
@@ -2695,9 +2704,10 @@ impl GlassPanelController for LauncherPanel {
         }
     }
 
-    fn on_wheel(&mut self, delta_lines: f32) -> bool {
-        self.scroll_to(self.scroll.target - delta_lines * 34.0 * self.scale);
-        false
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        self.bound_scroll();
+        let view = Some(self.scrolled_rect());
+        Some(Scrolled { scroller: &mut self.scroll, line: LINE, view })
     }
 
     fn on_navigate_history(&mut self, delta: i32) -> PanelAction {
@@ -2708,7 +2718,6 @@ impl GlassPanelController for LauncherPanel {
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
         let mods = current_ui_modifiers();
-        let view_h = self.view_rect().h;
         let typed = !self.query.is_empty();
         let aside = self.steps_aside() && !(typed && (mods.shift || mods.ctrl));
         let scrolls = self.scroll_end() > 0.0;
@@ -2760,9 +2769,11 @@ impl GlassPanelController for LauncherPanel {
                 self.by_keys = true;
             }
         } else if scrolls && vk == VK_NEXT.0 {
-            self.scroll_to(self.scroll.target + view_h);
+            self.bound_scroll();
+            self.scroll.page_by(1.0, self.scale);
         } else if scrolls && vk == VK_PRIOR.0 {
-            self.scroll_to(self.scroll.target - view_h);
+            self.bound_scroll();
+            self.scroll.page_by(-1.0, self.scale);
         } else if scrolls && vk == VK_HOME.0 {
             self.scroll_to(0.0);
         } else if scrolls && vk == VK_END.0 {

@@ -7,12 +7,13 @@ use crate::color::with_alpha;
 use crate::geom::RectF;
 use crate::tokens::ThemeTokens;
 
-const MIN_THUMB_DP: f32 = 24.0;
-const PAD_DP: f32 = 4.0;
+// Measured on the Mac's own (macOS 26.7).
+const MIN_THUMB_DP: f32 = 26.0;
+const PAD_DP: f32 = 3.0;
 const EDGE_INSET_DP: f32 = 3.0;
 
 fn thumb_thickness(hovered: bool, s: f32) -> f32 {
-    ((if hovered { 6.0 } else { 4.0 }) * s).round().max(3.0)
+    ((if hovered { 11.0 } else { 6.0 }) * s).round().max(3.0)
 }
 
 /// Returns `(thumb_start, thumb_len)` along a track of `viewport_len`, or `None` when nothing scrolls.

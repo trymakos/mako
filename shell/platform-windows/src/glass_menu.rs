@@ -55,6 +55,7 @@ use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::logs::{self, Log};
 use crate::menu_scroll::{End, MenuScroll};
+use mako_ui::scroll::Travel;
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::msg_wait::{Pump, pump_for_frame, wait_and_pump};
 use crate::ui_text::{self, Align, TextStyle};
@@ -1144,16 +1145,15 @@ impl GlassMenuRuntime {
         Release::Inside
     }
 
-    /// `notches` of the wheel over whichever menu is at `at`.
-    fn wheel_at(&mut self, at: (i32, i32), notches: f32) {
+    /// The wheel turned over whichever menu is at `at`.
+    fn wheel_at(&mut self, at: (i32, i32), travel: Travel) {
         if let Some(child) = self.open_child_mut()
             && child.holds(at)
         {
-            return child.wheel_at(at, notches);
+            return child.wheel_at(at, travel);
         }
         let (lx, ly) = self.local(at);
-        let rows = self.row_spans();
-        if self.is_inside_capsule(lx, ly) && self.scroll.wheel(notches, rows.into_iter()) {
+        if self.is_inside_capsule(lx, ly) && self.scroll.wheel(travel, self.scale) {
             // A submenu hangs from its row, which goes.
             self.close_submenu();
             self.pointer = Some(at);
@@ -3282,7 +3282,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
         WM_MOUSEWHEEL => {
             if !rt.closing {
                 // This message says where on the screen the pointer is.
-                rt.wheel_at((x, y), (wparam.0 >> 16) as i16 as f32 / 120.0);
+                rt.wheel_at((x, y), crate::wheel::travel(msg, wparam));
             }
             return LRESULT(0);
         }
@@ -4352,7 +4352,7 @@ mod tests {
             save(&mut menu, "top");
 
             // The pointer stays, and the rows that go by under it are chosen.
-            menu.wheel_at(at, -2.0);
+            menu.wheel_at(at, Travel::Lines(6.0));
             settle(&mut menu);
             assert!(menu.hovered_row.is_some_and(|row| row > 4), "{:?}", menu.hovered_row);
             save(&mut menu, "middle");

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use mako_chrome::{ChromeAction, ChromeAnimation};
 use mako_ui::canvas::ClipRect;
 use mako_ui::geom::RectF;
+use mako_ui::scroll::{LINE, SmoothScroller};
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
 use shell_core::app_menus::AppMenu;
 use shell_core::i18n::{Language, space_strings, ui_strings};
@@ -33,6 +34,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
+use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_menus::Actions;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
@@ -53,7 +55,8 @@ use self::scene::{Scene, SpaceView};
 use self::worker::{SpaceWorker, WorkerEvent, unix_ms_now};
 
 const DEFAULT_SIZE: (f32, f32) = (1060.0, 720.0);
-const WHEEL_STEP: f32 = 64.0;
+/// How far the arrow keys go, in DIPs.
+const ARROW_STEP: f32 = 64.0;
 const PRESENT_ATTEMPTS: u8 = 3;
 
 /// Dirty region tracker so hover, traffic lights, scroll, and 1 Hz countdown ticks
@@ -304,7 +307,8 @@ struct SpaceApp {
     hovered: Option<Control>,
     pressed: Option<Control>,
     keyboard_focus: Option<Control>,
-    scroll_y: f32,
+    scroller: SmoothScroller,
+    scroll_tick: Option<Instant>,
     launches: Vec<Launch>,
     filtered_indices: Vec<usize>,
     top_providers: Vec<(String, usize)>,
@@ -373,7 +377,8 @@ impl SpaceApp {
             hovered: None,
             pressed: None,
             keyboard_focus: None,
-            scroll_y: 0.0,
+            scroller: SmoothScroller::new(),
+            scroll_tick: None,
             launches: Vec::new(),
             filtered_indices: Vec::new(),
             top_providers: Vec::new(),
@@ -442,21 +447,35 @@ impl SpaceApp {
         }
     }
 
-    fn scroll_to(&mut self, next_y: f32) {
-        let Some(max_scroll) = self.layout.as_ref().map(|l| l.max_scroll) else {
-            return;
-        };
-        let clamped = next_y.clamp(0.0, max_scroll);
-        let delta = self.scroll_y - clamped;
-        if delta.abs() < 0.25 {
-            return;
+    /// Has the page go as `by` tells its scroller to, which goes by the pixels of the scale it is
+    /// given.
+    fn scroll(&mut self, by: impl FnOnce(&mut SmoothScroller, f32)) {
+        if !self.scroller.is_animating() {
+            self.scroll_tick = None;
         }
-        self.scroll_y = clamped;
-        if let Some(layout) = self.layout.as_mut() {
-            layout.shift_scroll(delta);
-        }
-        self.queue_visible_images();
+        let reduced = self.appearance.reduce_motion || system_prefers_reduced_motion();
+        self.scroller.set_reduced_motion(reduced);
+        by(&mut self.scroller, self.scale);
         self.damage.mark(Damage::Content);
+    }
+
+    fn step_scroll(&mut self, now: Instant) {
+        let dt = self
+            .scroll_tick
+            .map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+        let (offset, bar) = (self.scroller.offset(), self.scroller.bar());
+        self.scroller.step(dt);
+        self.scroll_tick = self.scroller.is_animating().then_some(now);
+        let moved = offset - self.scroller.offset();
+        if moved != 0.0 {
+            if let Some(layout) = self.layout.as_mut() {
+                layout.shift_scroll(moved);
+            }
+            self.queue_visible_images();
+        }
+        if moved != 0.0 || self.scroller.bar() != bar {
+            self.damage.mark(Damage::Content);
+        }
     }
 
     fn language(&self) -> Language {
@@ -499,7 +518,7 @@ impl SpaceApp {
         );
         self.top_providers = space_core::state::top_agencies(&self.launches, 6);
         if reset_scroll {
-            self.scroll_y = 0.0;
+            self.scroller.jump_to(0.0);
         }
         self.rebuild_layout();
         self.queue_visible_images();
@@ -511,7 +530,7 @@ impl SpaceApp {
         shell_core::set_active_language(lang);
         let strings = space_strings(lang);
         let ui = ui_strings(lang);
-        let layout = build_layout(
+        let mut layout = build_layout(
             self.width,
             self.height,
             self.scale,
@@ -522,13 +541,15 @@ impl SpaceApp {
             self.active_provider.as_deref(),
             !self.search_query.is_empty(),
             self.map_viewport.expanded,
-            self.scroll_y,
+            self.scroller.offset(),
             self.tz_offset_minutes,
             &ui.months_short,
             strings,
             &mut self.scene.text,
         );
-        self.scroll_y = self.scroll_y.clamp(0.0, layout.max_scroll);
+        let (offset, seen) = (self.scroller.offset(), layout.content_viewport.height);
+        self.scroller.set_bounds(layout.max_scroll + seen, seen);
+        layout.shift_scroll(offset - self.scroller.offset());
         self.layout = Some(layout);
     }
 
@@ -589,18 +610,18 @@ impl SpaceApp {
     }
 
     fn navigate_to(&mut self, route: SpaceViewRoute) {
-        self.nav.navigate(route, self.scroll_y);
+        self.nav.navigate(route, self.scroller.target());
         self.reset_transient_state(0.0);
     }
 
     fn go_back(&mut self) {
-        if let Some((_, restored_scroll)) = self.nav.go_back(self.scroll_y) {
+        if let Some((_, restored_scroll)) = self.nav.go_back(self.scroller.target()) {
             self.reset_transient_state(restored_scroll);
         }
     }
 
     fn go_forward(&mut self) {
-        if let Some((_, restored_scroll)) = self.nav.go_forward(self.scroll_y) {
+        if let Some((_, restored_scroll)) = self.nav.go_forward(self.scroller.target()) {
             self.reset_transient_state(restored_scroll);
         }
     }
@@ -611,7 +632,9 @@ impl SpaceApp {
         self.map_drag = None;
         self.keyboard_focus = None;
         self.search_focused = false;
-        self.scroll_y = scroll;
+        // The layout of the page to come says where its end is.
+        self.scroller.set_bounds(scroll, 0.0);
+        self.scroller.jump_to(scroll);
         if let Some(worker) = self.worker.as_mut() {
             let keep: HashSet<TileKey> = self.map_tiles.keys().copied().collect();
             worker.clear_pending_tiles(&keep);
@@ -726,7 +749,7 @@ impl SpaceApp {
     }
 
     fn is_animating(&self) -> bool {
-        self.chrome_anim.is_animating()
+        self.chrome_anim.is_animating() || self.scroller.is_animating()
     }
 
     fn step_animations(&mut self) {
@@ -739,6 +762,7 @@ impl SpaceApp {
             self.damage.mark(Damage::Lights);
         }
         self.lights_tick = self.chrome_anim.is_animating().then_some(now);
+        self.step_scroll(now);
     }
 
     fn drain_background(&mut self, window: &mut MakoAppWindow) {
@@ -944,6 +968,7 @@ impl SpaceApp {
             map_tiles: &self.map_tiles,
             map_viewport: &self.map_viewport,
             backdrop_luma: self.backdrop_luma,
+            scroll: (self.scroller.offset(), self.scroller.bar()),
         };
 
         self.scene.draw(&mut self.pixels, w, h, dirty_clip, layout, &view);
@@ -988,12 +1013,10 @@ impl SpaceApp {
         self.mark_control(prev.as_ref());
         self.mark_control(Some(&ctrl));
 
-        if rect.y >= vp.y - self.scroll_y && rect.x >= vp.x {
-            if rect.y < vp.y + 12.0 {
-                self.scroll_to(self.scroll_y - (vp.y + 12.0 - rect.y));
-            } else if rect.bottom() > vp.bottom() - 12.0 {
-                self.scroll_to(self.scroll_y + (rect.bottom() - (vp.bottom() - 12.0)));
-            }
+        let offset = self.scroller.offset();
+        if rect.y >= vp.y - offset && rect.x >= vp.x {
+            let top = offset + rect.y - vp.y;
+            self.scroll(|page, _| page.ensure_visible(top - 12.0, top + rect.height + 12.0, vp.height));
         }
     }
 
@@ -1054,6 +1077,15 @@ impl AppWindowHandler for SpaceApp {
     }
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        let view = self.layout.as_ref().map(|layout| layout.content_viewport);
+        let passed = match view.filter(|_| self.map_drag.is_none()) {
+            Some(view) => window.past_bar(&mut self.scroller, view, self.scale, event),
+            None => Some(event),
+        };
+        let Some(event) = passed else {
+            window.set_animating(self.is_animating());
+            return;
+        };
         match event {
             AppWindowEvent::MouseMove { x, y, .. } => {
                 if let Some((lx, ly)) = self.map_drag {
@@ -1218,7 +1250,7 @@ impl AppWindowHandler for SpaceApp {
                     self.damage.mark(Damage::Content);
                 }
             }
-            AppWindowEvent::Wheel { x, y, delta_y, mods, .. } => {
+            AppWindowEvent::Wheel { x, y, delta_y, travel, mods, .. } if delta_y != 0.0 => {
                 if let Some(layout) = self.layout.as_ref()
                     && layout.content_viewport.contains(x, y)
                     && self.pressed.is_none()
@@ -1237,8 +1269,7 @@ impl AppWindowHandler for SpaceApp {
                         self.queue_visible_images();
                         self.damage.mark(Damage::Content);
                     } else {
-                        let step = -delta_y * WHEEL_STEP * self.scale;
-                        self.scroll_to(self.scroll_y + step);
+                        self.scroll(|page, scale| _ = page.wheel(travel, LINE, scale));
                     }
                 }
             }
@@ -1308,6 +1339,7 @@ impl AppWindowHandler for SpaceApp {
             }
             // Space keeps nothing dropped on it.
             AppWindowEvent::ExternalDrop(_)
+            | AppWindowEvent::Wheel { .. }
             | AppWindowEvent::KeyUp { .. }
             | AppWindowEvent::SystemMotionChanged(_) => {}
         }
@@ -1372,28 +1404,22 @@ impl SpaceApp {
                 }
             }
             VK_PRIOR => {
-                if let Some(h) = self.layout.as_ref().map(|l| (l.content_viewport.height * 0.85).max(120.0)) {
-                    self.scroll_to(self.scroll_y - h);
-                }
+                self.scroll(|page, scale| page.page_by(-1.0, scale));
             }
             VK_NEXT => {
-                if let Some(h) = self.layout.as_ref().map(|l| (l.content_viewport.height * 0.85).max(120.0)) {
-                    self.scroll_to(self.scroll_y + h);
-                }
+                self.scroll(|page, scale| page.page_by(1.0, scale));
             }
             VK_HOME if !self.search_focused => {
-                self.scroll_to(0.0);
+                self.scroll(|page, _| page.scroll_to(0.0));
             }
             VK_END if !self.search_focused => {
-                if let Some(max) = self.layout.as_ref().map(|l| l.max_scroll) {
-                    self.scroll_to(max);
-                }
+                self.scroll(|page, _| page.scroll_to(f32::MAX));
             }
             VK_UP if !self.search_focused => {
-                self.scroll_to(self.scroll_y - WHEEL_STEP * self.scale);
+                self.scroll(|page, scale| page.show_at(page.target() - ARROW_STEP * scale));
             }
             VK_DOWN if !self.search_focused => {
-                self.scroll_to(self.scroll_y + WHEEL_STEP * self.scale);
+                self.scroll(|page, scale| page.show_at(page.target() + ARROW_STEP * scale));
             }
             _ => {
                 let _ = vk::TAB;
@@ -1571,6 +1597,38 @@ mod tests {
     }
 
     #[test]
+    fn a_page_down_moves_what_is_drawn_with_motion_or_without() {
+        for calm in [false, true] {
+            let (_tx, rx) = mpsc::channel();
+            let mut app = SpaceApp::new(
+                &SystemFonts::default(),
+                Appearance { reduce_motion: calm, ..Appearance::default() },
+                true,
+                Language::EnUs,
+                SpacePrefs::default(),
+                std::env::temp_dir().join("mako-space-page-test.json"),
+                1060,
+                300,
+                1.0,
+                rx,
+            );
+            app.launches = sample_launches();
+            app.refilter(true);
+            let hero = |app: &SpaceApp| app.layout.as_ref().unwrap().hero_rect.as_ref().unwrap().2.y;
+            let top = hero(&app);
+            app.handle_key_down(VK_NEXT, WinModifiers::default());
+            let mut now = Instant::now();
+            for _ in 0..90 {
+                now += Duration::from_millis(16);
+                app.step_scroll(now);
+            }
+            assert!(app.scroller.offset() > 0.0);
+            assert_eq!(top - hero(&app), app.scroller.offset(), "calm: {calm}");
+            assert!(!app.scroller.is_animating(), "and rests");
+        }
+    }
+
+    #[test]
     fn left_click_opens_detail_and_back_returns_to_list() {
         let fonts = SystemFonts::default();
         let (_tx, rx) = mpsc::channel();
@@ -1699,6 +1757,7 @@ mod tests {
                         map_tiles: &empty_tiles,
                         map_viewport: &demo_vp,
                         backdrop_luma: None,
+                        scroll: (0.0, (0.0, false)),
                     };
                     scene.draw(
                         &mut pixels,

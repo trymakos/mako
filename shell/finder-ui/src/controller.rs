@@ -31,9 +31,9 @@ use shell_core::i18n::{fill, finder_strings};
 use shell_ui::RectF;
 
 use crate::hit_test::{FinderHitTarget, InspectorActionKind, hit_test};
-use crate::layout::{FinderLayout, ListRowLayout, StripDeed};
+use crate::layout::{FinderLayout, ListRowLayout, SIDEBAR_ROW, StripDeed};
 use crate::repaint::{FilesRepaint, overlap};
-use crate::scroll::SmoothScroller;
+use crate::scroll::{self, SmoothScroller, Travel};
 
 pub use commands::{FinderCommand, MenuFacts, Place, Spacing};
 
@@ -164,8 +164,10 @@ pub enum UiInput {
     Wheel {
         x: f32,
         y: f32,
+        /// The notches, for what goes one step for each. What scrolls goes by `travel`.
         delta_x: f32,
         delta_y: f32,
+        travel: Travel,
         mods: Modifiers,
     },
     KeyDown {
@@ -1065,7 +1067,9 @@ impl FinderController {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.sidebar_scroll.is_animating()
+        let looked_at = self.model.quick_look.as_ref().or(self.model.gallery.as_ref());
+        looked_at.is_some_and(|shown| shown.scroll.is_animating())
+            || self.sidebar_scroll.is_animating()
             || self.content_scroll.is_animating()
             || self.miller_scroll_x.is_animating()
             || self
@@ -1084,9 +1088,70 @@ impl FinderController {
             || self.drag_at_an_edge().is_some()
     }
 
+    /// The text that is looked at, over the window or in the gallery, and where it is seen.
+    fn text_looked_at(&mut self) -> Option<(&mut SmoothScroller, RectF)> {
+        let scale = self.effective_scale();
+        let (shown, view) = if self.model.quick_look.is_some() {
+            (self.model.quick_look.as_mut()?, self.layout.quick_look.as_ref()?.body_rect)
+        } else {
+            (self.model.gallery.as_mut()?, self.layout.gallery.as_ref()?.stage)
+        };
+        let QuickLookContent::Text { lines, truncated } = &shown.content else {
+            return None;
+        };
+        let tall = scroll::text_preview_content_height(lines.len(), *truncated, scale);
+        shown.scroll.set_reduced_motion(self.reduced_motion);
+        shown.scroll.set_bounds(tall, view.height);
+        Some((&mut shown.scroll, view))
+    }
+
+    /// Lets the scrollbar of a text that is looked at have `input` first. Whether it took it.
+    fn text_bar_takes(&mut self, input: &UiInput) -> bool {
+        let scale = self.effective_scale();
+        let asks = self.model.go_to_folder.is_some() || self.model.batch_rename.is_some();
+        let Some((text, view)) = self.text_looked_at().filter(|_| !asks) else {
+            return false;
+        };
+        match *input {
+            UiInput::PointerMove { x, y, .. } => {
+                text.bar_hover(view, (x, y), scale);
+                text.bar_is_held()
+            }
+            UiInput::PointerDown { x, y, button: MouseButton::Left, .. } => text.bar_press(view, (x, y), scale),
+            UiInput::PointerUp { x, y, button: MouseButton::Left, .. } => text.bar_let_go(view, (x, y), scale),
+            UiInput::PointerLeave => {
+                text.bar_leave();
+                false
+            }
+            UiInput::CaptureLost => {
+                text.bar_drop();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn step_text(&mut self, dt: f32) -> bool {
+        let over_all = self.model.quick_look.is_some();
+        let Some((text, view)) = self.text_looked_at() else {
+            return false;
+        };
+        let was = (text.offset(), text.bar());
+        let moving = text.step(dt);
+        if was != (text.offset(), text.bar()) {
+            if over_all {
+                self.mark_dirty(DirtyRegion::FULL);
+            } else {
+                self.mark_content_part(view);
+            }
+        }
+        moving
+    }
+
     /// Advances smooth scroll springs, Liquid Glass traffic light springs, sidebar pills, and spinners.
     pub fn step_animations(&mut self, dt: f32) -> bool {
         let mut moving = self.wait.is_some() || self.drag_at_an_edge().is_some();
+        moving |= self.step_text(dt);
         let mut sidebar_scrolled = self.step_folding(dt);
         if sidebar_scrolled {
             moving = true;
@@ -1100,9 +1165,9 @@ impl FinderController {
         // Files that stay where they are are not drawn again while the scrollbar fades over them.
         let scale = self.layout.scale;
         let mut faded = Vec::new();
-        let alpha = self.content_scroll.scrollbar_alpha;
+        let bar = self.content_scroll.bar();
         moving |= self.content_scroll.step(dt);
-        if self.content_scroll.scrollbar_alpha != alpha {
+        if self.content_scroll.bar() != bar {
             faded.push(scrollbar_strip(self.layout.content_viewport, scale));
         }
         let alpha = self.miller_scroll_x.scrollbar_alpha;
@@ -1111,9 +1176,9 @@ impl FinderController {
             faded.extend(self.bar_across());
         }
         for (idx, col) in self.model.active_tab_mut().miller_columns.iter_mut().enumerate() {
-            let alpha = col.scroll.scrollbar_alpha;
+            let bar = col.scroll.bar();
             moving |= col.scroll.step(dt);
-            if col.scroll.scrollbar_alpha != alpha {
+            if col.scroll.bar() != bar {
                 let column = self.layout.miller_columns.iter().find(|column| column.col_idx == idx);
                 faded.extend(column.map(|column| scrollbar_strip(column.rect, scale)));
             }
@@ -1358,7 +1423,7 @@ impl FinderController {
             if let Some(scroll) = scroll {
                 let to = scroll.offset() + speed * dt;
                 scroll.jump_to(to);
-                scroll.scrollbar_alpha = 1.0;
+                scroll.show_bar();
             }
             self.recompute_layout();
             self.mark_dirty(DirtyRegion::CONTENT);
@@ -1560,6 +1625,9 @@ impl FinderController {
         if !lets_wait {
             self.wait = None;
         }
+        if self.text_bar_takes(&input) {
+            return effects;
+        }
         match input {
             UiInput::Resized {
                 width,
@@ -1644,9 +1712,10 @@ impl FinderController {
                 y,
                 delta_x,
                 delta_y,
+                travel,
                 mods,
             } => {
-                self.handle_wheel(x, y, delta_x, delta_y, mods, &mut effects);
+                self.handle_wheel((x, y), (delta_x, delta_y), travel, mods, &mut effects);
             }
             UiInput::KeyDown { key, mods } => {
                 self.handle_key_down(key, mods, &mut effects);
@@ -1655,8 +1724,25 @@ impl FinderController {
                 self.handle_char_input(ch, &mut effects);
             }
         }
+        self.hold_scrollbars();
         keep_out_of_the_trash(&mut effects);
         effects
+    }
+
+    /// A scrollbar stays while the pointer is on it, or drags it.
+    fn hold_scrollbars(&mut self) {
+        let (files, column) = match (self.resize_drag, self.hovered) {
+            (Some(ResizeDrag::Scrollbar { .. }), _) => (true, None),
+            (Some(ResizeDrag::MillerScrollbar { col_idx, .. }), _) => (false, Some(col_idx)),
+            (Some(_), _) => (false, None),
+            (None, FinderHitTarget::ScrollbarThumb | FinderHitTarget::ScrollbarTrack) => (true, None),
+            (None, FinderHitTarget::MillerScrollbarThumb(col_idx)) => (false, Some(col_idx)),
+            _ => (false, None),
+        };
+        self.content_scroll.hold_bar(files);
+        for (idx, col) in self.model.active_tab_mut().miller_columns.iter_mut().enumerate() {
+            col.scroll.hold_bar(column == Some(idx));
+        }
     }
 
     fn handle_pointer_move(
@@ -1704,15 +1790,10 @@ impl FinderController {
                 }
                 ResizeDrag::IconSize => self.size_icons_at(x),
                 ResizeDrag::Scrollbar { grab_offset_y } => {
-                    if let Some(thumb) = self.layout.scrollbar_thumb {
-                        let track = self.layout.scrollbar_track;
-                        let usable = (track.height - thumb.height).max(1.0);
-                        let rel = ((y - grab_offset_y - track.y) / usable).clamp(0.0, 1.0);
-                        let target = rel * self.content_scroll.max_offset;
-                        self.content_scroll.jump_to(target);
-                        self.content_scroll.scrollbar_alpha = 1.0;
-                        self.scroll_files();
-                    }
+                    let (view, max) = (self.layout.content_viewport, self.content_scroll.max_offset);
+                    let to = overlay_scrollbar_offset_at(view.height, max, y - view.y, grab_offset_y, self.layout.scale);
+                    self.content_scroll.jump_to(to);
+                    self.scroll_files();
                 }
                 ResizeDrag::MillerScrollbar {
                     col_idx,
@@ -1732,7 +1813,6 @@ impl FinderController {
                         let max = (content_h - rect.height).max(0.0);
                         let target = overlay_scrollbar_offset_at(rect.height, max, y - rect.y, grab_offset_y, s);
                         col.scroll.jump_to(target);
-                        col.scroll.scrollbar_alpha = 1.0;
                     }
                     self.scroll_files();
                 }
@@ -2023,11 +2103,9 @@ impl FinderController {
                 }
             }
             FinderHitTarget::ScrollbarTrack => {
-                let track = self.layout.scrollbar_track;
-                let rel = ((y - track.y) / track.height.max(1.0)).clamp(0.0, 1.0);
-                self.content_scroll.jump_to(rel * self.content_scroll.max_offset);
-                self.recompute_layout();
-                self.mark_dirty(DirtyRegion::CONTENT);
+                // A page towards the pointer, as on the Mac.
+                let is_above = self.layout.scrollbar_thumb.is_some_and(|thumb| y < thumb.y);
+                self.content_scroll.page_by(if is_above { -1.0 } else { 1.0 }, self.layout.scale);
             }
             FinderHitTarget::IconSizeTrack => {
                 self.resize_drag = Some(ResizeDrag::IconSize);
@@ -2531,7 +2609,7 @@ impl FinderController {
         self.model.gallery = chosen.clone().map(|entry| QuickLookState {
             entry,
             content: QuickLookContent::Loading,
-            scroll_y: 0.0,
+            scroll: SmoothScroller::new(),
         });
         self.mark_dirty(DirtyRegion::CONTENT);
         chosen
@@ -2679,10 +2757,9 @@ impl FinderController {
 
     fn handle_wheel(
         &mut self,
-        x: f32,
-        y: f32,
-        delta_x: f32,
-        delta_y: f32,
+        (x, y): (f32, f32),
+        (delta_x, delta_y): (f32, f32),
+        travel: Travel,
         mods: Modifiers,
         effects: &mut Vec<FinderEffect>,
     ) {
@@ -2693,35 +2770,32 @@ impl FinderController {
         }
 
         let ui_scale = self.effective_scale();
-        let content_scale = self.content_scale();
+        // A wheel that turns across moves nothing up or down.
+        let down = if delta_x.abs() > 0.01 { Travel::default() } else { travel };
 
-        // Quick Look text scrolling
-        if let Some(ref mut ql) = self.model.quick_look {
-            if let QuickLookContent::Text { ref lines, .. } = ql.content {
-                let max_scroll = ((lines.len() as f32) * 18.0 * ui_scale - 240.0).max(0.0);
-                ql.scroll_y = (ql.scroll_y - delta_y * 48.0).clamp(0.0, max_scroll);
-                self.mark_dirty(DirtyRegion::FULL);
+        if self.model.quick_look.is_some() {
+            if let Some((text, _)) = self.text_looked_at() {
+                text.wheel(down, scroll::LINE, ui_scale);
             }
             return;
         }
 
         if self.layout.sidebar_rect.contains(x, y) {
-            self.sidebar_scroll.scroll_by(-delta_y * 46.0 * ui_scale);
+            self.sidebar_scroll.wheel(down, SIDEBAR_ROW, ui_scale);
             self.mark_dirty(DirtyRegion::SIDEBAR);
             return;
         }
 
         if self.model.config.view_mode == ViewMode::Columns {
             if mods.shift || delta_x.abs() > 0.01 {
-                let dx = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
-                self.miller_scroll_x.scroll_by(dx * 68.0 * ui_scale);
+                self.miller_scroll_x.wheel(travel, scroll::LINE, ui_scale);
                 return;
             }
             // Scroll the Miller column under the cursor directly
             if let Some(under) = self.layout.miller_columns.iter().find(|column| column.rect.contains(x, y))
                 && let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(under.col_idx)
             {
-                col.scroll.scroll_by(-delta_y * 54.0 * content_scale);
+                col.scroll.wheel(down, self.layout.miller_row_height / ui_scale, ui_scale);
                 let bar = scrollbar_strip(under.rect, ui_scale);
                 self.mark_content_part(bar);
             }
@@ -2729,23 +2803,21 @@ impl FinderController {
         }
 
         if let Some(gallery) = self.layout.gallery {
-            if let Some(shown) = &mut self.model.gallery
-                && let QuickLookContent::Text { lines, .. } = &shown.content
-                && gallery.stage.contains(x, y)
+            if gallery.stage.contains(x, y)
+                && let Some((text, _)) = self.text_looked_at()
             {
-                let most = (lines.len() as f32 * 18.0 * ui_scale - gallery.stage.height * 0.8).max(0.0);
-                shown.scroll_y = (shown.scroll_y - delta_y * 48.0).clamp(0.0, most);
-                self.mark_content_part(gallery.stage);
+                text.wheel(down, scroll::LINE, ui_scale);
                 return;
             }
-            let along = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
-            self.miller_scroll_x.scroll_by(along * 68.0 * ui_scale);
+            self.miller_scroll_x.wheel(travel, scroll::LINE, ui_scale);
             self.mark_content_part(scrollbar_strip_below(gallery.strip, ui_scale));
             return;
         }
 
         // The files go at the next frame: for now the scrollbar shows.
-        self.content_scroll.scroll_by(-delta_y * 68.0 * content_scale);
+        let is_list = self.model.config.view_mode == ViewMode::List;
+        let line = if is_list { self.layout.row_height / ui_scale } else { scroll::LINE };
+        self.content_scroll.wheel(down, line, ui_scale);
         self.mark_content_part(scrollbar_strip(self.layout.content_viewport, ui_scale));
     }
 
@@ -2986,22 +3058,16 @@ impl FinderController {
                         .is_some_and(|ql| matches!(ql.content, QuickLookContent::PdfPage { .. }));
                     if is_pdf {
                         self.step_quick_look_pdf_page(if forward { 1 } else { -1 }, effects);
-                    } else if let Some(ref mut ql) = self.model.quick_look
-                        && let QuickLookContent::Text { ref lines, .. } = ql.content
-                    {
-                        let lines_step = if matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
-                            20.0
-                        } else {
-                            3.0
-                        };
-                        let by = (if forward { lines_step } else { -lines_step })
-                            * 18.0
-                            * self.dpi_scale;
-                        let max_scroll =
-                            (lines.len() as f32 * 18.0 * self.dpi_scale - 300.0 * self.dpi_scale)
-                                .max(0.0);
-                        ql.scroll_y = (ql.scroll_y + by).clamp(0.0, max_scroll);
-                        self.mark_dirty(DirtyRegion::FULL);
+                    } else {
+                        let scale = self.effective_scale();
+                        let on = if forward { 1.0 } else { -1.0 };
+                        if let Some((text, _)) = self.text_looked_at() {
+                            if matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
+                                text.page_by(on, scale);
+                            } else {
+                                text.show_at(text.target() + on * 3.0 * scroll::PREVIEW_LINE_HEIGHT_DIP * scale);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -3459,6 +3525,26 @@ impl FinderController {
                     }
                 }
             }
+            // As in the Mac's Finder, these move what is seen and not what is chosen.
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+                if self.layout.gallery.is_none() && !mods.shift =>
+            {
+                let scale = self.layout.scale;
+                let scroll = if self.model.config.view_mode == ViewMode::Columns {
+                    let tab = self.model.active_tab_mut();
+                    let col_idx = tab.active_miller_col;
+                    let Some(column) = tab.miller_columns.get_mut(col_idx) else { return };
+                    &mut column.scroll
+                } else {
+                    &mut self.content_scroll
+                };
+                match key {
+                    KeyCode::PageUp => scroll.page_by(-1.0, scale),
+                    KeyCode::PageDown => scroll.page_by(1.0, scale),
+                    KeyCode::Home => scroll.scroll_to(0.0),
+                    _ => scroll.scroll_to(f32::MAX),
+                }
+            }
             KeyCode::Home if self.model.active_tab().visible_len() > 0 => {
                 self.model.active_tab_mut().selection.select_only(0);
                 self.scroll_to_file(0);
@@ -3751,7 +3837,7 @@ impl FinderController {
         // The new column, or what is known of the file, comes into view.
         let overflow = self.miller_scroll_x.max_offset;
         if overflow > 0.0 {
-            self.miller_scroll_x.scroll_by(overflow - self.miller_scroll_x.target());
+            self.miller_scroll_x.scroll_to(overflow);
         }
         self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
     }
@@ -3828,7 +3914,7 @@ impl FinderController {
         if let Some(gallery) = self.layout.gallery {
             // In the middle, with what comes before and after it.
             let middle = gallery.place_of(vis_idx) + (gallery.cell - gallery.strip.width) * 0.5;
-            self.miller_scroll_x.scroll_by(middle - self.miller_scroll_x.target());
+            self.miller_scroll_x.show_at(middle);
             return;
         }
         let view = self.model.config.view_mode;
@@ -4384,7 +4470,7 @@ impl FinderController {
         self.model.quick_look = Some(QuickLookState {
             entry: entry.clone(),
             content: QuickLookContent::Loading,
-            scroll_y: 0.0,
+            scroll: SmoothScroller::new(),
         });
         effects.push(FinderEffect::LoadQuickLook(entry));
         self.recompute_layout();
@@ -4811,13 +4897,13 @@ impl FinderController {
 
 /// Where the overlay scrollbar at the right of `viewport` is drawn, under the pointer or not.
 fn scrollbar_strip(viewport: RectF, scale: f32) -> RectF {
-    let width = 14.0 * scale;
+    let width = 16.0 * scale;
     RectF::new(viewport.right() - width, viewport.y, width, viewport.height)
 }
 
 /// The same of the one at the bottom.
 fn scrollbar_strip_below(viewport: RectF, scale: f32) -> RectF {
-    let height = 14.0 * scale;
+    let height = 16.0 * scale;
     RectF::new(viewport.x, viewport.bottom() - height, viewport.width, height)
 }
 
@@ -5390,7 +5476,7 @@ mod tests {
 
         // The wheel over the row moves it, and nothing else is drawn again.
         ctrl.take_dirty();
-        ctrl.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, mods: Modifiers::default() });
+        ctrl.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, travel: Travel::Lines(3.0), mods: Modifiers::default() });
         ctrl.step_animations(1.0 / 60.0);
         assert_eq!(ctrl.take_dirty(), DirtyRegion::CONTENT);
         let repaint = ctrl.taken_repaint();
@@ -5654,6 +5740,7 @@ mod tests {
             y: cell0.center_y(),
             delta_x: 0.0,
             delta_y: -1.0,
+            travel: Travel::Lines(3.0),
             mods: ctrl_mod,
         });
         assert!(wheel_eff.contains(&FinderEffect::SaveConfig));
@@ -6379,6 +6466,7 @@ mod tests {
             y: after_drag.rect.center_y(),
             delta_x: 0.0,
             delta_y: -1.0,
+            travel: Travel::Lines(3.0),
             mods: Modifiers::default(),
         });
         assert!(!ctrl.is_animating(), "wheel over miller inspector must stay idle");

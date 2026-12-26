@@ -9,7 +9,6 @@ use shell_core::{Clip, ClipKind};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 
 use super::emoji::blur::Blur;
-use super::emoji::moves::step_px;
 use super::place::{Arrow, place, pointer_box};
 use super::pour::{CLOSING, gone, pads, shrink};
 use super::query_field::{FIELD_HEIGHT, FieldPlaces, place_in_query};
@@ -45,7 +44,6 @@ const THUMB_ROUND: f32 = 5.0;
 const TOOL: f32 = 24.0;
 const TOOL_STEP: f32 = 27.0;
 /// One line of the wheel.
-const WHEEL_LINE: f32 = 34.0;
 /// "5 min ago" is said anew this often.
 const CLOCK_MS: u32 = 30_000;
 
@@ -80,7 +78,6 @@ enum Spot {
     Row(u64),
     Pin(u64),
     Delete(u64),
-    Thumb,
 }
 
 impl Spot {
@@ -111,12 +108,10 @@ struct ClipboardPanel<'a> {
     active: Option<u64>,
     /// The button beside the field has the keyboard.
     on_more: bool,
-    scroll: Spring,
+    scroll: SmoothScroller,
     pointer: Option<(f32, f32)>,
     pointed: Option<Spot>,
     pressed: Option<Spot>,
-    /// Where the scroll and the pointer were when it took hold of the thumb.
-    held: (f32, f32),
     /// The copy the menu is about; the button's own menu is about none.
     menu_of: Option<u64>,
     pictures: Pictures,
@@ -171,11 +166,10 @@ impl<'a> ClipboardPanel<'a> {
             query_xs: vec![0.0],
             active: None,
             on_more: false,
-            scroll: Spring::at(0.0),
+            scroll: SmoothScroller::new(),
             pointer: None,
             pointed: None,
             pressed: None,
-            held: (0.0, 0.0),
             menu_of: None,
             wake,
             asked: None,
@@ -189,7 +183,7 @@ impl<'a> ClipboardPanel<'a> {
         panel.origin = origin((w as i32, h as i32));
         panel.active = panel.first_choice();
         panel.show_active();
-        panel.scroll = Spring::at(panel.scroll.target);
+        panel.stop_scroll();
         panel
     }
 
@@ -223,9 +217,9 @@ impl<'a> ClipboardPanel<'a> {
         self.moves.forget_shift();
         self.on_more = false;
         self.active = self.first_choice();
-        self.scroll = Spring::at(0.0);
+        self.scroll.jump_to(0.0);
         self.show_active();
-        self.scroll = Spring::at(self.scroll.target);
+        self.stop_scroll();
     }
 
     /// Takes the list as it is kept now; whether it is another one.
@@ -263,7 +257,7 @@ impl<'a> ClipboardPanel<'a> {
             });
             self.active = next.or_else(|| self.first_choice());
         }
-        self.scroll_to(self.scroll.target);
+        self.bound_scroll();
         true
     }
 
@@ -271,15 +265,20 @@ impl<'a> ClipboardPanel<'a> {
         (self.list.end + self.px(LIST_REST) - self.card().1).max(0.0)
     }
 
-    fn scroll_to(&mut self, to: f32) {
-        self.scroll.target = to.clamp(0.0, self.scroll_end()).round();
-        if self.moves.calm {
-            self.scroll = Spring::at(self.scroll.target);
-        }
+    fn bound_scroll(&mut self) {
+        let (end, seen) = (self.scroll_end().round(), self.view().h);
+        self.scroll.set_reduced_motion(self.moves.calm);
+        self.scroll.set_bounds(end + seen, seen);
+    }
+
+    /// Where it was to go it is, with no scrollbar to tell of it.
+    fn stop_scroll(&mut self) {
+        self.scroll.jump_to(self.scroll.target());
+        self.scroll.scrollbar_alpha = 0.0;
     }
 
     fn slid(&self) -> f32 {
-        self.scroll.value.round()
+        self.scroll.offset().round()
     }
 
     /// Brings the chosen row in, with the title over it when it is the first of its part.
@@ -291,7 +290,8 @@ impl<'a> ClipboardPanel<'a> {
         let is_first = at > 0 && matches!(self.list.rows[at - 1].key, Key::Title(_));
         let top = row.y - self.px(LIST_TOP) - if is_first { self.px(TITLE) } else { self.px(6.0) };
         let end = row.y + row.h + self.px(LIST_REST) - self.card().1;
-        self.scroll_to(self.scroll.target.min(top).max(end));
+        self.bound_scroll();
+        self.scroll.show_at(self.scroll.target().min(top).max(end).round());
     }
 
     fn choose(&mut self, id: Option<u64>) {
@@ -374,14 +374,6 @@ impl<'a> ClipboardPanel<'a> {
         UiRect::new(0.0, top, self.px(WIDTH), self.card().1 - top - self.px(LIST_REST))
     }
 
-    fn thumb(&self) -> Option<UiRect> {
-        let view = self.view();
-        let view = mako_ui::RectF::new(view.x, view.y, view.w, view.h);
-        let (at, end) = (self.scroll.value, self.scroll_end());
-        let thumb = mako_ui::widgets::scrollbar::overlay_scrollbar_thumb;
-        thumb(view, at, end, false, self.scale).map(|r| UiRect::new(r.x, r.y, r.width, r.height))
-    }
-
     fn spot(&mut self, x: f32, y: f32) -> Option<Spot> {
         if self.rect(MORE).contains(x, y) {
             return Some(Spot::More);
@@ -396,11 +388,6 @@ impl<'a> ClipboardPanel<'a> {
         let (w, h) = self.card();
         if y < self.px(LIST_TOP) || y > h || x < 0.0 || x > w {
             return None;
-        }
-        if self.moves.bar.target > 0.0
-            && self.thumb().is_some_and(|thumb| thumb.inflate(self.px(4.0)).contains(x, y))
-        {
-            return Some(Spot::Thumb);
         }
         let row = self.list.rows.iter().find(|row| {
             row.clip.is_some() && self.shade(self.on_card(row)).contains(x, y)
@@ -422,17 +409,11 @@ impl<'a> ClipboardPanel<'a> {
         self.pointed = self.pointer.and_then(|(x, y)| self.spot(x, y));
         let pill = self.active.and_then(|id| self.list.row(id));
         let pill = pill.map(|row| self.shade(UiRect::new(0.0, row.y, self.px(WIDTH), row.h)));
-        let near = self.pointer.is_some_and(|(x, y)| {
-            x > self.px(WIDTH - 16.0) && y > self.px(LIST_TOP) && self.pressed.is_none()
-        });
-        let can_scroll = self.scroll_end() > 0.0;
         let aims = Aims {
             pill: pill.filter(|_| !self.on_more),
             ring: !self.on_more,
             cross: !self.query.is_empty(),
             more: self.pointed == Some(Spot::More),
-            bar: can_scroll
-                && (near || self.scroll.is_moving() || self.pressed == Some(Spot::Thumb)),
             over: self.pointed.and_then(Spot::clip),
         };
         self.moves.aim(&aims);
@@ -495,7 +476,7 @@ impl<'a> ClipboardPanel<'a> {
                 self.query.set_text("");
                 self.look_again();
             }
-            Spot::Field | Spot::Thumb => {}
+            Spot::Field => {}
         }
         PanelAction::Redraw
     }
@@ -704,7 +685,7 @@ impl GlassPanelController for ClipboardPanel<'_> {
     fn is_animating(&self) -> bool {
         match self.going {
             Some(age) => age < CLOSING,
-            None => self.scroll.is_moving() || self.moves.is_moving(),
+            None => self.scroll.is_animating() || self.moves.is_moving(),
         }
     }
 
@@ -717,10 +698,10 @@ impl GlassPanelController for ClipboardPanel<'_> {
             let (r, _) = panel.moves.pill.now()?;
             Some(UiRect::new(r.x, r.y - panel.slid(), r.w, r.h))
         };
-        let (before, was) = (self.slid(), pill(self));
-        step_px(&mut self.scroll, dt, 420.0, 1.0);
+        let (before, was, bar_was) = (self.slid(), pill(self), self.scroll.bar());
+        self.scroll.step(dt);
         let step = self.moves.step(dt);
-        // The rows go by under the pointer, and the bar goes once they stop.
+        // The rows go by under the pointer.
         self.aim();
         if step.rows || self.slid() != before {
             return ContentDirty::All;
@@ -736,7 +717,7 @@ impl GlassPanelController for ClipboardPanel<'_> {
             .chain(lifted)
             .map(|r| r.inflate(self.px(3.0)))
             .chain(step.top.then_some(top))
-            .chain(step.bar.then_some(bar));
+            .chain((self.scroll.bar() != bar_was).then_some(bar));
         let dirty = changed.fold(ContentDirty::None, |dirty, r| dirty.merge(ContentDirty::Rect(r)));
         match dirty {
             // Where the rows melt away they are drawn as a whole.
@@ -763,7 +744,6 @@ impl GlassPanelController for ClipboardPanel<'_> {
                 self.on_more = false;
                 self.active = Some(id);
             }
-            Some(Spot::Thumb) => self.held = (self.scroll.value, y),
             _ => {}
         }
         PanelAction::Redraw
@@ -772,13 +752,6 @@ impl GlassPanelController for ClipboardPanel<'_> {
     fn on_drag(&mut self, x: f32, y: f32) -> bool {
         self.pointer = Some((x, y));
         match self.pressed {
-            Some(Spot::Thumb) => {
-                let (from, held_y) = self.held;
-                let room = self.view().h - self.thumb().map_or(0.0, |thumb| thumb.h);
-                let to = from + (y - held_y) * self.scroll_end() / room.max(1.0);
-                self.scroll = Spring::at(to.clamp(0.0, self.scroll_end()));
-                true
-            }
             Some(Spot::Field) => {
                 let place = self.place_at(x);
                 self.query.move_to(place, true)
@@ -829,22 +802,10 @@ impl GlassPanelController for ClipboardPanel<'_> {
         }
     }
 
-    fn on_wheel(&mut self, lines: f32) -> bool {
-        let to = self.scroll.target - lines * self.px(WHEEL_LINE);
-        self.scroll_to(to);
-        let past = to - self.scroll.target;
-        // At its end the list gives a little, and comes back.
-        if past != 0.0
-            && !self.moves.calm
-            && self.scroll_end() > 0.0
-            && (self.scroll.value - self.scroll.target).abs() < self.px(24.0)
-        {
-            let most = self.px(700.0);
-            self.scroll.velocity = (self.scroll.velocity + past * 6.5).clamp(-most, most);
-        }
-        self.aim();
-        // The spring draws it; with none, this does.
-        !self.is_animating()
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        self.bound_scroll();
+        let view = Some(self.view());
+        Some(Scrolled { scroller: &mut self.scroll, line: LINE, view })
     }
 
     fn on_navigate_history(&mut self, _delta: i32) -> PanelAction {
@@ -889,7 +850,7 @@ impl GlassPanelController for ClipboardPanel<'_> {
                     return PanelAction::None;
                 };
                 self.show_active();
-                let y = row.y - self.scroll.target + row.h;
+                let y = row.y - self.scroll.target() + row.h;
                 return self.clip_menu(id, (self.px(TEXT_X[0]), y));
             }
             v if v == VK_UP.0 || v == VK_DOWN.0 => self.go_by(if v == VK_DOWN.0 { 1 } else { -1 }),

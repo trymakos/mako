@@ -1491,7 +1491,7 @@ impl FinderRenderer {
             return;
         }
         let shown = model.gallery.as_ref().filter(|shown| shown.entry.path == entry.path);
-        match shown.map(|shown| (&shown.content, shown.scroll_y)) {
+        match shown.map(|shown| (&shown.content, &shown.scroll)) {
             Some((QuickLookContent::Image { bitmap, .. }, _)) => {
                 let playing = ctx.film.and_then(|film| film.picture_at(entry, gallery.stage));
                 draw_media_preview(&mut stage, playing.unwrap_or(bitmap), gallery.stage, false, 0.0, s);
@@ -1499,7 +1499,7 @@ impl FinderRenderer {
             Some((QuickLookContent::PdfPage { bitmap, .. }, _)) => {
                 draw_media_preview(&mut stage, bitmap, gallery.stage, true, 0.0, s);
             }
-            Some((QuickLookContent::Text { lines, truncated }, scroll_y)) => {
+            Some((QuickLookContent::Text { lines, truncated }, scroll)) => {
                 draw_text_preview(
                     &mut stage,
                     &mut self.text,
@@ -1507,8 +1507,8 @@ impl FinderRenderer {
                     lines,
                     &entry.extension,
                     *truncated,
-                    scroll_y,
-                    0.85,
+                    scroll.offset(),
+                    scroll.bar(),
                     &Self::tokens_for(model),
                     s,
                 );
@@ -1709,13 +1709,14 @@ impl FinderRenderer {
             }
 
             // Overlay vertical scrollbar for this column
+            let (alpha, wide) = col.scroll.bar();
             draw_overlay_scrollbar(
                 &mut col_canvas,
                 col_l.rect,
                 col.scroll.offset(),
                 (col_l.content_height - col_l.rect.height).max(0.0),
-                col.scroll.scrollbar_alpha,
-                ctrl.hovered == FinderHitTarget::MillerScrollbarThumb(col_l.col_idx),
+                alpha,
+                wide,
                 &tokens,
                 s,
             );
@@ -3148,8 +3149,8 @@ impl FinderRenderer {
                     lines,
                     &ql.entry.extension,
                     *truncated,
-                    ql.scroll_y,
-                    0.85,
+                    ql.scroll.offset(),
+                    ql.scroll.bar(),
                     &tokens,
                     s,
                 );
@@ -3319,13 +3320,14 @@ impl FinderRenderer {
     /// List / Icon view vertical overlay scrollbar (same geometry the layout hit-tests).
     fn draw_content_scrollbar(canvas: &mut Canvas<'_>, ctrl: &FinderController) {
         let layout = &ctrl.layout;
+        let (alpha, wide) = ctrl.content_scroll.bar();
         draw_overlay_scrollbar(
             canvas,
             layout.content_viewport,
             ctrl.content_scroll.offset(),
             ctrl.content_scroll.max_offset,
-            ctrl.content_scroll.scrollbar_alpha,
-            ctrl.hovered == FinderHitTarget::ScrollbarThumb,
+            alpha,
+            wide,
             &Self::tokens_for(&ctrl.model),
             layout.scale,
         );
@@ -3427,6 +3429,7 @@ mod tests {
     use super::*;
     use finder_core::FinderThemeMode;
     use finder_core::{FinderConfig, FinderModel, QuickLookState, SortOrder, TagStore};
+    use mako_ui::scroll::Travel;
     use shell_ports::FsEntryRaw;
 
     #[test]
@@ -3581,7 +3584,7 @@ mod tests {
         ctrl.model.quick_look = Some(QuickLookState {
             entry: files[0].clone(),
             content: QuickLookContent::Image { bitmap: picture(0xFF_1040C0), natural_width: 128, natural_height: 128 },
-            scroll_y: 0.0,
+            scroll: finder_ui::scroll::SmoothScroller::new(),
         });
         ctrl.recompute_layout();
         let place = ctrl.film_to_play().expect("Quick Look plays it by itself");
@@ -4078,7 +4081,7 @@ mod tests {
                 inputs.push(Some(UiInput::KeyDown { key: KeyCode::Down, mods }));
             }
             let (x, y) = (view.x + 60.0, view.y + 90.0);
-            inputs.push(Some(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, mods }));
+            inputs.push(Some(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, travel: Travel::Lines(3.0), mods }));
             inputs.extend(std::iter::repeat_with(|| None).take(56));
             inputs.push(Some(UiInput::PointerMove { x: view.right() - 6.0, y: view.y + 20.0, mods }));
             inputs.push(Some(UiInput::PointerLeave));
@@ -4161,13 +4164,16 @@ mod tests {
             for step in 0..110 {
                 let at = (view.x + next(view.width as u32) as f32, view.y + next(view.height as u32) as f32);
                 let (x, y) = at;
-                // First only the wheel, as most of the time, and then all at once.
-                let what = if step < 30 { u32::from(step % 6 != 0) * 9 } else { next(10) };
+                // First only the wheel, as most of the time, and then all at once. It turns at each
+                // frame, so that the files go by at each.
+                let what = if step < 30 { 0 } else { next(10) };
                 match what {
                     0 => {
                         let far = if step < 30 { -1.0 } else { next(9) as f32 - 4.0 };
                         let across = if view_mode == ViewMode::Columns && step % 4 == 0 { far } else { 0.0 };
-                        ctrl.handle_input(UiInput::Wheel { x, y, delta_x: across, delta_y: far, mods });
+                        let lines = if step < 30 { 1.0 } else { 3.0 };
+                        let travel = Travel::Lines(if across == 0.0 { -far * lines } else { across * 7.0 });
+                        ctrl.handle_input(UiInput::Wheel { x, y, delta_x: across, delta_y: far, travel, mods });
                     }
                     1 => _ = ctrl.handle_input(UiInput::PointerMove { x, y, mods }),
                     2 => _ = ctrl.handle_input(UiInput::PointerLeave),
@@ -4299,7 +4305,7 @@ mod tests {
                 let ctrl_key = Modifiers { ctrl: true, ..Modifiers::default() };
                 let cx = if view_mode == ViewMode::Columns { ctrl.layout.content_viewport.x + 60.0 * scale } else { w as f32 * 0.6 };
                 let cy = h as f32 * 0.5;
-                let wheel = |delta_y: f32| UiInput::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y, mods };
+                let wheel = |delta_y: f32| UiInput::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y, travel: Travel::Lines(-delta_y * 9.0), mods };
                 let nowhere = |n: usize| (0..n).map(|_| UiInput::PointerMove { x: cx, y: cy, mods }).collect::<Vec<_>>();
                 run("first", &mut ctrl, nowhere(1));
                 run("scroll", &mut ctrl, (0..90).map(|i| wheel(if i < 60 { -1.0 } else { 1.0 })).collect());

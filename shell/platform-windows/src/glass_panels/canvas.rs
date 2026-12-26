@@ -420,26 +420,14 @@ impl<'a> PanelCanvas<'a> {
     }
 
     /// Thin macOS overlay scrollbar pill matching `mako_ui::widgets::scrollbar` thumb geometry.
-    pub(super) fn draw_overlay_scrollbar(
-        &mut self,
-        viewport: UiRect,
-        scroll: f32,
-        max_scroll: f32,
-        alpha: f32,
-    ) {
-        if alpha <= 0.01 {
-            return;
-        }
-        let vp = mako_ui::RectF::new(viewport.x, viewport.y, viewport.w, viewport.h);
-        if let Some(thumb) = mako_ui::widgets::scrollbar::overlay_scrollbar_thumb(
-            vp,
-            scroll,
-            max_scroll,
-            false,
-            self.scale,
-        ) {
+    /// The scrollbar of what is seen in `view`.
+    pub(super) fn draw_scroll_bar(&mut self, view: UiRect, scroll: &SmoothScroller) {
+        let (there, wide) = scroll.bar();
+        let view = mako_ui::RectF::new(view.x, view.y, view.w, view.h);
+        if let Some(thumb) = scroll.thumb(view, self.scale).filter(|_| there > 0.01) {
             let r = UiRect::new(thumb.x, thumb.y, thumb.width, thumb.height);
-            self.fill_rounded_rect(r, r.w * 0.5, self.muted_rgb(), 0.50 * alpha.clamp(0.0, 1.0));
+            let ink = if wide { 0.68 } else { 0.50 };
+            self.fill_rounded_rect(r, r.w * 0.5, self.muted_rgb(), ink * there);
         }
     }
 

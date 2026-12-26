@@ -291,7 +291,6 @@ impl WorldLayout {
         let right = x + list_w;
         let stride = ROW_H + ROW_GAP;
         let max_scroll = (ids.len() as f32 * stride - ROW_GAP - area.height).max(0.0);
-        let scroll = scroll.clamp(0.0, max_scroll);
         let rows = ids
             .iter()
             .enumerate()
@@ -419,7 +418,7 @@ fn picker_layout(picker: &CityPicker, pane: RectF, scale: f32) -> PickerLayout {
         height - RESULTS_TOP - 10.0,
     );
     let max_scroll = (picker.results.len() as f32 * RESULT_H - list.height).max(0.0);
-    let scroll = picker.scroll.clamp(0.0, max_scroll);
+    let scroll = picker.scroll;
     // Only the results in sight and one each side: there are many.
     let first = (scroll / RESULT_H).floor() as usize;
     let count = (list.height / RESULT_H).ceil() as usize + 2;

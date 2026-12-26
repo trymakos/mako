@@ -44,7 +44,8 @@ use shell_ipc::{
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use shell_ui::RectF;
 
-use mako_ui::motion::{SmoothScroller, spring_step as spring};
+use mako_ui::motion::spring_step as spring;
+use mako_ui::scroll::{LINE, SmoothScroller, Travel};
 use mako_ui::widgets::chrome::NavButton;
 use mako_ui::widgets::switch;
 
@@ -57,6 +58,7 @@ use mako_ui::widgets::segmented::PillGlide;
 use mako_ui::widgets::text_field::FieldStyle;
 use shell_core::calendar::alerts::ALARM_SOUNDS;
 use crate::app_menus::Actions;
+use crate::wheel::past_bar;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_kit::wallpaper::WallpaperProbe;
@@ -103,7 +105,6 @@ const DEFAULT_SIZE: (f32, f32) = (1040.0, 700.0);
 /// How far the pointer travels, in DIPs, before a press on an event is a drag.
 const DRAG_SLOP: f32 = 4.0;
 /// What one wheel notch scrolls the agenda and the hours by, in DIPs.
-const WHEEL_STEP: f32 = 48.0;
 /// What an arrow key scrolls the hours by, in DIPs: an hour.
 const HOUR_STEP: f32 = timeline::HOUR_H;
 /// The hour the day and week views open on.
@@ -505,6 +506,12 @@ struct CalendarScrollers {
     last_step: Option<Instant>,
 }
 
+/// `view` is where the list or page is, in pixels of `scale`; the scrollers go by DIPs.
+fn set_bounds(scroller: &mut SmoothScroller, max_scroll: f32, view: RectF, scale: f32) {
+    let seen = view.height / scale;
+    scroller.set_bounds(max_scroll + seen, seen);
+}
+
 impl CalendarScrollers {
     fn new(hours_offset: f32) -> Self {
         let mut scrollers = Self::default();
@@ -550,13 +557,13 @@ impl CalendarScrollers {
             timers: self.timers.offset(),
             laps: self.laps.offset(),
             world: self.world.offset(),
-            hours_alpha: self.hours.scrollbar_alpha,
-            agenda_alpha: self.agenda.scrollbar_alpha,
-            alarms_alpha: self.alarms.scrollbar_alpha,
-            timers_alpha: self.timers.scrollbar_alpha,
-            laps_alpha: self.laps.scrollbar_alpha,
-            world_alpha: self.world.scrollbar_alpha,
-            picker_alpha: self.picker.scrollbar_alpha,
+            hours_bar: self.hours.bar(),
+            agenda_bar: self.agenda.bar(),
+            alarms_bar: self.alarms.bar(),
+            timers_bar: self.timers.bar(),
+            laps_bar: self.laps.bar(),
+            world_bar: self.world.bar(),
+            picker_bar: self.picker.bar(),
         }
     }
 }
@@ -1888,7 +1895,7 @@ impl CalendarApp {
         };
         let current = self.scrollers.alarms.offset();
         let target = alarms.scroll_showing(rect, current, self.layout.scale);
-        self.scroll_to_kind(ScrollKind::Alarms, target);
+        self.show_kind(ScrollKind::Alarms, target);
     }
 
     /// Rebuilds what is on show from the data: the page's events, the day's agenda, the small
@@ -1916,8 +1923,17 @@ impl CalendarApp {
     }
 
     fn update_layout(&mut self) {
+        let mut layout = self.lay_out();
+        if self.bound_scrollers(&layout) {
+            layout = self.lay_out();
+        }
+        self.layout = layout;
+        self.rehover();
+    }
+
+    fn lay_out(&self) -> Layout {
         let (w, h, scale) = self.size;
-        let content = |agenda_scroll: f32| Content {
+        let content = Content {
             view: self.state.view,
             page: &self.page,
             grid: self.grid.as_ref(),
@@ -1928,7 +1944,7 @@ impl CalendarApp {
             week_start: self.state.week_start,
             calendars: &self.data.calendars,
             agenda: &self.agenda,
-            agenda_scroll,
+            agenda_scroll: self.scrollers.agenda.offset(),
             editor: self.editor.as_ref().map(|open| (&open.editor, open.anchor)),
             alarms: &self.data.alarms,
             alarms_scroll: self.scrollers.alarms.offset(),
@@ -1945,34 +1961,35 @@ impl CalendarApp {
             },
             card_at: self.card_at,
         };
-        let agenda_off = self.scrollers.agenda.offset();
-        let mut layout = Layout::new(w, h, scale, self.section, &content(agenda_off));
-        let clamped_agenda = agenda_off.clamp(0.0, layout.agenda_max_scroll);
-        if clamped_agenda != agenda_off {
-            layout = Layout::new(w, h, scale, self.section, &content(clamped_agenda));
-        }
-        self.scrollers.agenda.set_bounds(layout.agenda_max_scroll, 0.0);
+        Layout::new(w, h, scale, self.section, &content)
+    }
+
+    /// Tells the scrollers how much there is to scroll in `layout`. Whether one of them was further
+    /// than that, and `layout` is not where it is by now.
+    fn bound_scrollers(&mut self, layout: &Layout) -> bool {
+        let scale = self.size.2;
+        let before = ScrollKind::ALL.map(|kind| self.scrollers.get(kind).offset());
+        set_bounds(&mut self.scrollers.agenda, layout.agenda_max_scroll, layout.agenda_view, scale);
         if let Some(timeline) = &layout.timeline {
-            self.scrollers.hours.set_bounds(timeline.max_scroll, 0.0);
+            set_bounds(&mut self.scrollers.hours, timeline.max_scroll, timeline.view, scale);
         }
         if let Some(alarms) = &layout.alarms {
-            self.scrollers.alarms.set_bounds(alarms.max_scroll, 0.0);
+            set_bounds(&mut self.scrollers.alarms, alarms.max_scroll, alarms.area, scale);
         }
         if let Some(timers) = &layout.timers {
-            self.scrollers.timers.set_bounds(timers.max_scroll, 0.0);
+            set_bounds(&mut self.scrollers.timers, timers.max_scroll, timers.area, scale);
         }
         if let Some(stopwatch) = &layout.stopwatch {
-            self.scrollers.laps.set_bounds(stopwatch.max_scroll, 0.0);
+            set_bounds(&mut self.scrollers.laps, stopwatch.max_scroll, stopwatch.laps, scale);
         }
         if let Some(world) = &layout.world {
-            self.scrollers.world.set_bounds(world.max_scroll, 0.0);
+            set_bounds(&mut self.scrollers.world, world.max_scroll, world.area, scale);
             if let (Some(picker), Some(card)) = (self.picker.as_mut(), &world.picker) {
-                self.scrollers.picker.set_bounds(card.max_scroll, 0.0);
+                set_bounds(&mut self.scrollers.picker, card.max_scroll, card.list, scale);
                 picker.scroll = self.scrollers.picker.offset();
             }
         }
-        self.layout = layout;
-        self.rehover();
+        ScrollKind::ALL.map(|kind| self.scrollers.get(kind).offset()) != before
     }
 
     fn max_scroll_of(&self, kind: ScrollKind) -> f32 {
@@ -2006,7 +2023,7 @@ impl CalendarApp {
 
     fn mark_scrollbar(&mut self, kind: ScrollKind) {
         if let Some(vp) = self.viewport_of(kind) {
-            let strip_w = 14.0 * self.layout.scale;
+            let strip_w = 16.0 * self.layout.scale;
             self.damage_area(RectF::new(
                 (vp.right() - strip_w).max(vp.x),
                 vp.y,
@@ -2017,22 +2034,57 @@ impl CalendarApp {
     }
 
     fn scroll_by_kind(&mut self, kind: ScrollKind, delta: f32) -> bool {
+        self.scroll_kind(kind, |scroller| scroller.scroll_by(delta))
+    }
+
+    fn wheel_kind(&mut self, kind: ScrollKind, travel: Travel) -> bool {
+        self.scroll_kind(kind, |scroller| _ = scroller.wheel(travel, LINE, 1.0))
+    }
+
+    /// Has a list or page go as `by` tells its scroller to. Whether there was anywhere to go.
+    fn scroll_kind(&mut self, kind: ScrollKind, by: impl FnOnce(&mut SmoothScroller)) -> bool {
         let max = self.max_scroll_of(kind);
+        let view = self.viewport_of(kind).unwrap_or_default();
         let scroller = self.scrollers.get_mut(kind);
-        scroller.set_bounds(max, 0.0);
-        let before_target = scroller.target();
-        let next_target = (before_target + delta).clamp(0.0, scroller.max_offset);
-        if next_target == before_target {
+        set_bounds(scroller, max, view, self.layout.scale);
+        let before = scroller.target();
+        by(scroller);
+        if scroller.target() == before && !scroller.is_scrolling() {
             return false;
         }
-        scroller.scroll_by(delta);
-        if scroller.reduced_motion() {
-            self.update_layout();
-            self.damage.mark(Damage::Pane);
-        } else {
-            self.mark_scrollbar(kind);
-        }
+        self.mark_scrollbar(kind);
         true
+    }
+
+    /// Lets the scrollbars of what shows have `event` first.
+    fn past_bars(&mut self, event: AppWindowEvent) -> Option<AppWindowEvent> {
+        let picks = self.viewport_of(ScrollKind::Picker).is_some();
+        if self.popup_is_open() || self.editor.is_some() || (self.open_card().is_some() && !picks) {
+            for kind in ScrollKind::ALL {
+                self.scrollers.get_mut(kind).bar_drop();
+            }
+            return Some(event);
+        }
+        let scale = self.layout.scale;
+        let mut event = event;
+        for kind in ScrollKind::ALL {
+            // The card that places are picked from is over the page.
+            if picks == (kind == ScrollKind::Picker)
+                && let Some(view) = self.viewport_of(kind)
+            {
+                event = past_bar(self.scrollers.get_mut(kind), view, scale, event)?;
+            }
+        }
+        Some(event)
+    }
+
+    fn bar_is_held(&self) -> bool {
+        ScrollKind::ALL.into_iter().any(|kind| self.scrollers.get(kind).bar_is_held())
+    }
+
+    /// Brings what the keyboard chose into view.
+    fn show_kind(&mut self, kind: ScrollKind, target: f32) {
+        self.scroll_kind(kind, |scroller| scroller.show_at(target));
     }
 
     fn scroll_to_kind(&mut self, kind: ScrollKind, target: f32) -> bool {
@@ -2068,14 +2120,11 @@ impl CalendarApp {
                 continue;
             }
             let before_off = scroller.offset();
-            let before_alpha = scroller.scrollbar_alpha;
+            let before_bar = scroller.bar();
             scroller.step(dt);
-            if !scroller.is_animating() {
-                scroller.scrollbar_alpha = 0.0;
-            }
             if (scroller.offset() - before_off).abs() > 0.05 {
                 moved = true;
-            } else if (scroller.scrollbar_alpha - before_alpha).abs() > 0.005 {
+            } else if scroller.bar() != before_bar {
                 faded_mask |= 1 << bit;
             }
         }
@@ -2094,7 +2143,7 @@ impl CalendarApp {
         }
     }
 
-    /// Scrolls the hours by `by` DIPs.
+    /// Scrolls the hours by `by` DIPs, as a key does.
     fn scroll_hours(&mut self, by: f32) {
         if self.layout.timeline.is_some() {
             self.scroll_by_kind(ScrollKind::Hours, by);
@@ -3223,7 +3272,7 @@ impl CalendarApp {
                     return;
                 };
                 let target = list.scroll_showing(row.rect, self.scrollers.timers.offset(), s);
-                self.scroll_to_kind(ScrollKind::Timers, target);
+                self.show_kind(ScrollKind::Timers, target);
             }
             Hit::World(WorldHit::Row(id) | WorldHit::Remove(id)) => {
                 let Some(list) = self.layout.world.as_ref() else {
@@ -3233,7 +3282,7 @@ impl CalendarApp {
                     return;
                 };
                 let target = list.scroll_showing(row.rect, self.scrollers.world.offset(), s);
-                self.scroll_to_kind(ScrollKind::World, target);
+                self.show_kind(ScrollKind::World, target);
             }
             _ => {}
         }
@@ -3326,7 +3375,7 @@ impl CalendarApp {
                         card.scroll_showing(picker.highlighted, self.scrollers.picker.target(), s)
                     });
                 if let Some(target) = target {
-                    self.scroll_to_kind(ScrollKind::Picker, target);
+                    self.show_kind(ScrollKind::Picker, target);
                 }
                 self.update_layout();
                 self.damage.mark(Damage::Pane);
@@ -3826,12 +3875,13 @@ impl CalendarApp {
     /// A wheel notch (`delta` 1 is one notch). Up and down, it scrolls what is under the
     /// pointer or turns the page; `sideways` (a tilted wheel, or Shift), with `delta` > 0
     /// going later, it turns the page in every view.
-    fn wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+    /// `delta` has the notches, for what goes one step for each, and `travel` how far to scroll.
+    fn wheel(&mut self, x: f32, y: f32, delta: f32, travel: Travel, sideways: bool) {
         if delta == 0.0 {
             return;
         }
         if let Some(list) = self.popup.as_mut().filter(|list| list.is_open()) {
-            if !sideways && list.scroll_by(-delta * WHEEL_STEP) {
+            if !sideways && list.wheel(travel) {
                 self.mark_popup();
             }
             return;
@@ -3840,9 +3890,9 @@ impl CalendarApp {
             return;
         }
         match self.section {
-            Section::Alarms => return self.alarms_wheel(x, y, delta, sideways),
+            Section::Alarms => return self.alarms_wheel(x, y, delta, travel, sideways),
             Section::Timer | Section::Stopwatch | Section::WorldClock => {
-                return self.clocks_wheel(x, y, delta, sideways);
+                return self.clocks_wheel(x, y, delta, travel, sideways);
             }
             Section::Calendar => {}
         }
@@ -3871,7 +3921,7 @@ impl CalendarApp {
             return;
         }
         if self.layout.has_agenda && self.layout.agenda.contains(x, y) && !sideways {
-            self.scroll_by_kind(ScrollKind::Agenda, -delta * WHEEL_STEP);
+            self.wheel_kind(ScrollKind::Agenda, travel);
             return;
         }
         let over_mini = x < self.layout.pane.x
@@ -3881,7 +3931,7 @@ impl CalendarApp {
             return;
         }
         if !over_mini && !sideways && self.layout.timeline.is_some() {
-            self.scroll_hours(-delta * WHEEL_STEP);
+            self.wheel_kind(ScrollKind::Hours, travel);
             return;
         }
         // A notch turns one period; a touchpad's small steps add up to one.
@@ -3900,7 +3950,7 @@ impl CalendarApp {
 
     /// The wheel in the Alarms section: over the editor's time it steps it; else it scrolls the
     /// alarms.
-    fn alarms_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+    fn alarms_wheel(&mut self, x: f32, y: f32, delta: f32, travel: Travel, sideways: bool) {
         if self.alarm_editor.is_some() {
             if let Some(Hit::Alarm(AlarmHit::Field(AlarmField::Time))) = self.layout.hit(x, y) {
                 self.with_alarm_editor(|editor, _| {
@@ -3921,17 +3971,16 @@ impl CalendarApp {
                 .as_ref()
                 .is_some_and(|list| list.area.contains(x, y))
         {
-            self.scroll_by_kind(ScrollKind::Alarms, -delta * WHEEL_STEP);
+            self.wheel_kind(ScrollKind::Alarms, travel);
         }
     }
 
     /// The wheel in the Timer, Stopwatch and World Clock sections: it scrolls the list under
     /// the pointer; over the timer's duration a notch is a minute more or less.
-    fn clocks_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+    fn clocks_wheel(&mut self, x: f32, y: f32, delta: f32, travel: Travel, sideways: bool) {
         if sideways {
             return;
         }
-        let by = -delta * WHEEL_STEP;
         if self.picker.is_some() {
             let over_list = self
                 .layout
@@ -3940,7 +3989,7 @@ impl CalendarApp {
                 .and_then(|world| world.picker.as_ref())
                 .is_some_and(|card| card.list.contains(x, y));
             if over_list {
-                self.scroll_by_kind(ScrollKind::Picker, by);
+                self.wheel_kind(ScrollKind::Picker, travel);
             }
             return;
         }
@@ -3959,7 +4008,7 @@ impl CalendarApp {
             .clock_list()
             .is_some_and(|(area, _)| area.contains(x, y))
         {
-            self.scroll_clock_list(by);
+            self.scroll_clock_list(|scroller| _ = scroller.wheel(travel, LINE, 1.0));
         }
     }
 
@@ -3986,33 +4035,28 @@ impl CalendarApp {
         }
     }
 
-    /// Scrolls the section's list by `by` DIPs.
-    fn scroll_clock_list(&mut self, by: f32) {
+    /// Scrolls the section's list as `by` tells its scroller to.
+    fn scroll_clock_list(&mut self, by: impl FnOnce(&mut SmoothScroller)) {
         let kind = match self.section {
             Section::Timer => ScrollKind::Timers,
             Section::Stopwatch => ScrollKind::Laps,
             Section::WorldClock => ScrollKind::World,
             _ => return,
         };
-        self.scroll_by_kind(kind, by);
+        self.scroll_kind(kind, by);
     }
 
-    /// Page Up and Page Down scroll the section's list by what shows of it, Home and End to
-    /// its ends; up and down by a line where they do not move the keyboard.
+    /// Page Up and Page Down turn a page of the section's list, Home and End go to its ends; up
+    /// and down go a line where they do not move the keyboard.
     fn page_clock_list(&mut self, key: u16) {
-        let Some((area, max)) = self.clock_list() else {
-            return;
-        };
-        let page = (area.height / self.layout.scale - LAP_H).max(LAP_H);
-        let by = match key {
-            vk::PAGE_UP => -page,
-            vk::PAGE_DOWN => page,
-            vk::HOME => -max,
-            vk::END => max,
-            vk::UP => -LAP_H,
-            _ => LAP_H,
-        };
-        self.scroll_clock_list(by);
+        self.scroll_clock_list(|scroller| match key {
+            vk::PAGE_UP => scroller.page_by(-1.0, 1.0),
+            vk::PAGE_DOWN => scroller.page_by(1.0, 1.0),
+            vk::HOME => scroller.scroll_to(0.0),
+            vk::END => scroller.scroll_to(f32::MAX),
+            vk::UP => scroller.show_at(scroller.target() - LAP_H),
+            _ => scroller.show_at(scroller.target() + LAP_H),
+        });
     }
 
     /// Tab's next (or previous) stop among the window's controls.
@@ -4065,7 +4109,7 @@ impl CalendarApp {
             };
             if shift != 0.0 {
                 let target = self.scrollers.agenda.offset() + shift / self.layout.scale;
-                self.scroll_to_kind(ScrollKind::Agenda, target);
+                self.show_kind(ScrollKind::Agenda, target);
             }
         }
         self.damage = Damage::Full;
@@ -4428,19 +4472,12 @@ impl CalendarApp {
                 self.damage = Damage::Full;
             }
             vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => {
-                let Some(list) = self.layout.alarms.as_ref() else {
-                    return;
-                };
-                let page =
-                    (list.area.height / self.layout.scale - alarms::ROW_H).max(alarms::ROW_H);
-                let max = list.max_scroll;
-                let by = match key {
-                    vk::PAGE_UP => -page,
-                    vk::PAGE_DOWN => page,
-                    vk::HOME => -max,
-                    _ => max,
-                };
-                self.scroll_by_kind(ScrollKind::Alarms, by);
+                self.scroll_kind(ScrollKind::Alarms, |scroller| match key {
+                    vk::PAGE_UP => scroller.page_by(-1.0, 1.0),
+                    vk::PAGE_DOWN => scroller.page_by(1.0, 1.0),
+                    vk::HOME => scroller.scroll_to(0.0),
+                    _ => scroller.scroll_to(f32::MAX),
+                });
             }
             KEY_N if mods.ctrl => self.new_alarm(),
             _ => {}
@@ -5486,6 +5523,14 @@ impl AppWindowHandler for CalendarApp {
     }
 
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+        let held = self.bar_is_held();
+        let Some(event) = self.past_bars(event) else {
+            let holds = self.bar_is_held();
+            let ask = PointerAsk { capture: holds && !held, release: held && !holds, chrome: None };
+            self.apply_ask(window, ask);
+            window.set_animating(self.needs_frame(window.is_minimized()));
+            return;
+        };
         match event {
             AppWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods),
             AppWindowEvent::MouseLeave => self.pointer_left(),
@@ -5529,14 +5574,15 @@ impl AppWindowHandler for CalendarApp {
                 y,
                 delta_x,
                 delta_y,
+                travel,
                 mods,
             } => {
                 if delta_x != 0.0 {
-                    self.wheel(x, y, delta_x, true);
+                    self.wheel(x, y, delta_x, travel, true);
                 } else if mods.shift {
-                    self.wheel(x, y, -delta_y, true);
+                    self.wheel(x, y, -delta_y, travel, true);
                 } else {
-                    self.wheel(x, y, delta_y, false);
+                    self.wheel(x, y, delta_y, travel, false);
                 }
             }
             AppWindowEvent::KeyDown { vk, mods } => self.key(vk, mods),
@@ -5889,7 +5935,7 @@ mod tests {
         assert_eq!(app.period, Date::new(2026, 12, 1));
         assert_eq!(app.slide.as_ref().map(|slide| slide.direction), Some(-1.0));
         let grid = center(app.layout.grid);
-        app.wheel(grid.0, grid.1, -1.0, false);
+        app.wheel(grid.0, grid.1, -1.0, Travel::Lines(4.8), false);
         assert_eq!(app.period, Date::new(2027, 1, 1));
         app.key(KEY_T, NO_MODS);
         assert_eq!(
@@ -6012,7 +6058,7 @@ mod tests {
         );
         // The wheel over a date steps it by a day.
         let date = center(card.field(EditorField::EndDate).unwrap());
-        app.wheel(date.0, date.1, 1.0, false);
+        app.wheel(date.0, date.1, 1.0, Travel::Lines(-4.8), false);
         let editor = &app.editor.as_ref().unwrap().editor;
         assert_eq!(editor.end.date, editor.start.date.add_days(1));
 
@@ -6163,7 +6209,7 @@ mod tests {
         );
         // A sideways wheel turns the week back; Up and Down scroll the hours.
         let hours = center(app.layout.timeline.as_ref().unwrap().view);
-        app.wheel(hours.0, hours.1, -1.0, true);
+        app.wheel(hours.0, hours.1, -1.0, Travel::Lines(4.8), true);
         assert_eq!(app.period, Date::new(2026, 12, 13));
         let before = app.scrollers.hours.target();
         app.key(vk::DOWN, NO_MODS);
@@ -7565,19 +7611,19 @@ mod tests {
         }
         app.show_section(Section::WorldClock);
         let max = app.layout.world.as_ref().unwrap().max_scroll;
-        assert!(max > WHEEL_STEP, "{max}");
+        assert!(max > 48.0, "{max}");
         // Over the sidebar the wheel does nothing; over the cities it scrolls them.
-        app.wheel(20.0, 300.0, -1.0, false);
+        app.wheel(20.0, 300.0, -1.0, Travel::Lines(4.8), false);
         assert_eq!(app.scrollers.world.target(), 0.0);
         assert!(!app.scrollers.world.is_animating());
         let area = app.layout.world.as_ref().unwrap().area;
-        app.wheel(area.center_x(), area.center_y(), -1.0, false);
-        assert_eq!(app.scrollers.world.target(), WHEEL_STEP);
+        app.wheel(area.center_x(), area.center_y(), -1.0, Travel::Lines(4.8), false);
+        assert_eq!(app.scrollers.world.target(), 48.0);
         assert_eq!(app.scrollers.world.scrollbar_alpha, 1.0);
         assert!(app.needs_frame(false));
         settle(&mut app);
         assert!(!app.needs_frame(false));
-        assert_eq!(app.scrollers.world.offset(), WHEEL_STEP);
+        assert_eq!(app.scrollers.world.offset(), 48.0);
         assert_eq!(app.scrollers.world.scrollbar_alpha, 0.0);
         app.key(vk::END, NO_MODS);
         assert_eq!(app.scrollers.world.target(), max);
@@ -8505,7 +8551,7 @@ mod tests {
         assert!(max > alarms::ROW_H, "{max}");
 
         // Wheel over the sidebar does not scroll the alarms list.
-        app.wheel(20.0, 200.0, -1.0, false);
+        app.wheel(20.0, 200.0, -1.0, Travel::Lines(4.8), false);
         assert_eq!(app.scrollers.alarms.target(), 0.0);
 
         app.key(vk::PAGE_DOWN, NO_MODS);
@@ -8627,7 +8673,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .list;
-        app.wheel(list.center_x(), list.center_y(), -2.0, false);
+        app.wheel(list.center_x(), list.center_y(), -2.0, Travel::Lines(9.6), false);
         assert!(app.scrollers.picker.target() > 0.0);
         let clear = app
             .layout
@@ -8731,9 +8777,10 @@ mod tests {
         app.show_section(Section::WorldClock);
         assert!(app.fades.is_empty());
         let area = app.layout.world.as_ref().unwrap().area;
-        app.wheel(area.center_x(), area.center_y(), -1.0, false);
-        assert_eq!(app.scrollers.world.offset(), WHEEL_STEP);
-        assert_eq!(app.scrollers.world.target(), WHEEL_STEP);
+        app.wheel(area.center_x(), area.center_y(), -1.0, Travel::Lines(4.8), false);
+        app.step_scrollers(Instant::now());
+        assert_eq!(app.scrollers.world.offset(), 48.0);
+        assert_eq!(app.scrollers.world.target(), 48.0);
 
         // Alarms editor & CityPicker open/close without CardPop.
         app.show_section(Section::Alarms);

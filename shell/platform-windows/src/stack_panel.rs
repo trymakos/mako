@@ -25,8 +25,8 @@ use crate::tracker::ComStaGuard;
 
 use super::{
     AnchorPlacement, ContentDirty, DockTheme, FontRole, GlassBackdropContext,
-    GlassPanelController, GlassTile, PanelAction, PanelCanvas, PanelOutcome, PanelWake, TextAlign,
-    UiRect, copy_text_to_clipboard, menu_item, run_glass_panel,
+    GlassPanelController, GlassTile, LINE, PanelAction, PanelCanvas, PanelOutcome, PanelWake,
+    Scrolled, SmoothScroller, TextAlign, UiRect, copy_text_to_clipboard, menu_item, run_glass_panel,
 };
 
 /// Viscous Liquid Glass open/close spring (`ζ ≈ 0.86`, crisp settle with zero Jell-O bounce).
@@ -154,7 +154,7 @@ pub(crate) struct StackPanel<'a> {
     panel_h_dip: f32,
 
     // Scroll & interaction state.
-    scroll_y: f32,
+    scroll: SmoothScroller,
     hover_pt: Option<(f32, f32)>,
     pressed: Option<StackControl>,
     focused: Option<StackControl>,
@@ -212,7 +212,7 @@ impl<'a> StackPanel<'a> {
             on_view_mode_changed,
             panel_w_dip,
             panel_h_dip,
-            scroll_y: 0.0,
+            scroll: SmoothScroller::new(),
             hover_pt: None,
             pressed: None,
             focused: None,
@@ -319,7 +319,7 @@ impl<'a> StackPanel<'a> {
                 let cell_w = ((area.w - gap * (GRID_COLS - 1) as f32) / GRID_COLS as f32).max(40.0);
                 let cell_h = GRID_CELL_H_DIP * s;
                 let x = area.x + col as f32 * (cell_w + gap);
-                let y = area.y + row as f32 * (cell_h + gap) - self.scroll_y;
+                let y = area.y + row as f32 * (cell_h + gap) - self.scroll.offset();
                 Some(UiRect::new(x, y, cell_w, cell_h))
             }
             EffectiveStackView::List => {
@@ -327,7 +327,7 @@ impl<'a> StackPanel<'a> {
                     return None;
                 }
                 let row_h = LIST_ROW_H_DIP * s;
-                let y = area.y + idx as f32 * row_h - self.scroll_y;
+                let y = area.y + idx as f32 * row_h - self.scroll.offset();
                 Some(UiRect::new(area.x, y, area.w - 6.0 * s, row_h - 2.0 * s))
             }
         }
@@ -361,9 +361,10 @@ impl<'a> StackPanel<'a> {
         (total_h - area.h).max(0.0)
     }
 
-    fn clamp_scroll(&mut self) {
-        let max_s = self.max_scroll_px();
-        self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+    fn bound_scroll(&mut self) {
+        let (end, seen) = (self.max_scroll_px(), self.content_rect_px().h);
+        self.scroll.set_reduced_motion(crate::app_kit::input::system_prefers_reduced_motion());
+        self.scroll.set_bounds(end + seen, seen);
     }
 
     fn ensure_item_visible(&mut self, idx: usize) {
@@ -371,12 +372,9 @@ impl<'a> StackPanel<'a> {
             return;
         };
         let area = self.content_rect_px();
-        if rect.y < area.y {
-            self.scroll_y = (self.scroll_y - (area.y - rect.y)).max(0.0);
-        } else if rect.bottom() > area.bottom() {
-            self.scroll_y += rect.bottom() - area.bottom();
-        }
-        self.clamp_scroll();
+        let top = rect.y - area.y + self.scroll.offset();
+        self.bound_scroll();
+        self.scroll.ensure_visible(top, top + rect.h, area.h);
     }
 
     fn hit_control(&self, lx: f32, ly: f32) -> Option<StackControl> {
@@ -476,8 +474,9 @@ impl<'a> StackPanel<'a> {
         let listing = list_stack_directory(&path, self.stack.sort_by);
         self.exists = listing.exists;
         self.entries = listing.entries;
-        self.scroll_y = restored_scroll;
-        self.clamp_scroll();
+        self.scroll = SmoothScroller::new();
+        self.bound_scroll();
+        self.scroll.jump_to(restored_scroll);
         self.pressed = None;
         self.focused = None;
         self.lens_alpha.set_target(0.0);
@@ -515,8 +514,8 @@ impl<'a> StackPanel<'a> {
             return PanelAction::None;
         }
         self.stack.view_mode = mode;
-        self.scroll_y = 0.0;
-        self.clamp_scroll();
+        self.scroll = SmoothScroller::new();
+        self.bound_scroll();
         self.pressed = None;
         self.lens_initialized = false;
         if let Some(cb) = self.on_view_mode_changed {
@@ -529,7 +528,7 @@ impl<'a> StackPanel<'a> {
     fn activate_control(&mut self, ctrl: StackControl) -> PanelAction {
         match ctrl {
             StackControl::Back => {
-                if let Some(scroll) = self.nav.go_back(self.scroll_y) {
+                if let Some(scroll) = self.nav.go_back(self.scroll.target()) {
                     self.reload_current_folder(scroll);
                     PanelAction::Redraw
                 } else {
@@ -537,7 +536,7 @@ impl<'a> StackPanel<'a> {
                 }
             }
             StackControl::Forward => {
-                if let Some(scroll) = self.nav.go_forward(self.scroll_y) {
+                if let Some(scroll) = self.nav.go_forward(self.scroll.target()) {
                     self.reload_current_folder(scroll);
                     PanelAction::Redraw
                 } else {
@@ -552,7 +551,7 @@ impl<'a> StackPanel<'a> {
                     return PanelAction::None;
                 };
                 if entry.is_dir {
-                    self.nav.navigate_to(entry.path, entry.name, self.scroll_y);
+                    self.nav.navigate_to(entry.path, entry.name, self.scroll.target());
                     self.reload_current_folder(0.0);
                     PanelAction::Redraw
                 } else {
@@ -781,7 +780,7 @@ impl<'a> StackPanel<'a> {
     }
 
     fn draw_scrollbar(&self, c: &mut PanelCanvas<'_>, area: UiRect) {
-        c.draw_overlay_scrollbar(area, self.scroll_y, self.max_scroll_px(), 0.90);
+        c.draw_scroll_bar(area, &self.scroll);
     }
 
     fn draw_gliding_lens(&self, c: &mut PanelCanvas<'_>) {
@@ -1296,24 +1295,15 @@ impl GlassPanelController for StackPanel<'_> {
         }
     }
 
-    fn on_wheel(&mut self, delta_lines: f32) -> bool {
-        let max_s = self.max_scroll_px();
-        if max_s <= 0.5 {
-            return false;
-        }
-        let step = match self.effective_view() {
-            EffectiveStackView::Grid => 34.0 * self.scale,
-            EffectiveStackView::List => 28.0 * self.scale,
-            EffectiveStackView::Fan => return false,
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        self.bound_scroll();
+        let line = match self.effective_view() {
+            EffectiveStackView::Grid => LINE,
+            EffectiveStackView::List => LIST_ROW_H_DIP,
+            EffectiveStackView::Fan => return None,
         };
-        let prev = self.scroll_y;
-        self.scroll_y = (self.scroll_y - delta_lines * step).clamp(0.0, max_s);
-        if (self.scroll_y - prev).abs() > 0.1 {
-            self.update_lens_target();
-            true
-        } else {
-            false
-        }
+        let view = Some(self.content_rect_px());
+        Some(Scrolled { scroller: &mut self.scroll, line, view })
     }
 
     fn on_navigate_history(&mut self, delta: i32) -> PanelAction {
@@ -1462,8 +1452,13 @@ impl GlassPanelController for StackPanel<'_> {
             || !self.lens_w.is_settled()
             || !self.lens_h.is_settled()
             || !self.lens_alpha.is_settled();
+        let seen = (self.scroll.offset(), self.scroll.bar());
+        self.scroll.step(dt);
+        if self.scroll.offset() != seen.0 {
+            self.update_lens_target();
+        }
         self.animate(dt);
-        if lens_was_moving {
+        if lens_was_moving || seen != (self.scroll.offset(), self.scroll.bar()) {
             ContentDirty::Rect(self.content_rect_px())
         } else {
             ContentDirty::None
@@ -1477,6 +1472,7 @@ impl GlassPanelController for StackPanel<'_> {
             || !self.lens_w.is_settled()
             || !self.lens_h.is_settled()
             || !self.lens_alpha.is_settled()
+            || self.scroll.is_animating()
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {

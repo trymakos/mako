@@ -16,6 +16,7 @@ use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens, Typography};
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{Lights, NavState, draw_nav_pill, draw_traffic_lights};
+use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
 use mako_ui::widgets::segmented::{Segment, draw_segmented};
 use mako_ui::widgets::sidebar::draw_sidebar_material;
 use shell_core::i18n::{Language, SpaceStrings, fill, space_strings, ui_strings};
@@ -55,6 +56,8 @@ pub(super) struct SpaceView<'a> {
     pub map_tiles: &'a HashMap<TileKey, IconBitmap>,
     pub map_viewport: &'a MapViewport,
     pub backdrop_luma: Option<f32>,
+    /// How far the page is scrolled, in pixels, and how much its scrollbar is seen.
+    pub scroll: (f32, (f32, bool)),
 }
 
 pub(super) struct Scene {
@@ -158,6 +161,17 @@ impl Scene {
                     );
                 }
             }
+            let (offset, (alpha, wide)) = view.scroll;
+            draw_overlay_scrollbar(
+                &mut content,
+                layout.content_viewport,
+                offset,
+                layout.max_scroll,
+                alpha,
+                wide,
+                &tokens,
+                s,
+            );
         }
     }
 

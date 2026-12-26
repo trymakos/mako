@@ -310,7 +310,6 @@ impl TimersLayout {
         let list = RectF::new(area.x, top, area.width, (area.bottom() - top).max(1.0));
         let stride = ROW_H + ROW_GAP;
         let max_scroll = (timers.len() as f32 * stride - ROW_GAP - list.height).max(0.0);
-        let scroll = scroll.clamp(0.0, max_scroll);
         let rows = timers
             .iter()
             .enumerate()

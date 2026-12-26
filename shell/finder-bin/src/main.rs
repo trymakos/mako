@@ -3842,6 +3842,7 @@ mod windows_finder {
                     y,
                     delta_x,
                     delta_y,
+                    travel,
                     mods,
                 } => {
                     let effects = self.controller.handle_input(UiInput::Wheel {
@@ -3849,6 +3850,7 @@ mod windows_finder {
                         y,
                         delta_x,
                         delta_y,
+                        travel,
                         mods: to_mods(mods),
                     });
                     self.dispatch_effects(window, effects);
@@ -4438,7 +4440,7 @@ mod windows_finder {
                 assert_ne!(seen.after(&controller, 1), seen, "{view_mode:?}");
                 let (x, y) = (controller.layout.content_viewport.center_x(), controller.layout.content_viewport.bottom() - 40.0);
                 for _ in 0..6 {
-                    controller.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -3.0, mods: Modifiers::default() });
+                    controller.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -3.0, travel: finder_ui::scroll::Travel::Lines(9.0), mods: Modifiers::default() });
                     controller.step_animations(1.0 / 60.0);
                     seen = seen.after(&controller, 1);
                 }

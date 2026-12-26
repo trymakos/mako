@@ -362,14 +362,14 @@ impl Scene {
                 self.draw_timer_row(&mut clipped, row, view, palette, s);
             }
         }
-        if timers.max_scroll > 0.5 && view.scroll.timers_alpha > 0.01 {
+        if timers.max_scroll > 0.5 && view.scroll.timers_bar.0 > 0.01 {
             draw_overlay_scrollbar(
                 canvas,
                 timers.area,
                 view.scroll.timers * s,
                 timers.max_scroll * s,
-                view.scroll.timers_alpha,
-                false,
+                view.scroll.timers_bar.0,
+                view.scroll.timers_bar.1,
                 palette,
                 s,
             );
@@ -692,14 +692,14 @@ impl Scene {
                 line,
             );
         }
-        if page.max_scroll > 0.5 && view.scroll.laps_alpha > 0.01 {
+        if page.max_scroll > 0.5 && view.scroll.laps_bar.0 > 0.01 {
             draw_overlay_scrollbar(
                 &mut list,
                 page.laps,
                 view.scroll.laps * s,
                 page.max_scroll * s,
-                view.scroll.laps_alpha,
-                false,
+                view.scroll.laps_bar.0,
+                view.scroll.laps_bar.1,
                 palette,
                 s,
             );
@@ -739,14 +739,14 @@ impl Scene {
                     self.draw_city_row(&mut clipped, row, city, now, view, palette, s);
                 }
             }
-            if world.max_scroll > 0.5 && view.scroll.world_alpha > 0.01 {
+            if world.max_scroll > 0.5 && view.scroll.world_bar.0 > 0.01 {
                 draw_overlay_scrollbar(
                     canvas,
                     world.area,
                     view.scroll.world * s,
                     world.max_scroll * s,
-                    view.scroll.world_alpha,
-                    false,
+                    view.scroll.world_bar.0,
+                    view.scroll.world_bar.1,
                     palette,
                     s,
                 );
@@ -1020,14 +1020,14 @@ impl Scene {
                 );
             }
         }
-        if card.max_scroll > 0.5 && view.scroll.picker_alpha > 0.01 {
+        if card.max_scroll > 0.5 && view.scroll.picker_bar.0 > 0.01 {
             draw_overlay_scrollbar(
                 &mut list,
                 card.list,
                 picker.scroll * s,
                 card.max_scroll * s,
-                view.scroll.picker_alpha,
-                false,
+                view.scroll.picker_bar.0,
+                view.scroll.picker_bar.1,
                 palette,
                 s,
             );

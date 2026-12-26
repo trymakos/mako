@@ -1006,7 +1006,7 @@ use super::tray::*;
         // End jumps to last item and scrolls; stepping animation settles to 0% idle.
         assert!(matches!(panel.on_key(VK_END.0), PanelAction::Redraw));
         assert_eq!(panel.focused, Some(9));
-        assert!(panel.scroll_target > 0.0);
+        assert!(panel.scroll.target() > 0.0);
         for _ in 0..120 {
             panel.animate(1.0 / 60.0);
         }
@@ -2048,10 +2048,12 @@ use super::tray::*;
         let mut panel = ForceQuitPanel {
             apps,
             selected: 0,
-            scroll_offset: 0,
+            scroll: SmoothScroller::new(),
             focus: ForceQuitFocus::List,
             pressed: None,
             lang: Language::EnUs,
+            scale: 1.0,
+            list_box: zero,
             row_rects: Vec::new(),
             quit_btn: zero,
             cancel_btn: zero,
@@ -2065,14 +2067,20 @@ use super::tray::*;
         // End jumps to the 10th app and scrolls the viewport so it is rendered.
         assert!(matches!(panel.on_key(VK_END.0), PanelAction::Redraw));
         assert_eq!(panel.selected, 9);
-        assert_eq!(panel.scroll_offset, 4);
+        while panel.is_animating() {
+            panel.animate(1.0 / 60.0);
+        }
+        assert_eq!(panel.scroll.offset(), 4.0 * FORCE_QUIT_ROW);
         let (scrolled, _) = drawn_with_pointer(&mut panel, None);
         assert!(scrolled != initial);
         assert_eq!(panel.row_rects.last().unwrap().0, 9);
 
-        // Wheel up scrolls back by one row.
-        assert!(panel.on_wheel(1.0));
-        assert_eq!(panel.scroll_offset, 3);
+        // A line of the wheel is a row.
+        turn_wheel(&mut panel, 1.0, Travel::Lines(-1.0), 1.0);
+        while panel.scroll.is_moving() {
+            panel.animate(1.0 / 60.0);
+        }
+        assert_eq!(panel.scroll.offset(), 3.0 * FORCE_QUIT_ROW);
 
         // Tab cycles List -> Cancel; Enter on Cancel closes cleanly without terminating.
         assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
@@ -2104,7 +2112,7 @@ use super::tray::*;
         let (_, _, pin_btn, menu_btn) = panel.row_rects[0];
         assert!(hot.iter().any(|r| r.contains(pin_btn.cx(), pin_btn.cy())));
         assert!(hot.iter().any(|r| r.contains(menu_btn.cx(), menu_btn.cy())));
-        assert!(panel.max_scroll_px(1.0) > 0.5);
+        assert!(panel.scroll.max_offset > 0.5);
     }
 
     #[test]

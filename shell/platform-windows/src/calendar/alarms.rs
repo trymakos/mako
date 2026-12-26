@@ -474,7 +474,6 @@ impl AlarmsLayout {
         let list_x = area.x + ((area.width - list_w) * 0.5).round();
         let stride = ROW_H + ROW_GAP;
         let max_scroll = (alarms.len() as f32 * stride - ROW_GAP - area.height).max(0.0);
-        let scroll = scroll.clamp(0.0, max_scroll);
         let rows = alarms
             .iter()
             .enumerate()

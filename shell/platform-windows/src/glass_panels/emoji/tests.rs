@@ -37,6 +37,13 @@ fn panel(recent: &[&str]) -> EmojiPanel<'static> {
     panel_in(Language::EnUs, recent, None, NOBODY)
 }
 
+/// Turns the wheel, down by `lines`.
+fn wheel(panel: &mut EmojiPanel<'_>, lines: f32) {
+    let scale = panel.scale;
+    turn_wheel(panel, -lines, Travel::Lines(lines), scale);
+    panel.animate_dirty(FRAME);
+}
+
 fn typed(panel: &mut EmojiPanel<'_>, text: &str) {
     for ch in text.chars() {
         assert!(panel.on_char(ch), "{ch:?} of {text:?}");
@@ -79,11 +86,11 @@ fn it_opens_at_the_faces_and_then_where_it_was_left() {
         "as on macOS"
     );
     // The recent ones are over them, further apart.
-    first.on_wheel(1000.0);
+    wheel(&mut first, -3_400.0);
     assert_eq!(middle(first.cell(0).unwrap()), (36.0, 84.0));
     // A little under the start of the food, with one recent more by then.
     first.go_to(Kind::Group(EmojiGroup::ALL[2]));
-    first.on_wheel(-2.0);
+    wheel(&mut first, 6.8);
     let left = first.left().unwrap();
     assert_eq!(
         left,
@@ -136,7 +143,7 @@ fn what_the_font_turns_out_to_lack_is_no_longer_listed() {
 #[test]
 fn the_arrows_go_through_every_group_and_back_to_the_field() {
     let mut panel = panel(&["\u{1F600}", "\u{1F680}"]);
-    panel.on_wheel(1000.0);
+    wheel(&mut panel, -3_400.0);
     panel.on_key(VK_RIGHT.0);
     assert_eq!(panel.active, None, "the field's, until one goes down");
     panel.on_key(VK_DOWN.0);
@@ -160,13 +167,14 @@ fn the_arrows_go_through_every_group_and_back_to_the_field() {
         Some(last)
     );
     panel.show_active();
+    panel.animate_dirty(FRAME);
     let r = panel.cell(panel.active.unwrap()).unwrap();
     assert!(
         r.y >= CELLS[0] && r.bottom() <= CELLS[1],
         "the last row is in view: {r:?}"
     );
     panel.on_key(VK_HOME.0);
-    assert_eq!((panel.active, panel.scroll.target), (Some(0), 0.0));
+    assert_eq!((panel.active, panel.scroll.target()), (Some(0), 0.0));
     panel.on_key(VK_UP.0);
     assert_eq!(panel.active, None, "from the first row, the field");
     panel.on_key(VK_NEXT.0);
@@ -235,6 +243,7 @@ fn each_button_goes_to_its_group_and_chooses_its_first() {
         for i in (1..9).rev() {
             let at = middle(panel.button_rect(i));
             click(&mut panel, at);
+            panel.animate_dirty(FRAME);
             assert_eq!(panel.button_now(), Some(i));
             let r = panel.cell(panel.active.unwrap()).unwrap();
             assert_eq!(middle(r), (36.0, 77.0), "{i}");
@@ -242,11 +251,11 @@ fn each_button_goes_to_its_group_and_chooses_its_first() {
         let at = middle(panel.button_rect(0));
         click(&mut panel, at);
         assert_eq!(
-            (panel.scroll.target, panel.active),
+            (panel.scroll.target(), panel.active),
             (0.0, recent.first().map(|_| 0))
         );
         // The wheel lights them up too.
-        panel.on_wheel(-10_000.0);
+        wheel(&mut panel, 34_000.0);
         assert_eq!(panel.button_now(), Some(8));
         let last = panel.cell(panel.cells.len() - 1).unwrap();
         assert!((last.bottom() - REST).abs() <= 1.0);
@@ -269,6 +278,7 @@ fn the_second_page_has_the_characters_and_a_way_back() {
     for i in (1..6).rev() {
         let at = middle(panel.button_rect(i));
         click(&mut panel, at);
+        panel.animate_dirty(FRAME);
         assert_eq!(panel.button_now(), Some(i));
     }
     assert_eq!(
@@ -316,7 +326,7 @@ fn a_click_inserts_one_and_only_where_it_was_pressed() {
 #[test]
 fn one_held_shows_its_skins_and_keeps_the_one_chosen() {
     let mut panel = panel(&["\u{1F44D}"]);
-    panel.on_wheel(1000.0);
+    wheel(&mut panel, -3_400.0);
     let thumb = middle(panel.cell(0).unwrap());
     panel.on_click(thumb.0, thumb.1);
     assert_eq!(panel.alarm(), Some(HOLD_MS));
@@ -445,15 +455,15 @@ fn the_scroll_bar_pages_and_drags_and_the_wheel_comes_to_rest() {
     let mut panel = panel(&[]);
     let x = TRACK[0] + 5.0;
     click(&mut panel, (x, 380.0));
-    assert!((panel.scroll.target - 341.0).abs() < 1.0, "a page down");
+    assert!((panel.scroll.target() - 341.0).abs() < 1.0, "a page down");
     let thumb = panel.thumb().unwrap();
     assert_eq!(thumb.h, THUMB, "never too small to take hold of");
     panel.on_click(x, thumb.cy());
     assert_eq!(panel.pressed, Some(Spot::Thumb));
     assert!(panel.on_drag(x, 500.0));
-    assert_eq!(panel.scroll.value, panel.scroll_end());
+    assert_eq!(panel.scroll.offset(), panel.scroll_end());
     panel.on_release(x, 500.0);
-    panel.scroll.target = 0.0;
+    panel.scroll.scroll_to(0.0);
     let mut frames = 0;
     while panel.is_animating() {
         panel.animate_dirty(FRAME);
@@ -610,10 +620,10 @@ fn whatever_moves_comes_to_rest() {
     assert!(panel.loose_part().is_none());
     panel.on_key(VK_ESCAPE.0);
     frames_to_rest(&mut panel);
-    // The wheel past the end pulls the page along a little.
-    panel.on_wheel(1000.0);
+    // Fingers past the end pull the page along a little.
+    wheel(&mut panel, -3_400.0);
     frames_to_rest(&mut panel);
-    panel.on_wheel(3.0);
+    turn_wheel(&mut panel, 3.0, Travel::Dips(-300.0), 1.0);
     let mut most = 0.0f32;
     while panel.is_animating() {
         panel.animate_dirty(FRAME);
@@ -854,10 +864,9 @@ fn emoji_scroll_times() {
             for frame in 0..360 {
                 let start = Instant::now();
                 if frame % 7 == 0 {
-                    panel.scroll.target =
-                        (panel.scroll.target + 3.0 * WHEEL_LINE * scale).min(panel.scroll_end());
+                    turn_wheel(&mut panel, -3.0, Travel::Lines(10.2), scale);
                 }
-                panel.scroll.step(1.0 / 120.0, 420.0, 1.0);
+                panel.scroll.step(1.0 / 120.0);
                 buf.fill(0);
                 draw_panel_offscreen(&mut panel, &mut buf, (w, h), (0.0, 0.0), scale, true, None);
                 times.push(start.elapsed().as_secs_f32() * 1000.0);
@@ -945,7 +954,7 @@ fn emoji_picker_snapshot() {
             .iter()
             .position(|cell| cell.at == Some(at))
             .unwrap();
-        panel.scroll_at(panel.cell(cell).unwrap().cy() + panel.scroll.value - 300.0 * panel.scale);
+        panel.scroll_at(panel.cell(cell).unwrap().cy() + panel.scroll.offset() - 300.0 * panel.scale);
         cell
     };
     let states: [(&str, Language, Set); 8] = [

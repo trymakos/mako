@@ -76,7 +76,6 @@ impl StopwatchLayout {
         let laps = RectF::new(x, laps_top, width, (area.bottom() - laps_top).max(1.0));
         let count = marked + usize::from(current);
         let max_scroll = (count as f32 * LAP_H - laps.height).max(0.0);
-        let scroll = scroll.clamp(0.0, max_scroll);
         let rows = (0..count)
             .map(|index| LapRow {
                 number: count - index,
@@ -196,7 +195,7 @@ mod tests {
                 live.y == layout.readout.y && live.bottom() >= layout.rows[0].rect.bottom() - 1.0
             );
             // Scrolled to its end, the first lap is at the bottom of the list.
-            let end = StopwatchLayout::new(area, 12, true, f32::MAX, scale);
+            let end = StopwatchLayout::new(area, 12, true, layout.max_scroll, scale);
             assert!((end.rows[12].rect.bottom() - end.laps.bottom()).abs() <= 1.0);
             assert_eq!(
                 end.live_rect(),

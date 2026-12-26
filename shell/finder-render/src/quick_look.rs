@@ -18,7 +18,7 @@ pub const PREVIEW_READ_LIMIT: usize = 256 * 1024;
 /// Maximum number of lines kept for a text preview.
 pub const PREVIEW_MAX_LINES: usize = 4_000;
 /// Line height in DIPs used by both Finder and Desktop Quick Look text previews.
-pub const PREVIEW_LINE_HEIGHT_DIP: f32 = 17.5;
+pub use finder_ui::scroll::{PREVIEW_LINE_HEIGHT_DIP, text_preview_content_height};
 
 /// Fits a bitmap inside `room` preserving aspect ratio, centered, and never upscaling past 1:1.
 pub fn fit_bitmap_in_rect(picture: &IconBitmap, room: RectF) -> RectF {
@@ -31,14 +31,6 @@ pub fn fit_bitmap_in_rect(picture: &IconBitmap, room: RectF) -> RectF {
         w,
         h,
     )
-}
-
-/// Total scrollable height (in physical pixels) of a text preview with `line_count` lines.
-pub fn text_preview_content_height(line_count: usize, truncated: bool, s: f32) -> f32 {
-    let line_h = (PREVIEW_LINE_HEIGHT_DIP * s).round();
-    let pad = (16.0 * s).round();
-    let extra = if truncated { (24.0 * s).round() } else { 0.0 };
-    (line_count as f32) * line_h + pad + extra
 }
 
 /// Paints an image or PDF page centered inside `room` with optional white paper backdrop for PDFs.
@@ -86,7 +78,7 @@ pub fn draw_text_preview(
     extension: &str,
     truncated: bool,
     scroll_y: f32,
-    scrollbar_alpha: f32,
+    scrollbar: (f32, bool),
     tokens: &ThemeTokens,
     s: f32,
 ) {
@@ -176,8 +168,8 @@ pub fn draw_text_preview(
         viewport,
         scroll_y,
         max_scroll,
-        scrollbar_alpha,
-        false,
+        scrollbar.0,
+        scrollbar.1,
         tokens,
         s,
     );

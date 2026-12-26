@@ -12,8 +12,7 @@ pub(super) struct TrayPanel<'a> {
     pub(super) lang: Language,
     pub(super) scale: f32,
     pub(super) focused: Option<usize>,
-    pub(super) scroll_y: f32,
-    pub(super) scroll_target: f32,
+    pub(super) scroll: SmoothScroller,
     /// Animated highlight pill position & visibility (spring-driven, settles to 0% idle).
     pub(super) pill_y: f32,
     pub(super) pill_vel: f32,
@@ -49,8 +48,7 @@ impl<'a> TrayPanel<'a> {
             lang,
             scale: scale.clamp(1.0, 2.5),
             focused: None,
-            scroll_y: 0.0,
-            scroll_target: 0.0,
+            scroll: SmoothScroller::new(),
             pill_y: 0.0,
             pill_vel: 0.0,
             pill_alpha: 0.0,
@@ -78,14 +76,10 @@ impl<'a> TrayPanel<'a> {
         self.items.len() as f32 * Self::ROW_H_DIP * s + 8.0 * s
     }
 
-    pub(super) fn max_scroll_px(&self, s: f32) -> f32 {
-        (self.content_height_px(s) - self.list_height_dip() * s).max(0.0)
-    }
-
-    pub(super) fn clamp_scroll(&mut self) {
-        let max_s = self.max_scroll_px(self.scale);
-        self.scroll_target = self.scroll_target.clamp(0.0, max_s);
-        self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+    pub(super) fn bound_scroll(&mut self) {
+        let (all, seen) = (self.content_height_px(self.scale), self.list_height_dip() * self.scale);
+        self.scroll.set_reduced_motion(crate::app_kit::input::system_prefers_reduced_motion());
+        self.scroll.set_bounds(all, seen);
     }
 
     pub(super) fn ensure_focused_visible(&mut self) {
@@ -95,14 +89,8 @@ impl<'a> TrayPanel<'a> {
         let s = self.scale;
         let row_h = Self::ROW_H_DIP * s;
         let top = idx as f32 * row_h;
-        let bot = top + row_h;
-        let view_h = (self.list_height_dip() - 8.0) * s;
-        if top < self.scroll_target {
-            self.scroll_target = top;
-        } else if bot > self.scroll_target + view_h {
-            self.scroll_target = (bot - view_h).max(0.0);
-        }
-        self.clamp_scroll();
+        self.bound_scroll();
+        self.scroll.ensure_visible(top, top + row_h, (self.list_height_dip() - 8.0) * s);
     }
 
     pub(super) fn toggle_pin_at(&mut self, idx: usize) {
@@ -141,7 +129,7 @@ impl<'a> TrayPanel<'a> {
         {
             self.focused = self.items.len().checked_sub(1);
         }
-        self.clamp_scroll();
+        self.bound_scroll();
         if let Some(cb) = self.on_pins_changed {
             cb(&self.pinned_keys, &self.items);
         }
@@ -222,13 +210,12 @@ impl GlassPanelController for TrayPanel<'_> {
 
     fn animate(&mut self, dt: f32) {
         let dt = dt.clamp(0.001, 0.05);
-        // Smooth scroll spring
-        let diff = self.scroll_target - self.scroll_y;
-        if diff.abs() > 0.25 {
-            self.scroll_y += diff * (1.0 - (-18.0 * dt).exp());
-        } else {
-            self.scroll_y = self.scroll_target;
-        }
+        // The pill goes along with its row.
+        let before = self.scroll.offset();
+        self.scroll.step(dt);
+        let shift = before - self.scroll.offset();
+        self.pill_target_y += shift;
+        self.pill_y += shift;
         // Hover pill Y + opacity springs (viscous Liquid Glass settling)
         let target_a = if self.pill_visible { 1.0 } else { 0.0 };
         spring_substep(
@@ -259,7 +246,7 @@ impl GlassPanelController for TrayPanel<'_> {
 
     fn is_animating(&self) -> bool {
         let target_a = if self.pill_visible { 1.0 } else { 0.0 };
-        (self.scroll_target - self.scroll_y).abs() > 0.25
+        self.scroll.is_animating()
             || (self.pill_y - self.pill_target_y).abs() > 0.2
             || self.pill_vel.abs() > 1.5
             || (self.pill_alpha - target_a).abs() > 0.01
@@ -341,12 +328,12 @@ impl GlassPanelController for TrayPanel<'_> {
                 0.85,
             );
         } else {
-            let max_scroll = self.max_scroll_px(s);
-            let has_scroll = max_scroll > 0.5;
+            self.bound_scroll();
+            let has_scroll = self.scroll.max_offset > 0.5;
             let row_h = Self::ROW_H_DIP * s;
             let row_x = pad - 2.0 * s;
             let row_w = w - row_x * 2.0 - if has_scroll { 7.0 * s } else { 0.0 };
-            let scroll = self.scroll_y;
+            let scroll = self.scroll.offset();
             let pill_a = self.pill_alpha.clamp(0.0, 1.0);
             let pill_y = self.pill_y;
             let focused = self.focused;
@@ -481,9 +468,7 @@ impl GlassPanelController for TrayPanel<'_> {
                     Self::draw_dots_glyph(c, menu_btn, if menu_hov { text } else { muted }, 0.84);
                 }
             });
-            if has_scroll {
-                c.draw_overlay_scrollbar(viewport, scroll, max_scroll, 0.92);
-            }
+            c.draw_scroll_bar(viewport, &self.scroll);
             self.row_rects = rects_out;
         }
 
@@ -553,23 +538,10 @@ impl GlassPanelController for TrayPanel<'_> {
         PanelAction::None
     }
 
-    fn on_wheel(&mut self, delta_lines: f32) -> bool {
-        let max_s = self.max_scroll_px(self.scale);
-        if max_s <= 0.5 {
-            return false;
-        }
-        let prev = self.scroll_target;
-        self.scroll_target = (self.scroll_target
-            - delta_lines * Self::ROW_H_DIP * self.scale * 0.55)
-            .clamp(0.0, max_s);
-        let shift = prev - self.scroll_target;
-        if shift.abs() > 0.25 {
-            self.pill_target_y += shift;
-            self.pill_y += shift;
-            true
-        } else {
-            false
-        }
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        self.bound_scroll();
+        let view = Some(self.list_viewport);
+        Some(Scrolled { scroller: &mut self.scroll, line: Self::ROW_H_DIP, view })
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {

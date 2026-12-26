@@ -144,8 +144,6 @@ pub(super) struct Moves {
     /// The tones' capsule, and which it is or was.
     pub(super) tones: Spring,
     pub(super) tones_of: Option<Tones>,
-    /// How far past its end the wheel has pulled the page, in pixels.
-    pub(super) past: Spring,
     lifts: Vec<Lift>,
     /// The cells whose picture has just come, and for how long.
     pops: Vec<(usize, f32)>,
@@ -179,7 +177,6 @@ impl Moves {
             name: Spring::at(0.0),
             tones: Spring::at(0.0),
             tones_of: None,
-            past: Spring::at(0.0),
             lifts: Vec::new(),
             pops: Vec::new(),
             stayed: Vec::new(),
@@ -225,20 +222,11 @@ impl Moves {
         self.lifts.retain(|lift| matches!(lift.of, Spot::Button(_)));
         self.tones = Spring::at(0.0);
         self.tones_of = None;
-        self.past = Spring::at(0.0);
     }
 
     pub(super) fn pop(&mut self, cell: usize) {
         if !self.calm {
             self.pops.push((cell, 0.0));
-        }
-    }
-
-    /// The wheel pulls `by` pixels past the end of the page.
-    pub(super) fn pull(&mut self, by: f32, scale: f32) {
-        if !self.calm {
-            let most = 1700.0 * scale;
-            self.past.velocity = (self.past.velocity - by * 6.5).clamp(-most, most);
         }
     }
 
@@ -352,7 +340,6 @@ impl Moves {
             &self.thumb,
             &self.name,
             &self.tones,
-            &self.past,
         ];
         self.opening.is_some()
             || self.ripple.is_some()
@@ -390,8 +377,7 @@ impl Moves {
             step.all |= spring.is_moving();
             spring.step(dt, stiffness, damping);
         }
-        step.all |= self.past.is_moving() || self.tab.is_moving();
-        step_px(&mut self.past, dt, 300.0, 1.0);
+        step.all |= self.tab.is_moving();
         self.tab.step(dt);
         step.pill = self.pill.is_moving();
         self.pill.step(dt);

@@ -13,6 +13,9 @@ use shell_ui::RectF;
 
 use crate::repaint::{Slide, overlap};
 
+/// How tall a row of the sidebar is, in DIPs: as tall as macOS has it.
+pub const SIDEBAR_ROW: f32 = 32.0;
+
 /// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
 #[inline]
 pub fn visible_index_range(
@@ -558,8 +561,8 @@ impl FinderLayout {
         let sidebar_scroll = sidebar_scroll.round();
         let mut cursor_y = sidebar_scroll_viewport.y - sidebar_scroll;
         let mut sidebar_sections = Vec::with_capacity(model.sidebar_sections.len());
-        // Rows and titles are as tall as macOS has them: 32, and the title low in its own.
-        let item_h = (32.0 * s).round();
+        // Titles have a row of their own, and are low in it.
+        let item_h = (SIDEBAR_ROW * s).round();
         let header_h = (17.0 * s).round();
         let item_pad_x = (10.0 * s).round();
 
@@ -1012,10 +1015,10 @@ impl FinderLayout {
 
         // Overlay vertical scrollbar for List / Icon views (thumb geometry shared with mako-ui drawing)
         let scrollbar_track = RectF::new(
-            content_viewport.right() - (9.0 * s).round(),
-            content_viewport.y + (4.0 * s).round(),
-            (9.0 * s).round(),
-            (content_viewport.height - 8.0 * s).max(12.0),
+            content_viewport.right() - (14.0 * s).round(),
+            content_viewport.y,
+            (14.0 * s).round(),
+            content_viewport.height,
         );
 
         // 7. Quick Look Floating Glass Modal

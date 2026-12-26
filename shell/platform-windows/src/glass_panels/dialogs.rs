@@ -612,13 +612,18 @@ pub(super) enum ForceQuitButton {
     Quit,
 }
 
+/// How far apart the rows are, in DIPs.
+pub(super) const FORCE_QUIT_ROW: f32 = 33.0;
+
 pub(super) struct ForceQuitPanel {
     pub(super) apps: Vec<ForceQuitAppEntry>,
     pub(super) selected: usize,
-    pub(super) scroll_offset: usize,
+    pub(super) scroll: SmoothScroller,
     pub(super) focus: ForceQuitFocus,
     pub(super) pressed: Option<ForceQuitButton>,
     pub(super) lang: Language,
+    pub(super) scale: f32,
+    pub(super) list_box: UiRect,
     pub(super) row_rects: Vec<(usize, UiRect)>,
     pub(super) quit_btn: UiRect,
     pub(super) cancel_btn: UiRect,
@@ -657,12 +662,13 @@ impl GlassPanelController for ForceQuitPanel {
         );
 
         let list_box = UiRect::new(pad, pad + 50.0 * s, inner_w, 206.0 * s);
+        (self.scale, self.list_box) = (s, list_box);
         c.draw_card(list_box, 12.0 * s, false);
         if self.focus == ForceQuitFocus::List {
             c.draw_focus_ring(list_box, 12.0 * s);
         }
 
-        self.clamp_scroll();
+        self.bound_scroll();
         self.row_rects.clear();
         if self.apps.is_empty() {
             c.draw_text(
@@ -676,11 +682,15 @@ impl GlassPanelController for ForceQuitPanel {
         } else {
             let has_scroll = self.apps.len() > FORCE_QUIT_VISIBLE_ROWS;
             let right_pad = if has_scroll { 18.0 * s } else { 12.0 * s };
-            let start = self.scroll_offset;
-            let end = (start + FORCE_QUIT_VISIBLE_ROWS).min(self.apps.len());
-            let mut y = list_box.y + 6.0 * s;
-            for idx in start..end {
+            let (row_step, scrolled) = (FORCE_QUIT_ROW * s, self.scroll.offset());
+            let start = (scrolled / row_step).max(0.0) as usize;
+            // Whole rows end where the box does; one on its way is cut there.
+            let end = ((scrolled + FORCE_QUIT_VISIBLE_ROWS as f32 * row_step) / row_step - 0.01).ceil();
+            let end = (end.max(0.0) as usize).min(self.apps.len());
+            let seen = UiRect::new(list_box.x, list_box.y + s, list_box.w, list_box.h - 2.0 * s);
+            c.clipped(seen, |c| for idx in start..end {
                 let app = &self.apps[idx];
+                let y = list_box.y + 6.0 * s + idx as f32 * row_step - scrolled;
                 let r = UiRect::new(list_box.x + 6.0 * s, y, list_box.w - right_pad, 31.0 * s);
                 self.row_rects.push((idx, r));
                 let is_sel = idx == self.selected;
@@ -716,19 +726,8 @@ impl GlassPanelController for ForceQuitPanel {
                     sub,
                     0.88,
                 );
-                y += 33.0 * s;
-            }
-            if has_scroll {
-                let row_step = 33.0 * s;
-                let max_scroll =
-                    (self.apps.len() - FORCE_QUIT_VISIBLE_ROWS) as f32 * row_step;
-                c.draw_overlay_scrollbar(
-                    list_box,
-                    self.scroll_offset as f32 * row_step,
-                    max_scroll,
-                    0.95,
-                );
-            }
+            });
+            c.draw_scroll_bar(list_box, &self.scroll);
         }
 
         let btn_y = 340.0 * s - 50.0 * s;
@@ -815,19 +814,18 @@ impl GlassPanelController for ForceQuitPanel {
         }
     }
 
-    fn on_wheel(&mut self, delta_lines: f32) -> bool {
-        let max_off = self.max_scroll_offset();
-        if max_off == 0 {
-            return false;
-        }
-        let step = if delta_lines > 0.0 { -1isize } else { 1isize };
-        let next = (self.scroll_offset as isize + step).clamp(0, max_off as isize) as usize;
-        if next != self.scroll_offset {
-            self.scroll_offset = next;
-            true
-        } else {
-            false
-        }
+    fn scrolled(&mut self) -> Option<Scrolled<'_>> {
+        self.bound_scroll();
+        let view = Some(self.list_box);
+        Some(Scrolled { scroller: &mut self.scroll, line: FORCE_QUIT_ROW, view })
+    }
+
+    fn animate(&mut self, dt: f32) {
+        self.scroll.step(dt);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.scroll.is_animating()
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
@@ -895,21 +893,17 @@ impl GlassPanelController for ForceQuitPanel {
 }
 
 impl ForceQuitPanel {
-    pub(super) fn max_scroll_offset(&self) -> usize {
-        self.apps.len().saturating_sub(FORCE_QUIT_VISIBLE_ROWS)
-    }
-
-    pub(super) fn clamp_scroll(&mut self) {
-        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
+    pub(super) fn bound_scroll(&mut self) {
+        let row = FORCE_QUIT_ROW * self.scale;
+        self.scroll.set_reduced_motion(crate::app_kit::input::system_prefers_reduced_motion());
+        self.scroll.set_bounds(self.apps.len() as f32 * row, FORCE_QUIT_VISIBLE_ROWS as f32 * row);
     }
 
     pub(super) fn ensure_selected_visible(&mut self) {
-        if self.selected < self.scroll_offset {
-            self.scroll_offset = self.selected;
-        } else if self.selected >= self.scroll_offset + FORCE_QUIT_VISIBLE_ROWS {
-            self.scroll_offset = self.selected + 1 - FORCE_QUIT_VISIBLE_ROWS;
-        }
-        self.clamp_scroll();
+        self.bound_scroll();
+        let row = FORCE_QUIT_ROW * self.scale;
+        let top = self.selected as f32 * row;
+        self.scroll.ensure_visible(top, top + row, FORCE_QUIT_VISIBLE_ROWS as f32 * row);
     }
 
     pub(super) fn force_quit_selected(&mut self) -> PanelAction {
@@ -920,7 +914,7 @@ impl ForceQuitPanel {
             if self.selected >= self.apps.len() && !self.apps.is_empty() {
                 self.selected = self.apps.len() - 1;
             }
-            self.clamp_scroll();
+            self.bound_scroll();
             return PanelAction::Redraw;
         }
         PanelAction::None
@@ -939,10 +933,12 @@ pub fn show_force_quit_dialog(
     let mut panel = ForceQuitPanel {
         apps,
         selected: 0,
-        scroll_offset: 0,
+        scroll: SmoothScroller::new(),
         focus: ForceQuitFocus::List,
         pressed: None,
         lang,
+        scale: dpi_scale,
+        list_box: zero,
         row_rects: Vec::new(),
         quit_btn: zero,
         cancel_btn: zero,

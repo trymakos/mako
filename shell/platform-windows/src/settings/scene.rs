@@ -92,7 +92,7 @@ pub(super) struct View {
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
     /// Overlay scrollbar visibility (`0.0` hidden at idle .. `1.0` active during scroll).
-    pub scrollbar_alpha: f32,
+    pub scrollbar: (f32, bool),
     /// Liquid Glass button & preset hover/press spring physics.
     pub buttons: ButtonPhysics<Control>,
     /// Liquid Glass gliding pill snapshot for the Appearance glass presets segmented control.
@@ -821,14 +821,14 @@ impl Scene {
             self.draw_link_row(&mut content, row, view, palette, s);
         }
 
-        if layout.max_scroll > 0.0 && view.scrollbar_alpha > 0.01 {
+        if layout.max_scroll > 0.0 && view.scrollbar.0 > 0.01 {
             draw_overlay_scrollbar(
                 &mut content,
                 layout.viewport,
                 layout.scroll * s,
                 layout.max_scroll * s,
-                view.scrollbar_alpha,
-                false,
+                view.scrollbar.0,
+                view.scrollbar.1,
                 palette,
                 s,
             );

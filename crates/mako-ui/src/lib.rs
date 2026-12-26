@@ -5,6 +5,7 @@
 //! - Geometry & pixel-snapping helpers (`geom`)
 //! - Premultiplied/straight color math & adaptive veils (`color`)
 //! - Unified damped springs with deterministic 0%-idle settling (`motion`)
+//! - Scrolling as macOS has it: the wheel, pages, the ends and the scrollbar (`scroll`)
 //! - Canonical SDF primitives & bounded glyph mask cache (`sdf`)
 //! - Clipped premultiplied-BGRA CPU `Canvas` with gradients, shadows & focus rings (`canvas`)
 //! - Cached TrueType `TextEngine` (`text`) and 5x7 fallback (`bitmap_font`)
@@ -23,6 +24,7 @@ pub mod icons;
 pub mod line_icons;
 pub mod menu_icons;
 pub mod motion;
+pub mod scroll;
 pub mod sdf;
 pub mod text;
 pub mod tokens;
@@ -40,8 +42,9 @@ pub use glass_surface::{
 };
 pub use icons::{SymbolAtlas, ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 pub use motion::{
-    DampedSpring, MotionPreference, SmoothScroller, SpringSpec, spring_step, spring_substep,
+    DampedSpring, MotionPreference, SpringSpec, spring_step, spring_substep,
 };
+pub use scroll::{SmoothScroller, Travel, WheelPace};
 pub use sdf::GlyphCache;
 pub use text::{FontFace, TextEngine, letter_curve};
 pub use tokens::{CornerRadius, ThemeTokens, ToolbarTokens, Typography};

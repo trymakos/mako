@@ -269,7 +269,8 @@ pub enum QuickLookContent {
 pub struct QuickLookState {
     pub entry: FileEntry,
     pub content: QuickLookContent,
-    pub scroll_y: f32,
+    /// Where a text is at.
+    pub scroll: mako_ui::motion::SmoothScroller,
 }
 
 /// Clickable breadcrumb segment shown in the Finder Path Bar.

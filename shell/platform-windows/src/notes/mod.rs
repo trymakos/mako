@@ -33,7 +33,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget};
-use mako_ui::motion::{DampedSpring, MotionPreference, SmoothScroller, SpringSpec};
+use mako_ui::motion::{DampedSpring, MotionPreference, SpringSpec};
+use mako_ui::scroll::{LINE, SmoothScroller};
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState};
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
@@ -56,6 +57,7 @@ use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, RectF};
 
 use crate::app_menus::Actions;
+use crate::wheel::past_bar;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::damage::Damage;
 use crate::app_kit::input::{system_prefers_reduced_motion, to_ui_key, to_ui_modifiers};
@@ -87,6 +89,7 @@ use self::drawing_canvas::{
 use self::format_popover::{FormatAction, FormatPopoverLayout};
 use self::layout::{
     Hit, LIST_MAX_DIP, LIST_MIN_DIP, Layout, LayoutInput, SIDEBAR_MAX_DIP, SIDEBAR_MIN_DIP,
+    SIDEBAR_ROW_H_DIP,
 };
 use self::org_views::{RenameTarget, SfRuleKey, SmartFolderDraft, SmartFolderModalLayout};
 use self::overlays::LinkSuggestState;
@@ -95,7 +98,6 @@ use self::scene::{LockModalView, NotesView, Scene};
 
 const DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
 const PRESENT_ATTEMPTS: u8 = 3;
-const WHEEL_STEP: f32 = 64.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(350);
 /// Win32 one-shot timer ID used to flush debounced note edits without waking the VSync pacer.
 const AUTOSAVE_TIMER_ID: usize = 0x4E54;
@@ -3063,8 +3065,8 @@ impl NotesApp {
             editor_scroll: self.editor_scroller.offset(),
             list_scroll: self.list_scroller.offset(),
             sidebar_scroll: self.sidebar_scroller.offset(),
-            scrollbar_alpha_list: self.list_scroller.scrollbar_alpha,
-            scrollbar_alpha_editor: self.editor_scroller.scrollbar_alpha,
+            scrollbar_list: self.list_scroller.bar(),
+            scrollbar_editor: self.editor_scroller.bar(),
             search: &self.search,
             search_expanded: self.search_expanded,
             search_focused: self.search_focused,
@@ -4166,8 +4168,7 @@ impl NotesApp {
                 }
                 vk::PAGE_UP | vk::PAGE_DOWN => {
                     let dir = if key == vk::PAGE_UP { -1.0 } else { 1.0 };
-                    self.editor_scroller
-                        .scroll_by(dir * self.layout.editor_viewport.height * 0.85);
+                    self.editor_scroller.page_by(dir, self.scale);
                     self.damage = Damage::FULL;
                 }
                 vk::LEFT => {
@@ -4317,8 +4318,46 @@ impl NotesApp {
     /// autosave timer sync, animation pacer update, and dirty repaint) so early returns inside
     /// event handlers can never freeze the displayed frame.
     fn handle_event<W: NotesWindowHost>(&mut self, window: &mut W, event: AppWindowEvent) {
-        self.dispatch_event(window, event);
+        let held = self.bar_is_held();
+        match self.past_bars(event) {
+            Some(event) => self.dispatch_event(window, event),
+            None if self.bar_is_held() => window.capture_pointer(),
+            None if held => window.release_pointer(),
+            None => {}
+        }
         self.settle(window);
+    }
+
+    fn bar_is_held(&self) -> bool {
+        self.list_scroller.bar_is_held() || self.editor_scroller.bar_is_held()
+    }
+
+    /// Lets the scrollbars of the list and of the note have `event` first.
+    fn past_bars(&mut self, event: AppWindowEvent) -> Option<AppWindowEvent> {
+        let on_top = self.smart_folder_modal.is_some()
+            || self.rename_modal.is_some()
+            || self.lock_modal.is_some()
+            || self.settings_open
+            || self.link_modal_open
+            || self.format_popover_open
+            || self.markup_popover_open
+            || self.markup_color_popover_open;
+        // What resizes the list is over the end of its scrollbar.
+        let resizes = match event {
+            AppWindowEvent::MouseMove { x, y, .. } | AppWindowEvent::MouseDown { x, y, .. } => {
+                !self.bar_is_held()
+                    && matches!(self.layout.hit_test(x, y), Some(Hit::SplitterSidebar | Hit::SplitterList))
+            }
+            _ => false,
+        };
+        if on_top || resizes || self.splitter_drag.is_some() {
+            self.list_scroller.bar_drop();
+            self.editor_scroller.bar_drop();
+            return Some(event);
+        }
+        let list = self.layout.gallery_viewport.unwrap_or(self.layout.list_viewport);
+        let event = past_bar(&mut self.list_scroller, list, self.scale, event)?;
+        past_bar(&mut self.editor_scroller, self.layout.editor_viewport, self.scale, event)
     }
 
     /// Has the window show and do what an event, or a row of the menu bar, left to be done.
@@ -5098,17 +5137,16 @@ impl NotesApp {
                     self.damage = Damage::FULL;
                 }
             }
-            AppWindowEvent::Wheel { x, y, delta_y, .. } => {
-                if self.splitter_drag.is_some() {
+            AppWindowEvent::Wheel { x, y, delta_y, travel, .. } => {
+                if self.splitter_drag.is_some() || delta_y == 0.0 {
                     return;
                 }
-                let step = -delta_y * WHEEL_STEP * self.scale;
                 if self.layout.sidebar_shown && self.layout.sidebar_viewport.contains(x, y) {
-                    self.sidebar_scroller.scroll_by(step);
+                    self.sidebar_scroller.wheel(travel, SIDEBAR_ROW_H_DIP, self.scale);
                 } else if self.layout.list_viewport.contains(x, y) {
-                    self.list_scroller.scroll_by(step);
+                    self.list_scroller.wheel(travel, LINE, self.scale);
                 } else if self.layout.editor_viewport.contains(x, y) {
-                    self.editor_scroller.scroll_by(step);
+                    self.editor_scroller.wheel(travel, LINE, self.scale);
                 }
                 self.damage = Damage::FULL;
             }

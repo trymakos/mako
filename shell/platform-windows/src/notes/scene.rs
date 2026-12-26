@@ -70,8 +70,8 @@ pub(super) struct NotesView<'a> {
     pub list_scroll: f32,
     #[allow(dead_code)]
     pub sidebar_scroll: f32,
-    pub scrollbar_alpha_list: f32,
-    pub scrollbar_alpha_editor: f32,
+    pub scrollbar_list: (f32, bool),
+    pub scrollbar_editor: (f32, bool),
     pub search: &'a TextField,
     pub search_expanded: bool,
     pub search_focused: bool,
@@ -312,8 +312,8 @@ impl Scene {
                 gv,
                 view.list_scroll,
                 max_scroll,
-                view.scrollbar_alpha_list,
-                false,
+                view.scrollbar_list.0,
+                view.scrollbar_list.1,
                 &tokens,
                 s,
             );
@@ -1377,8 +1377,8 @@ impl Scene {
             layout.list_viewport,
             view.list_scroll,
             max_scroll,
-            view.scrollbar_alpha_list,
-            false,
+            view.scrollbar_list.0,
+            view.scrollbar_list.1,
             tokens,
             s,
         );
@@ -1622,8 +1622,8 @@ impl Scene {
             layout.editor_viewport,
             view.editor_scroll,
             max_scroll,
-            view.scrollbar_alpha_editor,
-            false,
+            view.scrollbar_editor.0,
+            view.scrollbar_editor.1,
             tokens,
             s,
         );

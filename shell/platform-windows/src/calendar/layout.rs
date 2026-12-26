@@ -699,7 +699,7 @@ impl Layout {
         let agenda_items = if with_agenda { content.agenda } else { &[] };
         let agenda_max_scroll =
             (agenda_items.len() as f32 * stride - AGENDA_ROW_GAP - view_dips.height).max(0.0);
-        let scroll = content.agenda_scroll.clamp(0.0, agenda_max_scroll);
+        let scroll = content.agenda_scroll;
         let agenda_rows = agenda_items
             .iter()
             .enumerate()
