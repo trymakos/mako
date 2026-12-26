@@ -13,6 +13,7 @@ use shell_core::{IconBitmap, Language};
 use store_core::{App, AppId, Details, Local, Opens, Source, Work, joined, together};
 use store_winget::{Failure, Winget};
 
+use super::held::{Held, held};
 use super::page::Ask;
 use super::pictures::Want;
 use super::sources::{self, Answer};
@@ -29,7 +30,8 @@ pub(super) enum Told {
     Here(Vec<Local>, Vec<Opens>),
     Picture(Want, Option<IconBitmap>),
     Work(AppId, Work),
-    Done { app: AppId, deed: Deed, failure: Option<Failure> },
+    /// `held`: of an app whose own installer gave up, who has files of it open.
+    Done { app: AppId, deed: Deed, failure: Option<Failure>, held: Held },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +195,8 @@ impl Worker {
                     let job = parcels.take();
                     let file = bring_for(&job, &teller);
                     if job.stop.load(Ordering::Relaxed) {
-                        teller.tell(Told::Done { app: job.app, deed: job.deed, failure: Some(Failure::Stopped) });
+                        let failure = Some(Failure::Stopped);
+                        teller.tell(Told::Done { app: job.app, deed: job.deed, failure, held: Held::default() });
                     } else {
                         // It has its file by now, or winget gets it.
                         teller.tell(Told::Work(job.app.clone(), Work::Waiting));
@@ -211,7 +214,9 @@ impl Worker {
                 if let Some(file) = file.filter(|_| failure.is_ok() || job.stop.load(Ordering::Relaxed)) {
                     let _ = std::fs::remove_file(file);
                 }
-                teller.tell(Told::Done { app: job.app, deed: job.deed, failure: failure.err() });
+                let gave_up = matches!(failure, Err(Failure::Installer(_)));
+                let held = if gave_up { held(&job.named) } else { Held::default() };
+                teller.tell(Told::Done { app: job.app, deed: job.deed, failure: failure.err(), held });
             }
         });
         thread("tidy", sources::tidy_up);

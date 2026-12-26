@@ -1132,6 +1132,12 @@ use super::tray::*;
                         "custom-icon-error-pt",
                         Box::new(custom_icon_error(Language::PtBr)),
                     ),
+                    ("store-open-pt", Box::new(store_failure(Language::PtBr, "", |t| t.why_open))),
+                    ("store-held-pt", Box::new(store_failure(Language::PtBr, "Antigravity", |t| t.why_held))),
+                    (
+                        "store-held-by-many-pt",
+                        Box::new(store_failure(Language::PtBr, "Antigravity, Discord, Google Chrome", |t| t.why_held_by_many)),
+                    ),
                     ("allow-tools", Box::new(ConfirmPanel::allow_tools(Language::EnUs))),
                     ("allow-tools-pt", Box::new(ConfirmPanel::allow_tools(Language::PtBr))),
                     ("emojis-everywhere", Box::new(ConfirmPanel::emojis_everywhere(Language::EnUs))),
@@ -1969,6 +1975,58 @@ use super::tray::*;
                 }
             }
         }
+    }
+
+    /// What the store says and asks of an app, with the names in it as long as it leaves them.
+    fn store_bodies(lang: Language) -> Vec<String> {
+        use shell_core::i18n::{fill, short_name, store_strings};
+        let t = store_strings(lang);
+        let name = short_name(&("Wide".repeat(5) + &" and long".repeat(9)));
+        let row = "Wide and long, ".repeat(9)[..crate::store::ROW].to_string();
+        let mut bodies = vec![
+            fill(t.why_installer, &[&3_221_225_781u32]),
+            fill(t.why_held, &[&name]),
+            fill(t.why_held_by_many, &[&row]),
+            fill(t.why_code, &[&"80070005"]),
+        ];
+        let plain = [t.why_open, t.why_forbidden, t.why_missing, t.unreachable_hint, t.nothing_found_hint, t.ask_remove_hint];
+        bodies.extend(plain.map(str::to_string));
+        bodies
+    }
+
+    #[test]
+    fn what_the_store_says_of_an_app_is_read_to_the_end() {
+        for lang in Language::ALL {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let mut fonts = PanelFonts::new(scale);
+                let canvas = PanelCanvas {
+                    buf: &mut [],
+                    w: 0,
+                    h: 0,
+                    ox: 0.0,
+                    oy: 0.0,
+                    scale,
+                    dark: true,
+                    fonts: &mut fonts,
+                    accent: (10, 132, 255),
+                    ink: 1.0,
+                    clip: None,
+                    hot: Vec::new(),
+                };
+                for body in store_bodies(lang) {
+                    let lines = ConfirmPanel::body_lines(&canvas, &body, 320.0 * scale);
+                    assert_eq!(lines.join(" "), body.replace('\n', " "), "{lang:?} at {scale}");
+                }
+            }
+        }
+    }
+
+    /// What the store says when another program has files of an app open.
+    fn store_failure(lang: Language, names: &str, words: impl Fn(&shell_core::i18n::StoreStrings) -> &'static str) -> ConfirmPanel {
+        use shell_core::i18n::{fill, store_strings};
+        let t = store_strings(lang);
+        let title = fill(t.failed_get, &[&"OBS Studio"]);
+        ConfirmPanel::new(&title, &fill(words(t), &[&names]), shell_core::ui_strings(lang).ok_btn, "", false)
     }
 
     /// What the Finder asks before it deletes for good is read to the end: that it cannot be undone.

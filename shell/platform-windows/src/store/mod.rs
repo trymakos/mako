@@ -1,6 +1,7 @@
 //! Mako Store (`mako-store.exe`): the apps of the Microsoft Store and of winget in one window, to
 //! get, to update, to open and to take out.
 
+mod held;
 mod icons;
 mod menus;
 mod page;
@@ -40,6 +41,8 @@ use shell_ports::{FontFaceSlot, FontSourcePort, PortError, SystemFonts};
 use store_core::{AppId, ButtonFace, Price, Shelves, Shop, Source, Work};
 use store_winget::Failure;
 
+#[cfg(test)]
+pub(crate) use self::menus::ROW;
 use self::menus::{Command, Modal};
 use self::page::{Act, Ask, Found, Inputs, Page, Piece, Route, SIDEBAR, What, story_side};
 use self::passing::Passing;
@@ -1242,7 +1245,7 @@ impl StoreApp {
                 }
                 false
             }
-            Told::Done { app, deed, failure } => {
+            Told::Done { app, deed, failure, held } => {
                 let job = self.jobs.remove(&app);
                 match failure {
                     None => {
@@ -1260,7 +1263,7 @@ impl StoreApp {
                     }
                     Some(why) => {
                         self.set_work(&app, None);
-                        self.modals.push_back(self.tell_failure(&app, job.map_or(deed, |job| job.deed), &why));
+                        self.modals.push_back(self.tell_failure(&app, job.map_or(deed, |job| job.deed), &why, &held));
                     }
                 }
                 true

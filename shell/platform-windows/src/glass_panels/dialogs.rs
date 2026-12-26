@@ -1264,7 +1264,7 @@ impl ConfirmPanel {
         (Self::most_lines(body) - 2) as f32 * 18.0
     }
 
-    fn new(title: &str, body: &str, confirm: &str, cancel: &str, destructive: bool) -> Self {
+    pub(super) fn new(title: &str, body: &str, confirm: &str, cancel: &str, destructive: bool) -> Self {
         let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
         Self {
             title: title.to_string(),
