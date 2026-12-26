@@ -65,7 +65,7 @@ fn ima(block: &[u8], channels: usize, out: &mut [i16]) {
         let mut value = i32::from(i16::from_le_bytes([head[0], head[1]]));
         let mut step = i32::from(head[2]).min(88);
         out[channel] = value as i16;
-        let words = block[channels * 4..].chunks_exact(4).skip(channel);
+        let words = block[channels * 4..].as_chunks::<4>().0.iter().skip(channel);
         let bytes = words.step_by(channels).flatten();
         let codes = bytes.flat_map(|b| [b & 15, b >> 4]);
         let places = out.iter_mut().skip(channels + channel).step_by(channels);

@@ -71,7 +71,7 @@ const ONE_NOTE: &[u8] = &[
 fn heard(song: &mut Song, from: u64, frames: usize) -> Vec<i16> {
     let mut out = vec![0; frames * 4];
     assert_eq!(song.read_at(HEAD + from * 4, &mut out), out.len());
-    out.chunks_exact(4)
+    out.as_chunks::<4>().0.iter()
         .map(|v| i16::from_le_bytes([v[0], v[1]]))
         .collect()
 }

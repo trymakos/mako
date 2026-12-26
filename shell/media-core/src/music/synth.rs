@@ -383,7 +383,7 @@ fn sound(
         let steps = count as f32;
         let by = ((now.0 - voice.was.0) / steps, (now.1 - voice.was.1) / steps);
         let mut loud = voice.was;
-        for pair in out.chunks_exact_mut(2) {
+        for pair in out.as_chunks_mut::<2>().0 {
             if voice.at >= end {
                 match round {
                     Some(len) => voice.at = end - len + (voice.at - end) % len,

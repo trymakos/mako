@@ -87,7 +87,7 @@ pub fn drawn_words(bytes: &[u8]) -> String {
 /// The words in `bytes`, by the mark they begin with or by whether they read as Unicode.
 pub fn words_of(bytes: &[u8]) -> String {
     let wide = |bytes: &[u8], order: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|b| order([b[0], b[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| order(*b)).collect();
         String::from_utf16_lossy(&units)
     };
     match bytes {

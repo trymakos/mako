@@ -63,7 +63,7 @@ fn the_values_of_the_telephone_are_opened() {
     ]);
     let (_, wav) = whole(&file, "wav").unwrap();
     let values: Vec<i16> = wav[44..]
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|b| i16::from_le_bytes([b[0], b[1]]))
         .collect();
     assert_eq!(values, [0, 0, -32_124, 32_124]);

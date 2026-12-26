@@ -890,7 +890,7 @@ impl View {
     fn choose_program(&mut self, n: usize) {
         let Some(name) = self.info.programs.get(n).cloned() else { return };
         let taken_back = self.info.programs.usual().is_none() && self.info.program.as_ref() == Some(&name);
-        let name = Some(name).filter(|_| !self.info.programs.is_usual(n) && !taken_back);
+        let name = (!self.info.programs.is_usual(n) && !taken_back).then_some(name);
         self.keep(|store, paths| paths.iter().for_each(|path| store.set_program(path, name.as_deref())));
     }
 

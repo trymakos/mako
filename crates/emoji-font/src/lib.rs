@@ -320,8 +320,8 @@ fn named(font: &Font<'_>, wanted: u16) -> Option<String> {
             return None;
         }
         let from = texts + usize::from(part(5)?);
-        let units = table.get(from..from + usize::from(part(4)?))?.chunks_exact(2);
-        let units: Vec<u16> = units.map(|two| u16::from_be_bytes([two[0], two[1]])).collect();
+        let units = table.get(from..from + usize::from(part(4)?))?.as_chunks::<2>().0;
+        let units: Vec<u16> = units.iter().map(|two| u16::from_be_bytes(*two)).collect();
         String::from_utf16(&units).ok()
     })
 }
