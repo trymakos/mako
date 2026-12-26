@@ -147,6 +147,11 @@ flowchart TB
   - Publishes live Now Playing state, metadata, and timeline over WinRT SMTC (`ISystemMediaTransportControlsInterop`) so Windows Lock Screen, media keys, Mako Dynamic Island, Control Center, and Menu Bar stay in sync bidirectionally.
   - Registers per-user (`HKCU`) Windows *Open With* and *Default Apps* capabilities from *Settings → Default Apps* without requiring administrator privileges.
 
+- **What is looked at (`media/still`, `media/ui/still.rs`):**
+  - `media_core::kinds` tells films and sounds from pictures, pages, comics, words and lists. What does not play stops the engine and is read by a thread of its own, which draws only the parts that show, at the size they show; nothing is ever written to the file.
+  - Pictures come from `media_core::pictures` or Windows' codecs (WIC), PDFs from `Windows.Data.Pdf`, vectors from Direct2D, and documents are opened for their words alone.
+- **Wrappings (`media_core::wraps`, `media_core::music`, `media/wrapped.rs`):** a file in a wrapping Media Foundation does not know is shown to it in one it does, through a stream that makes only the wrapping and takes the rest out of the old file as it is read. Files of notes (MIDI) become sound the same way, on the instruments of Windows' `gm.dls`.
+
 ## Dock ↔ Finder IPC (`shell-ipc`)
 
 `mako-shell.exe` and `mako-finder.exe` run as independent processes and communicate over per-user Windows named pipes using newline-delimited JSON:

@@ -15,10 +15,12 @@ pub mod backend;
 mod runtime_dll;
 pub mod shader;
 pub mod smtc;
+pub(crate) mod still;
 pub mod subtitles;
 pub mod thumbnail_worker;
 pub mod ui;
 pub mod video_pipeline;
+mod wrapped;
 
 pub use audio_dsp::{AudioDspPipeline, MAX_DRIFT_ADJUSTMENT};
 pub use audio_ring::{

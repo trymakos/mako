@@ -21,6 +21,7 @@ use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
 use super::layout::{Control, Layout, format_speed, format_time_us};
+use super::still::StillView;
 use crate::media::subtitles::{SubtitleCompositor, SubtitleRenderContent};
 
 /// Read-only view snapshot passed to [`MediaScene::paint`].
@@ -33,6 +34,8 @@ pub(crate) struct MediaView<'a> {
     pub state: &'a PlaybackState,
     pub has_media: bool,
     pub has_video: bool,
+    /// What shows and does not play.
+    pub still: Option<&'a StillView>,
     pub position_us: i64,
     pub duration_us: Option<i64>,
     pub volume: Volume,
@@ -65,6 +68,13 @@ pub(crate) struct MediaView<'a> {
     pub subtitle_content: &'a SubtitleRenderContent<'a>,
 }
 
+impl MediaView<'_> {
+    /// A picture or pages on all of the display: nothing of the desktop shows through.
+    fn is_on_black(&self) -> bool {
+        self.full_screen && self.still.is_some_and(|still| !still.is_words())
+    }
+}
+
 /// Stateful CPU canvas renderer holding cached font glyphs and traffic-light rasters.
 pub(crate) struct MediaScene {
     text: TextEngine,
@@ -79,6 +89,10 @@ impl MediaScene {
             lights_cache: TrafficLightRasterCache::default(),
             subtitles: SubtitleCompositor::new_shared(),
         }
+    }
+
+    pub(crate) fn engine(&mut self) -> &mut TextEngine {
+        &mut self.text
     }
 
     pub(crate) fn invalidate_subtitles(&mut self) {
@@ -127,10 +141,16 @@ impl MediaScene {
         let sub_vp = layout.subtitle_viewport();
         let sub_vp_clip =
             ClipRect::from_rect_f(RectF::new(sub_vp.x, sub_vp.y, sub_vp.width, sub_vp.height));
-        let hud_alpha = if !view.has_media || !view.has_video {
+        let hud_alpha = if view.still.is_none() && !(view.has_media && view.has_video) {
             1.0
         } else {
             view.hud_alpha.clamp(0.0, 1.0)
+        };
+        // Over what does not play, the title stays unless it fills the display.
+        let top_alpha = if view.still.is_some() && !view.full_screen {
+            1.0
+        } else {
+            hud_alpha
         };
         let empty_bounds = empty_card_bounds(layout);
         let audio_bounds = audio_stage_bounds(layout);
@@ -187,6 +207,9 @@ impl MediaScene {
                     0xE8_EAEAEE
                 };
                 bg_canvas.fill_rounded_gradient(bg_rect, 0.0, bg_top, bg_bot);
+                if view.is_on_black() {
+                    bg_canvas.fill_rect(bg_rect, 0xFF_000000);
+                }
             }
 
             // 2. Subtitles painted over the video stage BEFORE floating HUD chrome, clipped to the
@@ -213,7 +236,11 @@ impl MediaScene {
             let mut canvas = full.with_clip(clip);
 
             // 3. Stage hero (empty state or audio-only album stage).
-            if !view.has_media {
+            if let Some(still) = view.still {
+                if canvas.is_visible(still.area()) {
+                    still.paint(&mut canvas, &mut self.text, tokens);
+                }
+            } else if !view.has_media {
                 if canvas.is_visible(empty_bounds) {
                     self.paint_empty_state(&mut canvas, layout, view);
                 }
@@ -227,12 +254,16 @@ impl MediaScene {
             }
 
             // 5. Auto-hiding top bar (always visible when empty or audio-only).
-            if hud_alpha > 0.02 && canvas.is_visible(top_bounds) {
-                self.paint_top_bar(&mut canvas, layout, view, hud_alpha);
+            if top_alpha > 0.02 && canvas.is_visible(top_bounds) {
+                self.paint_top_bar(&mut canvas, layout, view, top_alpha);
             }
 
             // 6. Auto-hiding floating Liquid Glass transport HUD + hover scrub popover.
-            if view.has_media && hud_alpha > 0.02 {
+            if view.still.is_some() {
+                if hud_alpha > 0.02 && canvas.is_visible(hud_bounds) {
+                    self.paint_still_hud(&mut canvas, layout, view, hud_alpha);
+                }
+            } else if view.has_media && hud_alpha > 0.02 {
                 if canvas.is_visible(hud_bounds) {
                     self.paint_transport_hud(&mut canvas, layout, view, hud_alpha);
                 }
@@ -477,8 +508,18 @@ impl MediaScene {
         alpha: f32,
     ) {
         let s = layout.scale;
-        let cinema = view.has_video && view.has_media;
+        let over_words = view.full_screen && view.still.is_some_and(StillView::is_words);
+        let cinema = (view.has_video && view.has_media) || view.is_on_black();
         let dark_surface = cinema || view.tokens.dark;
+
+        if over_words {
+            let paper = if view.tokens.dark {
+                0xFF_18181B
+            } else {
+                0xFF_F5F5F7
+            };
+            canvas.fill_rect(layout.top_bar, with_alpha(paper, 0.94 * alpha));
+        }
 
         if cinema {
             canvas.fill_rounded_gradient(
@@ -573,6 +614,43 @@ impl MediaScene {
         }
     }
 
+    /// The controls of what does not play.
+    fn paint_still_hud(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &MediaView<'_>,
+        alpha: f32,
+    ) {
+        let s = layout.scale;
+        let cap = layout.hud_capsule;
+        let dark_surface = view.tokens.dark || view.is_on_black();
+        paint_capsule(canvas, cap, cap.height * 0.5, dark_surface, alpha, s);
+        for ctrl in [
+            Control::Previous,
+            Control::ZoomOut,
+            Control::ZoomLevel,
+            Control::ZoomIn,
+            Control::PlayPause,
+            Control::Next,
+            Control::Fullscreen,
+        ] {
+            if let Some(entry) = layout.rect_of(ctrl) {
+                self.paint_icon_button(
+                    canvas,
+                    entry.rect,
+                    ctrl,
+                    entry.enabled,
+                    false,
+                    dark_surface,
+                    alpha,
+                    s,
+                    view,
+                );
+            }
+        }
+    }
+
     fn paint_transport_hud(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -586,44 +664,7 @@ impl MediaScene {
         let cinema = view.has_video;
         let dark_surface = cinema || view.tokens.dark;
 
-        // Floating Liquid Glass capsule shell.
-        canvas.drop_shadow(
-            cap,
-            radius,
-            (20.0 * s).round(),
-            (6.0 * s).round(),
-            with_alpha(
-                0xFF_000000,
-                (if dark_surface { 0.44 } else { 0.16 }) * alpha,
-            ),
-        );
-        let fill_top = if dark_surface {
-            with_alpha(0xFF_1E1E22, 0.84 * alpha)
-        } else {
-            with_alpha(0xFF_FFFFFF, 0.86 * alpha)
-        };
-        let fill_bot = if dark_surface {
-            with_alpha(0xFF_141418, 0.90 * alpha)
-        } else {
-            with_alpha(0xFF_F0F0F4, 0.92 * alpha)
-        };
-        canvas.fill_rounded_gradient(cap, radius, fill_top, fill_bot);
-        canvas.stroke_rounded_rect_specular(
-            cap,
-            radius,
-            with_alpha(
-                0xFF_FFFFFF,
-                (if dark_surface { 0.24 } else { 0.85 }) * alpha,
-            ),
-            with_alpha(
-                if dark_surface {
-                    0xFF_FFFFFF
-                } else {
-                    0xFF_000000
-                },
-                (if dark_surface { 0.08 } else { 0.12 }) * alpha,
-            ),
-        );
+        paint_capsule(canvas, cap, radius, dark_surface, alpha, s);
 
         // 1. Seekbar track, chapter ticks, accent progress, and spring-swelling knob.
         let frac = match view.duration_us {
@@ -864,7 +905,11 @@ impl MediaScene {
 
         match ctrl {
             Control::PlayPause => {
-                if matches!(view.state, PlaybackState::Playing) {
+                let plays = view.still.map_or_else(
+                    || matches!(view.state, PlaybackState::Playing),
+                    |still| still.shown().plays,
+                );
+                if plays {
                     draw_pause_bars(canvas, cx, cy, (6.5 * s).round(), ink);
                 } else {
                     draw_play_triangle(canvas, cx + (1.5 * s), cy, (7.5 * s).round(), ink);
@@ -908,7 +953,21 @@ impl MediaScene {
                 ink,
             ),
             Control::PlaylistShuffle => draw_shuffle_icon(canvas, cx, cy, (6.0 * s).round(), ink),
-            Control::PlaylistAdd => draw_plus_icon(canvas, cx, cy, (5.5 * s).round(), ink),
+            Control::PlaylistAdd | Control::ZoomIn => {
+                draw_plus_icon(canvas, cx, cy, (5.5 * s).round(), ink);
+            }
+            Control::ZoomOut => draw_minus_icon(canvas, cx, cy, (5.5 * s).round(), ink),
+            Control::ZoomLevel => {
+                let percent = view.still.map_or(100, |still| still.shown().percent);
+                self.text.draw_text_centered(
+                    canvas,
+                    &format!("{percent}%"),
+                    rect,
+                    FontFace::Semibold,
+                    (Typography::CAPTION * s).round(),
+                    ink,
+                );
+            }
             _ => {}
         }
 
@@ -1232,7 +1291,8 @@ impl MediaScene {
             pill_h,
         );
         let r = pill_h * 0.5;
-        let is_err = matches!(view.state, PlaybackState::Error(_));
+        let is_err = matches!(view.state, PlaybackState::Error(_))
+            || view.still.is_some_and(|still| still.failure().is_some());
         let fill = if is_err { 0xE6_8B1E24 } else { 0xD8_1C1C22 };
         canvas.fill_rounded_rect(pill, r, fill);
         canvas.stroke_rounded_rect_specular(pill, r, 0x36_FFFFFF, 0x14_FFFFFF);
@@ -1245,6 +1305,54 @@ impl MediaScene {
             0xFF_FFFFFF,
         );
     }
+}
+
+/// The shell of the floating controls.
+fn paint_capsule(
+    canvas: &mut Canvas<'_>,
+    cap: RectF,
+    radius: f32,
+    dark_surface: bool,
+    alpha: f32,
+    s: f32,
+) {
+    canvas.drop_shadow(
+        cap,
+        radius,
+        (20.0 * s).round(),
+        (6.0 * s).round(),
+        with_alpha(
+            0xFF_000000,
+            (if dark_surface { 0.44 } else { 0.16 }) * alpha,
+        ),
+    );
+    let fill_top = if dark_surface {
+        with_alpha(0xFF_1E1E22, 0.84 * alpha)
+    } else {
+        with_alpha(0xFF_FFFFFF, 0.86 * alpha)
+    };
+    let fill_bot = if dark_surface {
+        with_alpha(0xFF_141418, 0.90 * alpha)
+    } else {
+        with_alpha(0xFF_F0F0F4, 0.92 * alpha)
+    };
+    canvas.fill_rounded_gradient(cap, radius, fill_top, fill_bot);
+    canvas.stroke_rounded_rect_specular(
+        cap,
+        radius,
+        with_alpha(
+            0xFF_FFFFFF,
+            (if dark_surface { 0.24 } else { 0.85 }) * alpha,
+        ),
+        with_alpha(
+            if dark_surface {
+                0xFF_FFFFFF
+            } else {
+                0xFF_000000
+            },
+            (if dark_surface { 0.08 } else { 0.12 }) * alpha,
+        ),
+    );
 }
 
 fn shadow_bounds(rect: RectF, spread: f32, drop: f32) -> RectF {
@@ -1625,6 +1733,16 @@ fn draw_plus_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) 
     );
 }
 
+fn draw_minus_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
+    let t = (r * 0.28).max(1.6).round();
+    let len = (r * 1.8).round();
+    canvas.fill_rounded_rect(
+        RectF::new((cx - len * 0.5).round(), (cy - t * 0.5).round(), len, t),
+        1.0,
+        argb,
+    );
+}
+
 fn draw_music_emblem(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, argb: u32) {
     let stem_w = (r * 0.14).max(3.0).round();
     let head_r = (r * 0.24).max(5.0).round();
@@ -1699,6 +1817,7 @@ mod tests {
                 full_screen: false,
                 has_media: false,
                 has_video: false,
+                still: None,
                 hud_alpha: 1.0,
                 playlist_progress: 0.0,
                 playlist_len: 0,
@@ -1718,6 +1837,7 @@ mod tests {
                     state: &PlaybackState::Idle,
                     has_media: false,
                     has_video: false,
+                    still: None,
                     position_us: 0,
                     duration_us: None,
                     volume: Volume::FULL,
@@ -1759,6 +1879,7 @@ mod tests {
                 full_screen: false,
                 has_media: true,
                 has_video: true,
+                still: None,
                 hud_alpha: 1.0,
                 playlist_progress: 1.0,
                 playlist_len: playlist.len(),
@@ -1778,6 +1899,7 @@ mod tests {
                     state: &PlaybackState::Playing,
                     has_media: true,
                     has_video: true,
+                    still: None,
                     position_us: 30_000_000,
                     duration_us: Some(120_000_000),
                     volume: Volume::new(0.8),
@@ -1842,6 +1964,7 @@ mod tests {
                 full_screen: false,
                 has_media: true,
                 has_video,
+                still: None,
                 hud_alpha: 1.0,
                 playlist_progress: 0.0,
                 playlist_len: 0,
@@ -1856,6 +1979,7 @@ mod tests {
                 state: &PlaybackState::Playing,
                 has_media: true,
                 has_video,
+                still: None,
                 position_us: 30_000_000,
                 duration_us: Some(120_000_000),
                 volume: Volume::new(0.75),
@@ -1941,6 +2065,7 @@ mod tests {
             full_screen: false,
             has_media: true,
             has_video: false,
+            still: None,
             hud_alpha: 1.0,
             playlist_progress: 0.0,
             playlist_len: 0,
@@ -1960,6 +2085,7 @@ mod tests {
                 state: &PlaybackState::Playing,
                 has_media: true,
                 has_video: false,
+                still: None,
                 position_us: 30_000_000,
                 duration_us: Some(120_000_000),
                 volume: Volume::new(0.8),

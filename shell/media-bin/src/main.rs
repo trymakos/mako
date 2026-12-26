@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     use std::time::Duration;
 
     use anyhow::Context;
-    use platform_windows::{SingleInstanceGuard, enable_per_monitor_v2, run_media_app};
+    use platform_windows::{SingleInstanceGuard, enable_per_monitor_v2, end_process, run_media_app};
     use shell_ipc::{MediaMessage, default_media_pipe_name, once_it_listens, send_media_message};
     use shell_ports::PortError;
 
@@ -45,7 +45,7 @@ fn main() -> anyhow::Result<()> {
         Some(_) => format!(r"Local\MakoMedia_Test_{}", std::process::id()),
         None => r"Local\MakoMedia_SingleInstance_v1".to_string(),
     };
-    let _instance = match SingleInstanceGuard::acquire_named(&instance) {
+    let instance = match SingleInstanceGuard::acquire_named(&instance) {
         Ok(guard) => guard,
         Err(PortError::AlreadyRunning) => {
             let pipe = default_media_pipe_name();
@@ -60,5 +60,9 @@ fn main() -> anyhow::Result<()> {
         Err(err) => return Err(err).context("acquiring the Mako Media instance lock"),
     };
 
-    run_media_app(paths, test_ms).context("running Mako Media")
+    run_media_app(paths, test_ms).context("running Mako Media")?;
+    // All is saved and the window gone. Windows' reader of PDFs, put away as a process ends, asks
+    // for a graphics device again and takes the process down with an error: it is not asked to.
+    drop(instance);
+    end_process()
 }

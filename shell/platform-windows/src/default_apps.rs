@@ -73,14 +73,23 @@ const MEDIA_FILE_ASSOCS_SUBKEY: PCWSTR =
     w!(r"Software\Mako\MakoMedia\Capabilities\FileAssociations");
 const REGISTERED_APPLICATIONS_SUBKEY: PCWSTR = w!(r"Software\RegisteredApplications");
 
-/// Common video and audio extensions advertised by Mako Media in Windows' per-user
-/// `RegisteredApplications` / `Open With` capabilities.
-pub const MEDIA_ASSOCIATED_EXTENSIONS: &[&str] = &[
-    // Video
-    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mpg",
-    ".mpeg", ".ogv", ".3gp", // Audio
-    ".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".aiff", ".alac",
-];
+/// Every file type Mako Media opens, as the registry has them: with their dot, each of them once.
+pub fn media_associated_extensions() -> Vec<String> {
+    use media_core::kinds::{
+        COMICS, DOCUMENTS, FILMS, LISTS, PAGES, PICTURES, SOUNDS, TEXTS,
+    };
+    let all = [
+        FILMS, SOUNDS, PICTURES, PAGES, COMICS, LISTS, DOCUMENTS, TEXTS,
+    ];
+    let mut extensions: Vec<String> = Vec::new();
+    for extension in all.into_iter().flatten() {
+        let extension = format!(".{extension}");
+        if !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    extensions
+}
 
 const APPLY_TASKMGR_FLAG: &str = "--apply-taskmgr-default";
 const BACKUP_PATH_FLAG: &str = "--backup-path";
@@ -831,8 +840,8 @@ pub fn set_media_registered_default_app(enabled: bool) -> Result<(), String> {
         let app_open_cmd = create_hkcu_key(MEDIA_APP_OPEN_CMD_SUBKEY)?;
         write_reg_sz(app_open_cmd.0, PCWSTR::null(), &open_cmd)?;
         let supported_types = create_hkcu_key(MEDIA_APP_SUPPORTED_TYPES_SUBKEY)?;
-        for &ext in MEDIA_ASSOCIATED_EXTENSIONS {
-            let ext_w = to_wide_null(ext);
+        for ext in media_associated_extensions() {
+            let ext_w = to_wide_null(&ext);
             write_reg_sz(supported_types.0, PCWSTR(ext_w.as_ptr()), "")?;
         }
 
@@ -845,8 +854,8 @@ pub fn set_media_registered_default_app(enabled: bool) -> Result<(), String> {
             "Mako native video and audio player",
         )?;
         let file_assocs = create_hkcu_key(MEDIA_FILE_ASSOCS_SUBKEY)?;
-        for &ext in MEDIA_ASSOCIATED_EXTENSIONS {
-            let ext_w = to_wide_null(ext);
+        for ext in media_associated_extensions() {
+            let ext_w = to_wide_null(&ext);
             write_reg_sz(file_assocs.0, PCWSTR(ext_w.as_ptr()), MEDIA_PROG_ID)?;
         }
 
@@ -1147,10 +1156,11 @@ mod tests {
 
         // All advertised extensions are unique, lowercase, and start with `.`.
         let mut seen = std::collections::HashSet::new();
-        for &ext in MEDIA_ASSOCIATED_EXTENSIONS {
+        for ext in media_associated_extensions() {
             assert!(ext.starts_with('.'), "extension `{ext}` must start with '.'");
             assert_eq!(ext, ext.to_ascii_lowercase(), "extension `{ext}` must be lowercase");
-            assert!(seen.insert(ext), "duplicate extension `{ext}`");
+            assert!(!seen.contains(&ext), "duplicate extension `{ext}`");
+            seen.insert(ext);
         }
         assert!(seen.contains(".mp4"));
         assert!(seen.contains(".mkv"));

@@ -42,11 +42,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_ALAC, MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_FLAC,
     MFAudioFormat_Float, MFAudioFormat_MP3, MFAudioFormat_Opus, MFAudioFormat_PCM,
     MFAudioFormat_WMAudio_Lossless, MFAudioFormat_WMAudioV8, MFAudioFormat_WMAudioV9,
-    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoArea,
-    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
-    MFVideoFormat_MJPG, MFVideoFormat_MP4V, MFVideoFormat_MPEG2, MFVideoFormat_NV12,
-    MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoFormat_WMV3, MFVideoFormat_WVC1,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_MJPG,
+    MFVideoFormat_MP4V, MFVideoFormat_MPEG2, MFVideoFormat_NV12, MFVideoFormat_VP80,
+    MFVideoFormat_VP90, MFVideoFormat_WMV3, MFVideoFormat_WVC1,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToString};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -951,12 +952,19 @@ fn open_source_reader(
         let _ = unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) };
     }
 
-    let wide = to_wide_null(&path.to_string_lossy());
-    // SAFETY: `wide` is NUL-terminated UTF-16 and outlives the `MFCreateSourceReaderFromURL` call.
-    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(&attrs)) }
-        .map_err(|e| MediaError::OpenFailed {
-            detail: format!("Media Foundation could not open `{}`: {e}", path.display()),
-        })?;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and outlives the call; the stream is counted.
+    let reader = unsafe {
+        match crate::media::wrapped::open(path) {
+            Some(bytes) => MFCreateSourceReaderFromByteStream(&bytes, Some(&attrs)),
+            None => {
+                let wide = to_wide_null(&path.to_string_lossy());
+                MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(&attrs))
+            }
+        }
+    }
+    .map_err(|e| MediaError::OpenFailed {
+        detail: format!("Media Foundation could not open `{}`: {e}", path.display()),
+    })?;
     // Deselect all streams initially so only the first video & audio streams are decoded.
     // SAFETY: Standard stream selection call on a newly created `IMFSourceReader`.
     let _ = unsafe { reader.SetStreamSelection(STREAM_ALL, false) };

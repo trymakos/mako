@@ -11,6 +11,8 @@
 
 pub(crate) mod layout;
 pub(crate) mod scene;
+pub(crate) mod still;
+mod words;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -21,8 +23,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mako_chrome::{ChromeAction, ChromeAnimation, ChromeHitTarget};
 use mako_ui::motion::{DampedSpring, MotionPreference, SpringSpec};
+use mako_ui::text::TextEngine;
 use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::chrome::Lights;
+use media_core::kinds::{self, Kind, kind_of};
+use media_core::look::Fit;
 use media_core::playback::PLAYBACK_SPEED_PRESETS;
 use media_core::{
     AspectRatioMode, AudioFormat, AudioSink, BackendEvent, DecodeLimits, DecoderMode,
@@ -42,11 +47,14 @@ use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, RectF};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
 
-use self::layout::{Control, Layout, LayoutInput, PLAYLIST_ROW_H_DIP, format_speed};
+use self::layout::{
+    Control, Layout, LayoutInput, PLAYLIST_ROW_H_DIP, StillControls, format_speed,
+};
 use self::scene::{
     MediaScene, MediaView, hud_capsule_bounds, scrub_popover_bounds, status_banner_band,
     top_bar_bounds,
 };
+use self::still::{Shown, StillView};
 use crate::app_kit::damage::Damage;
 use crate::app_kit::file_dialog::pick_open_path;
 use crate::app_kit::input::system_prefers_reduced_motion;
@@ -62,6 +70,7 @@ use crate::finder_window::{
     MenuCapture, refresh_menu_capture_wallpaper, start_menu_capture, wait_for_menu_capture,
 };
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
+use crate::media::still::{Failure, kind_of_file};
 use crate::media::subtitles::SubtitlePaintKey;
 use crate::media::thumbnail_worker::STAND_IN_US;
 use crate::media::{
@@ -80,7 +89,10 @@ const HUD_IDLE_HIDE_DELAY: Duration = Duration::from_millis(2_600);
 const RESIZE_COALESCE_IDLE: Duration = Duration::from_millis(120);
 const PRESENT_ATTEMPTS: u8 = 3;
 
-const MEDIA_FILE_PATTERN: &str = "*.mkv;*.mp4;*.m4v;*.mov;*.webm;*.avi;*.ts;*.m2ts;*.flv;*.wmv;*.mp3;*.flac;*.opus;*.ogg;*.m4a;*.aac;*.wav;*.wma";
+/// A list of files longer than this is not one.
+const LONGEST_LIST: u64 = 4 << 20;
+/// How many pictures of the same folder are at hand on each side of the one that was opened.
+const BESIDE: usize = 1_000;
 const SUBTITLE_FILE_PATTERN: &str = "*.srt;*.vtt;*.ass;*.ssa";
 
 /// Returns `true` only when `AudioClockShared` is safe to drive `MasterClock`: no seek is in
@@ -100,16 +112,55 @@ fn should_sync_audio_clock(
         && shared.seek_generation() == cur_gen
 }
 
+/// Every file that opens, as a file dialog asks for it.
+fn media_file_pattern() -> String {
+    kinds::pattern(&[
+        kinds::FILMS,
+        kinds::SOUNDS,
+        kinds::PICTURES,
+        kinds::PAGES,
+        kinds::COMICS,
+        kinds::DOCUMENTS,
+        kinds::TEXTS,
+        kinds::LISTS,
+    ])
+}
+
 /// Returns `true` for extensions that are exclusively audio containers so opening them never
 /// allocates a dedicated D3D11 video device or DXGI swapchain.
 pub(crate) fn is_known_audio_only_path(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "alac" | "aiff" | "aif"
-    )
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    kind_of(&extension, b"") == Some(Kind::Sound)
+}
+
+/// The files that a list names and that are there, or the list itself, to be read.
+fn listed(path: &Path) -> Vec<PathBuf> {
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let is_short = std::fs::metadata(path).is_ok_and(|about| about.len() <= LONGEST_LIST);
+    let mut files = Vec::new();
+    if kind_of(&extension, b"") == Some(Kind::List)
+        && is_short
+        && let (Ok(bytes), Some(folder)) = (std::fs::read(path), path.parent())
+    {
+        files = media_core::lists::files_of(&bytes, &extension, folder);
+        files.retain(|file| file.is_file());
+        // One name for each file, however the list says where it is: its place is kept by it.
+        for file in &mut files {
+            if let Ok(plain) = std::path::absolute(&file) {
+                *file = plain;
+            }
+        }
+    }
+    if files.is_empty() {
+        files.push(path.to_path_buf());
+    }
+    files
+}
+
+/// A path and what the list calls it.
+fn listed_as(path: &Path) -> (PathBuf, String) {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    (path.to_path_buf(), name.into_owned())
 }
 
 // Win32 virtual key codes not already listed in `app_window::vk`.
@@ -123,6 +174,9 @@ const VK_L: u16 = b'L' as u16;
 const VK_M: u16 = b'M' as u16;
 const VK_O: u16 = b'O' as u16;
 const VK_P: u16 = b'P' as u16;
+const VK_0: u16 = b'0' as u16;
+const VK_1: u16 = b'1' as u16;
+const VK_NUMPAD1: u16 = 0x61;
 const VK_OEM_COMMA: u16 = 0xBC;
 const VK_OEM_PERIOD: u16 = 0xBE;
 const VK_OEM_4: u16 = 0xDB; // '['
@@ -149,6 +203,13 @@ const CMD_SUB_DELAY_MINUS: u32 = 17;
 const CMD_SUB_DELAY_PLUS: u32 = 18;
 const CMD_SUB_DELAY_RESET: u32 = 19;
 const CMD_SUBTITLE_OFF: u32 = 20;
+const CMD_ZOOM_IN: u32 = 21;
+const CMD_ZOOM_OUT: u32 = 22;
+const CMD_ACTUAL_SIZE: u32 = 23;
+const CMD_FIT_WINDOW: u32 = 24;
+const CMD_FIT_WIDTH: u32 = 25;
+const CMD_PREVIOUS: u32 = 26;
+const CMD_NEXT: u32 = 27;
 const CMD_ASPECT_BASE: u32 = 100;
 const CMD_SPEED_BASE: u32 = 200;
 const CMD_AUDIO_TRACK_BASE: u32 = 1_000;
@@ -280,6 +341,8 @@ enum PickerResult {
 enum DragTarget {
     SeekBar,
     Volume,
+    /// What does not play, or its scrollbar.
+    Still,
 }
 
 #[derive(Clone, Copy)]
@@ -442,14 +505,14 @@ pub(crate) fn compute_animation_decision(
         || over_chrome
         || pointer_recently_active;
 
-    let should_animate = if minimized || modal_open {
+    let should_animate = if minimized {
         false
     } else {
         active_rendering
             || motion_moving
             || chrome_animating
             || pending_presenter_resize
-            || (playing_video && hud_wanted && !over_chrome && !dragging)
+            || (playing_video && pointer_recently_active && !over_chrome && !dragging)
     };
 
     AnimationDecision {
@@ -458,14 +521,18 @@ pub(crate) fn compute_animation_decision(
     }
 }
 
-/// How long after a film opened it plays with all it needs.
+/// How long after a film opened it plays with all it needs, and a menu that closed is not missed.
 const SETTLES_AFTER: Duration = Duration::from_secs(3);
 
-/// Gives back the memory nothing uses any more, on a thread of its own: the film goes on.
-fn settle_memory_aside() {
+/// Gives back the memory nothing uses any more, `after` a while and on a thread of its own: the
+/// film goes on, and a window at rest draws nothing for it.
+fn settle_memory_aside(after: Duration) {
     let _ = std::thread::Builder::new()
         .name("mako-media-settle".into())
-        .spawn(crate::dpi::settle_memory);
+        .spawn(move || {
+            std::thread::sleep(after);
+            crate::dpi::settle_memory();
+        });
 }
 
 /// Drops the CPU overlay framebuffer and pending damage while the window is minimized so
@@ -503,6 +570,9 @@ fn control_damage_rect(layout: &Layout, ctrl: Control) -> RectF {
         | Control::SpeedMenu
         | Control::SubtitlesMenu
         | Control::Fullscreen
+        | Control::ZoomOut
+        | Control::ZoomLevel
+        | Control::ZoomIn
         | Control::SeekBar
         | Control::VolumeSlider => hud_capsule_bounds(layout),
     }
@@ -586,6 +656,13 @@ struct MediaApp {
     smtc: Option<MediaSmtcPublisher>,
     sleep_guard: DisplaySleepGuard,
     wake_handle: AppWakeHandle,
+
+    /// What shows and does not play. While it does, the session is idle.
+    still: Option<StillView>,
+    /// What the controls last told of it.
+    still_shown: (Shown, Option<StillControls>),
+    title_dirty: bool,
+    wake_cb: crate::media::WakeCallback,
 
     // Domain models
     session: PlaybackSession,
@@ -685,7 +762,7 @@ impl MediaApp {
         let wake_for_backend = wake_handle;
         let wake_cb: crate::media::WakeCallback = Arc::new(move || wake_for_backend.wake());
         let backend = AdaptiveMediaBackend::new(None).with_event_waker(Arc::clone(&wake_cb));
-        let thumb_worker = ThumbnailWorker::new(Some(wake_cb));
+        let thumb_worker = ThumbnailWorker::new(Some(Arc::clone(&wake_cb)));
 
         let mut session = PlaybackSession::new();
         let _ = session.apply(TransportCommand::SetVolume(prefs.volume));
@@ -714,6 +791,7 @@ impl MediaApp {
             full_screen: window.is_full_screen(),
             has_media: false,
             has_video: false,
+            still: None,
             hud_alpha: 1.0,
             playlist_progress: 0.0,
             playlist_len: 0,
@@ -738,6 +816,10 @@ impl MediaApp {
             smtc,
             sleep_guard: DisplaySleepGuard::new(),
             wake_handle,
+            still: None,
+            still_shown: (Shown::default(), None),
+            title_dirty: false,
+            wake_cb,
             session,
             playlist,
             clock,
@@ -932,7 +1014,7 @@ impl MediaApp {
     fn open_paths(&mut self, paths: &[PathBuf], enqueue: bool) {
         let mut media_paths = Vec::new();
         let mut sub_paths = Vec::new();
-        for p in paths {
+        for p in paths.iter().flat_map(|p| listed(p)) {
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 let sf = SubtitleFormat::from_extension(ext);
                 if !matches!(sf, SubtitleFormat::Unknown) && !sf.is_bitmap() {
@@ -940,7 +1022,7 @@ impl MediaApp {
                     continue;
                 }
             }
-            media_paths.push(p.clone());
+            media_paths.push(p);
         }
 
         if !sub_paths.is_empty()
@@ -957,19 +1039,14 @@ impl MediaApp {
         }
 
         if media_paths.is_empty() {
+            // Subtitles with no film to go with are read.
+            media_paths = sub_paths.into_iter().map(|(path, _)| path).collect();
+        }
+        if media_paths.is_empty() {
             return;
         }
-        let entries: Vec<(PathBuf, String)> = media_paths
-            .iter()
-            .map(|p| {
-                let name = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                (p.clone(), name)
-            })
-            .collect();
+        let entries: Vec<(PathBuf, String)> = media_paths.iter().map(|p| listed_as(p)).collect();
+        let is_alone = entries.len() == 1;
         if enqueue && !self.playlist.is_empty() {
             for (path, name) in entries {
                 self.playlist.push(path, name);
@@ -981,11 +1058,136 @@ impl MediaApp {
         self.persist_prefs();
         self.playlist.replace_all(entries, unix_secs_now().max(1));
         self.refresh_playlist_titles();
-        if let Some(first) = self.playlist.current().map(|i| i.source.clone()) {
-            self.dispatch_command(TransportCommand::Open {
-                path: first,
-                autoplay: true,
-            });
+        self.open_current(is_alone);
+    }
+
+    /// Opens the item the list is at: what plays goes to the engine, and the rest is looked at.
+    /// With `beside`, a picture brings the others of its folder.
+    fn open_current(&mut self, beside: bool) {
+        let Some(path) = self.playlist.current().map(|item| item.source.clone()) else {
+            return;
+        };
+        match kind_of_file(&path) {
+            Kind::Film | Kind::Sound => {
+                self.still = None;
+                self.dispatch_command(TransportCommand::Open {
+                    path,
+                    autoplay: true,
+                });
+            }
+            // A list whose files are not there.
+            Kind::List => self.open_still(path, Kind::Text, false),
+            kind => self.open_still(path, kind, beside && kind == Kind::Picture),
+        }
+    }
+
+    fn open_still(&mut self, path: PathBuf, kind: Kind, beside: bool) {
+        // What played goes, with its engine, its sound and its place in the memory of the display.
+        // Where it was is kept first: once it stopped, nobody knows.
+        if self.session.source().is_some() {
+            self.persist_prefs();
+            self.dispatch_command(TransportCommand::Stop);
+        }
+        self.status_notice = None;
+        let wake = Arc::clone(&self.wake_cb);
+        self.still = StillView::open(path, kind, beside, wake, self.still.take());
+        self.still_shown = (Shown::default(), None);
+        self.refresh_cached_strings();
+        self.title_dirty = true;
+        self.damage.mark_full();
+    }
+
+    /// Takes what was read of the file that is looked at.
+    fn hear_still(&mut self) {
+        let Some(still) = self.still.as_mut() else {
+            return;
+        };
+        let news = still.hear(self.scene.engine());
+        if let Some(rect) = news.redraw {
+            self.damage.mark(rect);
+        }
+        let Some(files) = news.beside.filter(|_| self.playlist.len() == 1) else {
+            return;
+        };
+        let Some(at) = files.iter().position(|file| file == still.path()) else {
+            return;
+        };
+        let from = at.saturating_sub(BESIDE);
+        let near = &files[from..(at + BESIDE).min(files.len())];
+        self.playlist
+            .replace_all(near.iter().map(|p| listed_as(p)), unix_secs_now().max(1));
+        self.playlist.select(at - from);
+        self.refresh_playlist_titles();
+        self.damage.mark(self.layout.playlist_drawer);
+    }
+
+    fn still_controls(&self) -> Option<StillControls> {
+        let still = self.still.as_ref()?;
+        let (at, len) = (
+            self.playlist.current_index().unwrap_or(0),
+            self.playlist.len(),
+        );
+        let goes_round =
+            len > 1 && (self.playlist.repeat_mode() != RepeatMode::Off || self.playlist.is_shuffle());
+        Some(StillControls {
+            can_previous: goes_round || at > 0 || still.can_turn(false),
+            can_next: goes_round || at + 1 < len || still.can_turn(true),
+            moves: still.shown().moves,
+        })
+    }
+
+    /// Fits what is looked at to the window, asks for what is missing of it and tells the controls.
+    fn sync_still(&mut self, window: &MakoAppWindow) {
+        let Some(still) = self.still.as_mut() else {
+            return;
+        };
+        still.wakes(!self.minimized);
+        if self.minimized {
+            return;
+        }
+        let area = self.layout.still_area(window.is_full_screen());
+        if still.settle(area, self.dpi_scale, self.scene.engine()) {
+            self.damage.mark(area);
+        }
+        let shown = still.shown();
+        let now = (shown, self.still_controls());
+        if now != self.still_shown {
+            let was = self.still_shown.0;
+            if (was.page, was.is_cut) != (shown.page, shown.is_cut) {
+                self.damage.mark(top_bar_bounds(&self.layout));
+            }
+            // What moves has one more button, and the capsule is wider with it.
+            self.recompute_layout(window);
+            self.damage.mark(hud_capsule_bounds(&self.layout));
+            self.still_shown = now;
+        }
+    }
+
+    /// The next page, or the next file after the last one.
+    fn go(&mut self, forward: bool) {
+        if self.still.as_mut().is_some_and(|still| still.turn(forward)) {
+            return;
+        }
+        if forward {
+            self.play_next_item();
+        } else {
+            self.play_previous_item();
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if let Some(still) = self.still.as_mut() {
+            still.toggle_play();
+        } else {
+            self.dispatch_command(TransportCommand::TogglePlayPause);
+        }
+    }
+
+    /// Changes how large what is looked at shows, and draws it.
+    fn with_still(&mut self, change: impl FnOnce(&mut StillView, &mut TextEngine)) {
+        if let Some(still) = self.still.as_mut() {
+            change(still, self.scene.engine());
+            self.damage.mark(still.area());
         }
     }
 
@@ -1126,27 +1328,15 @@ impl MediaApp {
                 self.dispatch_command(TransportCommand::Seek(SeekTarget::AbsoluteUs(0)));
             }
             PreviousAction::SelectIndex(_) => {
-                if let Some(item) = self.playlist.current() {
-                    let path = item.source.clone();
-                    self.dispatch_command(TransportCommand::Open {
-                        path,
-                        autoplay: true,
-                    });
-                }
+                self.open_current(false);
             }
             PreviousAction::None => {}
         }
     }
 
     fn play_next_item(&mut self) {
-        if self.playlist.next_manual().is_some()
-            && let Some(item) = self.playlist.current()
-        {
-            let path = item.source.clone();
-            self.dispatch_command(TransportCommand::Open {
-                path,
-                autoplay: true,
-            });
+        if self.playlist.next_manual().is_some() {
+            self.open_current(false);
         }
     }
 
@@ -1198,14 +1388,14 @@ impl MediaApp {
             self.strings().filter_media_files.to_string()
         };
         let pattern = if subtitles {
-            SUBTITLE_FILE_PATTERN
+            SUBTITLE_FILE_PATTERN.to_string()
         } else {
-            MEDIA_FILE_PATTERN
+            media_file_pattern()
         };
         let _ = std::thread::Builder::new()
             .name("mako-media-picker".into())
             .spawn(move || {
-                if let Some(path) = pick_open_path(&[(label.as_str(), pattern)]) {
+                if let Some(path) = pick_open_path(&[(label.as_str(), pattern.as_str())]) {
                     let msg = if subtitles {
                         PickerResult::SubtitleFile(path)
                     } else {
@@ -1240,9 +1430,7 @@ impl MediaApp {
                     self.open_paths(&paths, enqueue);
                     window.focus_and_restore();
                 }
-                MediaMessage::TogglePlayPause => {
-                    self.dispatch_command(TransportCommand::TogglePlayPause);
-                }
+                MediaMessage::TogglePlayPause => self.toggle_play(),
                 MediaMessage::AppearanceChanged { appearance } => {
                     self.apply_appearance(window, appearance);
                 }
@@ -1475,14 +1663,8 @@ impl MediaApp {
                     self.audio_sink.pause();
                     self.clock.set_paused(true, now_us);
                     self.persist_prefs();
-                    if self.playlist.next_on_eos().is_some()
-                        && let Some(item) = self.playlist.current()
-                    {
-                        let next_path = item.source.clone();
-                        self.dispatch_command(TransportCommand::Open {
-                            path: next_path,
-                            autoplay: true,
-                        });
+                    if self.playlist.next_on_eos().is_some() {
+                        self.open_current(false);
                     } else {
                         self.damage.mark(hud_capsule_bounds(&self.layout));
                         self.damage.mark(status_banner_band(&self.layout));
@@ -1672,7 +1854,9 @@ impl MediaApp {
     }
 
     fn display_title(&self) -> String {
-        if let Some(src) = self.session.source() {
+        if let Some(name) = self.still.as_ref().and_then(|s| s.path().file_name()) {
+            name.to_string_lossy().into_owned()
+        } else if let Some(src) = self.session.source() {
             let fallback = src
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1683,24 +1867,37 @@ impl MediaApp {
         }
     }
 
+    fn error_text(&self, err: &MediaError) -> &'static str {
+        let s = self.strings();
+        match err {
+            MediaError::NotFound { .. } => s.error_not_found,
+            MediaError::UnsupportedFormat { .. } | MediaError::StreamLimitExceeded { .. } => {
+                s.error_unsupported_format
+            }
+            MediaError::OpenFailed { .. } | MediaError::InvalidPreferences { .. } => {
+                s.error_open_failed
+            }
+            MediaError::DecodeFailed { .. } | MediaError::SeekFailed { .. } => {
+                s.error_decode_failed
+            }
+            MediaError::AudioDeviceUnavailable { .. } => s.error_audio_unavailable,
+        }
+    }
+
     fn status_banner_text(&self) -> Option<String> {
         let s = self.strings();
+        if let Some(still) = &self.still {
+            return match still.failure() {
+                Some(Failure::Locked) => Some(s.error_locked.to_string()),
+                Some(Failure::Other(err)) => Some(self.error_text(err).to_string()),
+                None => still.is_slow().then(|| s.status_loading.to_string()),
+            };
+        }
         match self.session.state() {
             PlaybackState::Loading { .. } => Some(s.status_loading.to_string()),
             PlaybackState::Buffering { .. } => Some(s.status_buffering.to_string()),
             PlaybackState::Ended => Some(s.status_ended.to_string()),
-            PlaybackState::Error(err) => Some(match err {
-                MediaError::NotFound { .. } => s.error_not_found.to_string(),
-                MediaError::UnsupportedFormat { .. } | MediaError::StreamLimitExceeded { .. } => {
-                    s.error_unsupported_format.to_string()
-                }
-                MediaError::OpenFailed { .. } => s.error_open_failed.to_string(),
-                MediaError::DecodeFailed { .. } | MediaError::SeekFailed { .. } => {
-                    s.error_decode_failed.to_string()
-                }
-                MediaError::AudioDeviceUnavailable { .. } => s.error_audio_unavailable.to_string(),
-                MediaError::InvalidPreferences { .. } => s.error_open_failed.to_string(),
-            }),
+            PlaybackState::Error(err) => Some(self.error_text(err).to_string()),
             _ => self
                 .status_notice
                 .as_ref()
@@ -1718,6 +1915,7 @@ impl MediaApp {
             has_media: self.session.state().has_loaded_media()
                 || matches!(self.session.state(), PlaybackState::Loading { .. }),
             has_video: self.metadata.has_video,
+            still: self.still_controls(),
             hud_alpha: self.motion.hud_alpha.value,
             playlist_progress: self.motion.playlist_slide.value,
             playlist_len: self.playlist.len(),
@@ -1737,9 +1935,9 @@ impl MediaApp {
             self.minimized,
             modal_open,
             self.pending_menu.is_some(),
-            playing_video,
+            playing_video || self.still.is_some(),
             self.session.state().is_active_rendering(),
-            self.motion.is_moving(),
+            self.motion.is_moving() || self.still.as_ref().is_some_and(StillView::is_moving),
             self.chrome_anim.is_animating(),
             self.pending_presenter_resize,
             self.dragging.is_some(),
@@ -1779,14 +1977,13 @@ impl MediaApp {
         // The targets above may have just moved: at the end of a film, or paused from the keyboard,
         // nothing else asks for the frames that bring the controls back. A notice goes by itself.
         let settling = !self.minimized
-            && !modal_open
             && (self.motion.is_moving() || self.status_notice.is_some() || self.scrub.is_waiting());
         window.set_animating(decision.should_animate || settling);
 
         let want_hidden = !self.minimized
             && !modal_open
             && self.pending_menu.is_none()
-            && playing_video
+            && (playing_video || (self.still.is_some() && window.is_full_screen()))
             && self.motion.hud_alpha.value < 0.05
             && !over_chrome;
         if want_hidden != self.cursor_hidden {
@@ -1874,10 +2071,12 @@ impl MediaApp {
                 (None, None, None, None)
             };
 
+        // Over what does not play, the controls come and go as they do over a film.
+        let over_still = self.still.is_some();
         let input = DynamicUiInput {
             layout: &self.layout,
-            has_media,
-            has_video,
+            has_media: has_media || over_still,
+            has_video: has_video || over_still,
             position_us,
             duration_us: self.session.duration_us(),
             hud_alpha: self.motion.hud_alpha.value,
@@ -1962,7 +2161,7 @@ impl MediaApp {
         };
 
         // Keep visual snapshot synchronized with what we are about to paint.
-        let effective_alpha = if !has_media || !has_video {
+        let effective_alpha = if self.still.is_none() && !(has_media && has_video) {
             1.0
         } else {
             self.motion.hud_alpha.value.clamp(0.0, 1.0)
@@ -2004,15 +2203,23 @@ impl MediaApp {
         self.visual.scrub_thumb_stamp = scrub_thumb.as_ref().map(|t| (t.pts_us, t.width, t.height));
         self.visual.status_banner = status_banner.clone();
 
+        let still_caption = self.still.as_ref().and_then(|still| {
+            let shown = still.shown();
+            shown
+                .page
+                .map(|(page, of)| fill(strings.page_of, &[&page, &of]))
+                .or_else(|| shown.is_cut.then(|| strings.text_cut.to_string()))
+        });
         let view = MediaView {
             strings,
             tokens: &self.tokens,
             lights: &self.lights,
             title: &self.cached_title,
-            subtitle_caption: chapter_caption,
+            subtitle_caption: still_caption.as_deref().or(chapter_caption),
             state: self.session.state(),
             has_media,
             has_video,
+            still: self.still.as_ref(),
             position_us,
             duration_us: self.session.duration_us(),
             volume: self.session.volume(),
@@ -2083,9 +2290,12 @@ impl MediaApp {
                     });
                 }
             }
-            Control::PlayPause => self.dispatch_command(TransportCommand::TogglePlayPause),
-            Control::Previous => self.play_previous_item(),
-            Control::Next => self.play_next_item(),
+            Control::PlayPause => self.toggle_play(),
+            Control::Previous => self.go(false),
+            Control::Next => self.go(true),
+            Control::ZoomOut => self.with_still(|still, engine| still.zoom_by(-1.0, None, engine)),
+            Control::ZoomLevel => self.with_still(StillView::toggle_size),
+            Control::ZoomIn => self.with_still(|still, engine| still.zoom_by(1.0, None, engine)),
             Control::StepBack => {
                 self.dispatch_command(TransportCommand::StepFrame { forward: false });
             }
@@ -2127,12 +2337,8 @@ impl MediaApp {
                 self.damage.mark(self.layout.playlist_drawer);
             }
             Control::PlaylistRow(idx) => {
-                if let Some(item) = self.playlist.select(idx) {
-                    let path = item.source.clone();
-                    self.dispatch_command(TransportCommand::Open {
-                        path,
-                        autoplay: true,
-                    });
+                if self.playlist.select(idx).is_some() {
+                    self.open_current(false);
                 }
             }
             Control::SeekBar | Control::VolumeSlider => {}
@@ -2358,6 +2564,75 @@ impl MediaApp {
             ]
         };
 
+        let last_items = || -> [GlassMenuEntry; 2] {
+            [
+                item(
+                    CMD_TOGGLE_PLAYLIST,
+                    s.menu_playlist.to_string(),
+                    GlassMenuIcon::ViewList,
+                    self.playlist_open,
+                    true,
+                ),
+                item(
+                    CMD_FULLSCREEN,
+                    if full_screen {
+                        s.exit_fullscreen.to_string()
+                    } else {
+                        s.fullscreen.to_string()
+                    },
+                    GlassMenuIcon::Maximize,
+                    full_screen,
+                    true,
+                ),
+            ]
+        };
+
+        if let Some((still, can)) = self.still.as_ref().zip(self.still_controls()) {
+            let row = |id: u32, label: &str, icon: GlassMenuIcon, checked: bool, enabled: bool| {
+                item(id, label.to_string(), icon, checked, enabled)
+            };
+            let shown = still.shown();
+            let mut entries = Vec::new();
+            if shown.moves {
+                let label = if shown.plays { s.pause } else { s.play };
+                entries.push(row(CMD_PLAY_PAUSE, label, GlassMenuIcon::None, false, true));
+                entries.push(GlassMenuEntry::Separator);
+            }
+            entries.push(row(CMD_OPEN_FILE, s.open_file, GlassMenuIcon::Open, false, true));
+            entries.push(GlassMenuEntry::Separator);
+            let is_true = shown.percent == 100;
+            entries.push(row(CMD_ZOOM_IN, s.zoom_in, GlassMenuIcon::ZoomIn, false, true));
+            entries.push(row(CMD_ZOOM_OUT, s.zoom_out, GlassMenuIcon::ZoomOut, false, true));
+            entries.push(row(
+                CMD_ACTUAL_SIZE,
+                s.actual_size,
+                GlassMenuIcon::ActualSize,
+                is_true,
+                true,
+            ));
+            if !still.is_words() {
+                let follows = still.follows();
+                for (id, label, fit) in [
+                    (CMD_FIT_WINDOW, s.fit_window, Fit::Whole),
+                    (CMD_FIT_WIDTH, s.fit_width, Fit::Width),
+                ] {
+                    entries.push(row(id, label, GlassMenuIcon::None, follows == fit, true));
+                }
+            }
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(row(
+                CMD_PREVIOUS,
+                s.previous,
+                GlassMenuIcon::Back,
+                false,
+                can.can_previous,
+            ));
+            entries.push(row(CMD_NEXT, s.next, GlassMenuIcon::Forward, false, can.can_next));
+            entries.push(GlassMenuEntry::Separator);
+            entries.extend(last_items());
+            return entries;
+        }
+
         match kind {
             PendingMenuKind::Speed { .. } => speed_items(),
             PendingMenuKind::Subtitles { .. } => subtitle_items(),
@@ -2504,7 +2779,14 @@ impl MediaApp {
 
     fn apply_menu_command(&mut self, window: &mut MakoAppWindow, id: u32) {
         match id {
-            CMD_PLAY_PAUSE => self.dispatch_command(TransportCommand::TogglePlayPause),
+            CMD_PLAY_PAUSE => self.toggle_play(),
+            CMD_ZOOM_IN => self.with_still(|still, engine| still.zoom_by(1.0, None, engine)),
+            CMD_ZOOM_OUT => self.with_still(|still, engine| still.zoom_by(-1.0, None, engine)),
+            CMD_ACTUAL_SIZE => self.with_still(StillView::true_size),
+            CMD_FIT_WINDOW => self.with_still(|still, engine| still.fit(Fit::Whole, engine)),
+            CMD_FIT_WIDTH => self.with_still(|still, engine| still.fit(Fit::Width, engine)),
+            CMD_PREVIOUS => self.go(false),
+            CMD_NEXT => self.go(true),
             CMD_STOP => self.dispatch_command(TransportCommand::Stop),
             CMD_OPEN_FILE => self.spawn_file_picker(false),
             CMD_LOAD_SUBTITLE => self.spawn_file_picker(true),
@@ -2627,12 +2909,56 @@ impl MediaApp {
         }
     }
 
+    /// The keys of what is looked at. `false` when `key` is none of them.
+    fn handle_still_key(&mut self, key: u16) -> bool {
+        let Some(still) = self.still.as_mut() else {
+            return false;
+        };
+        match key {
+            vk::UP | vk::DOWN => still.arrow_up_down(key == vk::DOWN),
+            vk::PAGE_UP | vk::PAGE_DOWN => still.screen(key == vk::PAGE_DOWN),
+            vk::HOME | vk::END => still.go_to_end(key == vk::END),
+            // On a button, the space bar pushes it.
+            vk::SPACE if self.focused.is_none() && !still.shown().moves => still.screen(true),
+            _ => {
+                self.last_pointer_activity = Instant::now();
+                let zoom = match key {
+                    vk::OEM_PLUS | vk::ADD => 1.0,
+                    vk::OEM_MINUS | vk::SUBTRACT => -1.0,
+                    VK_0 | vk::NUMPAD0 => {
+                        self.with_still(StillView::natural_size);
+                        return true;
+                    }
+                    VK_1 | VK_NUMPAD1 => {
+                        self.with_still(StillView::true_size);
+                        return true;
+                    }
+                    vk::LEFT | vk::RIGHT => {
+                        let forward = key == vk::RIGHT;
+                        if still.arrow_sideways(forward) {
+                            self.damage.mark(still.area());
+                        } else {
+                            self.go(forward);
+                        }
+                        return true;
+                    }
+                    _ => return false,
+                };
+                self.with_still(|still, engine| still.zoom_by(zoom, None, engine));
+                return true;
+            }
+        }
+        // What is far is jumped to, and no frame follows that would draw it.
+        self.damage.mark(still.area());
+        true
+    }
+
     fn handle_key(&mut self, window: &mut MakoAppWindow, key: u16, mods: WinModifiers) {
-        self.last_pointer_activity = Instant::now();
         // Keep system shortcuts intact (Alt+F4, Alt+Space).
-        if mods.alt {
+        if mods.alt || self.handle_still_key(key) {
             return;
         }
+        self.last_pointer_activity = Instant::now();
         match key {
             vk::TAB => {
                 let prev_focused = self.focused;
@@ -2672,7 +2998,7 @@ impl MediaApp {
             VK_RETURN => {
                 if let Some(ctrl) = self.focused {
                     self.activate_control(window, ctrl);
-                } else if !self.session.state().has_loaded_media() {
+                } else if !self.session.state().has_loaded_media() && self.still.is_none() {
                     self.spawn_file_picker(false);
                 }
             }
@@ -2682,10 +3008,10 @@ impl MediaApp {
                 {
                     self.activate_control(window, ctrl);
                 } else {
-                    self.dispatch_command(TransportCommand::TogglePlayPause);
+                    self.toggle_play();
                 }
             }
-            VK_K => self.dispatch_command(TransportCommand::TogglePlayPause),
+            VK_K => self.toggle_play(),
             VK_J => {
                 self.dispatch_command(TransportCommand::Seek(SeekTarget::RelativeUs(-10_000_000)));
             }
@@ -2777,6 +3103,7 @@ impl MediaApp {
     }
 
     fn shutdown(&mut self) {
+        self.still = None;
         self.persist_prefs();
         self.sleep_guard.set_inhibit(false);
         self.backend.close();
@@ -2816,8 +3143,9 @@ impl AppWindowHandler for MediaApp {
     }
 
     fn cursor_shape(&self) -> WinCursor {
-        if self.metadata.has_video
-            && self.session.state().is_active_rendering()
+        let fills_display = self.still.is_some() && self.last_full_screen;
+        if (fills_display
+            || (self.metadata.has_video && self.session.state().is_active_rendering()))
             && self.motion.hud_alpha.value < 0.05
             && !self.layout.is_over_chrome(
                 self.last_pointer.0,
@@ -2869,8 +3197,14 @@ impl AppWindowHandler for MediaApp {
                             let vol = self.layout.volume_at(x);
                             self.dispatch_command(TransportCommand::SetVolume(vol));
                         }
+                        DragTarget::Still => self.with_still(|still, _| still.drag(x, y)),
                     }
                 } else {
+                    if let Some(still) = self.still.as_mut()
+                        && still.hover(x, y)
+                    {
+                        self.damage.mark(still.area());
+                    }
                     let next_hover = self.layout.hit_test(x, y);
                     if next_hover != self.hovered {
                         if let Some(prev) = self.hovered {
@@ -2902,6 +3236,11 @@ impl AppWindowHandler for MediaApp {
             }
             AppWindowEvent::MouseLeave => {
                 self.last_pointer = POINTER_AWAY;
+                if let Some(still) = self.still.as_mut()
+                    && still.hover(POINTER_AWAY.0, POINTER_AWAY.1)
+                {
+                    self.damage.mark(still.area());
+                }
                 if self.lights.state.on_pointer_leave() {
                     self.chrome_anim.sync_targets(&self.lights.state);
                     self.damage.mark(top_bar_bounds(&self.layout));
@@ -2917,6 +3256,7 @@ impl AppWindowHandler for MediaApp {
                 }
             }
             AppWindowEvent::CaptureLost => {
+                self.with_still(|still, _| still.let_go());
                 if self.dragging.take().is_some() {
                     let _ = self.scrub.on_drag_end(false);
                     self.damage.mark(hud_capsule_bounds(&self.layout));
@@ -2969,8 +3309,20 @@ impl AppWindowHandler for MediaApp {
                             }
                             _ => {}
                         }
-                    } else if let Some(prev) = self.focused.take() {
-                        self.damage.mark(control_damage_rect(&self.layout, prev));
+                    } else {
+                        if let Some(prev) = self.focused.take() {
+                            self.damage.mark(control_damage_rect(&self.layout, prev));
+                        }
+                        let is_over = self.layout.is_over_chrome(x, y, self.playlist_open);
+                        let shows = self.motion.hud_alpha.value > 0.15;
+                        if let Some(still) = self.still.as_mut()
+                            && !(is_over && shows)
+                            && still.press(x, y)
+                        {
+                            self.dragging = Some(DragTarget::Still);
+                            window.capture_pointer();
+                            self.damage.mark(still.area());
+                        }
                     }
                 }
             }
@@ -3002,6 +3354,8 @@ impl AppWindowHandler for MediaApp {
                                     SeekTarget::AbsoluteUs(final_pts),
                                 ));
                             }
+                        } else if matches!(drag, DragTarget::Still) {
+                            self.with_still(|still, _| still.let_go());
                         } else {
                             self.persist_prefs();
                         }
@@ -3022,7 +3376,13 @@ impl AppWindowHandler for MediaApp {
                     self.damage.mark_full();
                 }
             }
-            AppWindowEvent::Wheel { x, y, delta_y, .. } => {
+            AppWindowEvent::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                mods,
+            } => {
                 if self.dragging.is_none() {
                     if self.playlist_open && self.layout.playlist_list_rect.contains(x, y) {
                         let content_h = self.playlist.len() as f32
@@ -3032,6 +3392,9 @@ impl AppWindowHandler for MediaApp {
                         self.playlist_scroll_px =
                             (self.playlist_scroll_px - delta_y * 40.0).clamp(0.0, max_scroll);
                         self.damage.mark(self.layout.playlist_drawer);
+                    } else if self.still.is_some() {
+                        let (turned, held) = ((delta_x, delta_y), (mods.ctrl, mods.shift));
+                        self.with_still(|still, engine| still.wheel((x, y), turned, held, engine));
                     } else {
                         let next = if delta_y > 0.0 {
                             self.session.volume().step_up().as_f32()
@@ -3089,7 +3452,10 @@ impl AppWindowHandler for MediaApp {
                 if let Some(film) = &self.presenter {
                     film.rest();
                 }
-                settle_memory_aside();
+                if let Some(still) = self.still.as_mut() {
+                    still.rest();
+                }
+                settle_memory_aside(Duration::ZERO);
                 self.sleep_guard.set_inhibit(false);
                 window.set_animating(false);
             }
@@ -3113,6 +3479,7 @@ impl AppWindowHandler for MediaApp {
                     self.damage.mark(top_bar_bounds(&self.layout));
                 }
                 if !focused && self.dragging.take().is_some() {
+                    self.with_still(|still, _| still.let_go());
                     window.release_pointer();
                     let _ = self.scrub.on_drag_end(false);
                     self.damage.mark(hud_capsule_bounds(&self.layout));
@@ -3139,6 +3506,7 @@ impl AppWindowHandler for MediaApp {
             }
             AppWindowEvent::WorkerWake => {
                 self.drain_async_channels(window);
+                self.hear_still();
                 self.present_pending_video_frames(false);
             }
             AppWindowEvent::AnimationTick => {
@@ -3147,6 +3515,7 @@ impl AppWindowHandler for MediaApp {
                 self.last_tick = now;
 
                 self.drain_async_channels(window);
+                self.hear_still();
                 self.present_pending_video_frames(false);
 
                 // Poll debounced scrub hover thumbnail dispatch (video streams only).
@@ -3163,6 +3532,11 @@ impl AppWindowHandler for MediaApp {
                 }
 
                 let pref = self.motion_pref();
+                if let Some(still) = self.still.as_mut()
+                    && still.step(dt, pref)
+                {
+                    self.damage.mark(still.area());
+                }
                 let prev_seek_knob = self.motion.seek_knob.value;
                 let prev_vol_knob = self.motion.vol_knob.value;
                 let prev_drawer = self.motion.playlist_slide.value;
@@ -3190,7 +3564,7 @@ impl AppWindowHandler for MediaApp {
                 }
                 if self.memory_settles_at.is_some_and(|at| now >= at) {
                     self.memory_settles_at = None;
-                    settle_memory_aside();
+                    settle_memory_aside(Duration::ZERO);
                 }
                 if self.chrome_anim.is_animating() {
                     self.chrome_anim.step(dt);
@@ -3220,6 +3594,10 @@ impl AppWindowHandler for MediaApp {
             | AppWindowEvent::FilesOver(_) => {}
         }
 
+        if std::mem::take(&mut self.title_dirty) {
+            self.update_window_title(window);
+        }
+        self.sync_still(window);
         if !self.minimized {
             self.sync_glass_backdrop_width(window);
             self.sync_dynamic_ui_damage();
@@ -3256,10 +3634,9 @@ impl AppWindowHandler for MediaApp {
         let modal_open = Rc::clone(&self.modal_open);
         let wake = self.wake_handle;
 
-        // Pause the host's 120 Hz animation loop before handing control to the glass menu's own
-        // modal loop so hover/fade/dismiss animations never compete on the same UI thread.
+        // The film goes on behind the menu: the menu's own loop hands this window its ticks, after
+        // its own frames, and showing a frame of the film waits for nothing.
         self.modal_open.set(true);
-        window.set_animating(false);
 
         Some(Box::new(move || {
             let backdrop = GlassBackdropContext {
@@ -3281,11 +3658,13 @@ impl AppWindowHandler for MediaApp {
                 backdrop,
             );
             modal_open.set(false);
+            // What its glass took of the screen.
+            settle_memory_aside(SETTLES_AFTER);
             if let Some(cmd) = chosen {
                 *out_slot.borrow_mut() = Some(cmd);
             }
-            // Always wake the host so `update_animation_targets` resumes video pacing even when
-            // the menu was dismissed without choosing an item.
+            // Always wake the host, also when nothing was chosen: the controls only stay for as
+            // long as the menu is open.
             wake.wake();
             None
         }))
@@ -3295,6 +3674,61 @@ impl AppWindowHandler for MediaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_asks_for_no_frames_at_rest_and_the_controls_over_it_go() {
+        let decide = |motion_moving, playlist_open, recently| {
+            compute_animation_decision(
+                false,
+                false,
+                false,
+                true,
+                false,
+                motion_moving,
+                false,
+                false,
+                false,
+                playlist_open,
+                false,
+                recently,
+            )
+        };
+        let touched = decide(false, false, true);
+        assert!(touched.hud_wanted && touched.should_animate);
+        let rests = decide(false, false, false);
+        assert!(!rests.hud_wanted && !rests.should_animate);
+        // With the list open the controls stay, and nothing has to be drawn for that.
+        let listed = decide(false, true, false);
+        assert!(listed.hud_wanted && !listed.should_animate);
+        assert!(decide(true, false, false).should_animate);
+    }
+
+    #[test]
+    fn a_list_opens_its_files_and_one_with_none_left_opens_itself() {
+        let folder = std::env::temp_dir().join(format!("mako-media-list-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (song, list, lost) = (
+            folder.join("a song.mp3"),
+            folder.join("list.m3u"),
+            folder.join("lost.m3u"),
+        );
+        std::fs::write(&song, b"x").unwrap();
+        std::fs::create_dir_all(folder.join("other")).unwrap();
+        std::fs::write(&list, "#EXTM3U\r\nother/../a song.mp3\r\ngone.mp3\r\n").unwrap();
+        std::fs::write(&lost, "gone.mp3\n").unwrap();
+        assert_eq!(listed(&list), std::slice::from_ref(&song));
+        assert_eq!(listed(&lost), std::slice::from_ref(&lost));
+        assert_eq!(listed(&song), std::slice::from_ref(&song));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_file_dialog_offers_every_kind_of_file() {
+        let pattern = media_file_pattern();
+        for kind in ["*.mkv", "*.flac", "*.heic", "*.pdf", "*.cbz", "*.docx", "*.txt", "*.m3u"] {
+            assert!(pattern.split(';').any(|p| p == kind), "{kind}");
+        }
+    }
 
     #[test]
     fn media_motion_springs_settle_to_zero_idle_cost_in_both_full_and_reduced_motion() {
@@ -3339,6 +3773,7 @@ mod tests {
             full_screen: false,
             has_media: true,
             has_video: true,
+            still: None,
             hud_alpha: 0.0,
             playlist_progress: 0.0,
             playlist_len: 0,
@@ -3426,6 +3861,7 @@ mod tests {
             full_screen: false,
             has_media: true,
             has_video: false,
+            still: None,
             hud_alpha: 1.0,
             playlist_progress: 0.0,
             playlist_len: 0,
@@ -3490,7 +3926,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_decision_pauses_when_minimized_or_modal_open_and_keeps_hud_for_menu() {
+    fn the_film_goes_on_behind_a_menu_and_stops_when_minimized_or_at_rest() {
         // Active video playback normally keeps animation pacer running.
         let playing = compute_animation_decision(
             false, false, false, true, true, false, false, false, false, false, false, false,
@@ -3504,12 +3940,19 @@ mod tests {
         );
         assert!(!minimized.should_animate);
 
-        // Open glass menu pauses host pacer while keeping HUD wanted.
+        // An open menu keeps the controls, and the film goes on behind it.
         let modal = compute_animation_decision(
             false, true, false, true, true, true, false, false, false, false, false, false,
         );
-        assert!(!modal.should_animate);
+        assert!(modal.should_animate);
         assert!(modal.hud_wanted);
+
+        // Behind the menu of a paused film nothing moves: 0% GPU/CPU.
+        let modal_at_rest = compute_animation_decision(
+            false, true, false, false, false, false, false, false, false, false, false, false,
+        );
+        assert!(!modal_at_rest.should_animate);
+        assert!(modal_at_rest.hud_wanted);
 
         // Pending menu keeps HUD wanted before modal handoff.
         let pending = compute_animation_decision(
@@ -3543,6 +3986,7 @@ mod tests {
             full_screen: false,
             has_media: true,
             has_video: true,
+            still: None,
             hud_alpha: 1.0,
             playlist_progress: 0.0,
             playlist_len: 0,

@@ -17,6 +17,8 @@ pub(crate) const TOP_BAR_H_DIP: f32 = 44.0;
 pub(crate) const HUD_MAX_W_DIP: f32 = 680.0;
 /// Floating bottom transport HUD capsule height in DIPs.
 pub(crate) const HUD_H_DIP: f32 = 90.0;
+/// Height of the capsule over what does not play, which has no timeline.
+pub(crate) const STILL_HUD_H_DIP: f32 = 48.0;
 /// Margin below the floating HUD capsule in DIPs.
 pub(crate) const HUD_BOTTOM_MARGIN_DIP: f32 = 20.0;
 /// Collapsible right-side playlist drawer width in DIPs.
@@ -42,10 +44,22 @@ pub(crate) enum Control {
     SpeedMenu,
     SubtitlesMenu,
     Fullscreen,
+    ZoomOut,
+    ZoomLevel,
+    ZoomIn,
     PlaylistRepeat,
     PlaylistShuffle,
     PlaylistAdd,
     PlaylistRow(usize),
+}
+
+/// The controls of what does not play: a picture, pages or words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StillControls {
+    pub can_previous: bool,
+    pub can_next: bool,
+    /// It is a picture that moves, and can be held.
+    pub moves: bool,
 }
 
 /// Layout inputs evaluated on resize, DPI change, media load, or playlist drawer animation.
@@ -57,6 +71,7 @@ pub(crate) struct LayoutInput {
     pub full_screen: bool,
     pub has_media: bool,
     pub has_video: bool,
+    pub still: Option<StillControls>,
     pub hud_alpha: f32,
     /// Animated `0.0..=1.0` playlist drawer reveal progress.
     pub playlist_progress: f32,
@@ -138,7 +153,13 @@ impl Layout {
         let stage_rect = RectF::new(0.0, 0.0, stage_w, h);
 
         let mut controls = Vec::with_capacity(24);
-        let hud_interactive = !input.has_video || !input.has_media || input.hud_alpha > 0.15;
+        let hud_shows = input.hud_alpha > 0.15;
+        let hud_interactive = !input.has_video || !input.has_media || hud_shows;
+        // Over what does not play, the title stays unless it fills the display.
+        let top_interactive = match input.still {
+            Some(_) => !input.full_screen || hud_shows,
+            None => hud_interactive,
+        };
 
         // Top-right utility buttons (always pixel-snapped inside top_bar).
         let top_btn = snap(28.0);
@@ -158,17 +179,23 @@ impl Layout {
         let title_w = (playlist_btn_rect.x - lights_right - snap(16.0)).max(0.0);
         let title_rect = RectF::new(lights_right + snap(8.0), 0.0, title_w, top_h);
 
-        if hud_interactive {
+        if top_interactive {
             controls.push(ControlRect {
                 control: Control::PlaylistToggle,
-                rect: playlist_btn_rect,
+                rect: if input.still.is_some() {
+                    top_subs_rect
+                } else {
+                    playlist_btn_rect
+                },
                 enabled: true,
             });
-            controls.push(ControlRect {
-                control: Control::TopSubtitlesMenu,
-                rect: top_subs_rect,
-                enabled: input.has_media,
-            });
+            if input.still.is_none() {
+                controls.push(ControlRect {
+                    control: Control::TopSubtitlesMenu,
+                    rect: top_subs_rect,
+                    enabled: input.has_media,
+                });
+            }
             controls.push(ControlRect {
                 control: Control::TopOptionsMenu,
                 rect: options_rect,
@@ -185,7 +212,7 @@ impl Layout {
             card_w,
             card_h,
         );
-        if !input.has_media {
+        if !input.has_media && input.still.is_none() {
             let open_w = snap(152.0);
             let open_h = snap(34.0);
             let open_rect = RectF::new(
@@ -228,7 +255,7 @@ impl Layout {
         let hud_y = (h - snap(HUD_BOTTOM_MARGIN_DIP) - hud_h)
             .max(top_h + snap(8.0))
             .round();
-        let hud_capsule = RectF::new(hud_x, hud_y, hud_w, hud_h);
+        let mut hud_capsule = RectF::new(hud_x, hud_y, hud_w, hud_h);
 
         let pad_x = snap(16.0);
         let time_w = snap(52.0);
@@ -396,6 +423,52 @@ impl Layout {
             });
         }
 
+        if let Some(still) = input.still {
+            let row_h = snap(STILL_HUD_H_DIP);
+            let bottom = h - snap(HUD_BOTTOM_MARGIN_DIP);
+            let row = [
+                (Control::Previous, btn_sm, still.can_previous),
+                (Control::ZoomOut, btn_sm, true),
+                (Control::ZoomLevel, snap(54.0), true),
+                (Control::ZoomIn, btn_sm, true),
+                (Control::PlayPause, btn_play, true),
+                (Control::Next, btn_sm, still.can_next),
+                (Control::Fullscreen, btn_sm, true),
+            ];
+            let row = row
+                .iter()
+                .filter(|(control, ..)| still.moves || *control != Control::PlayPause);
+            let gap = snap(4.0);
+            let (count, wide) = row
+                .clone()
+                .fold((0.0, 0.0), |(n, sum), (_, w, _)| (n + 1.0, sum + w));
+            let pad = snap(10.0);
+            let capsule_w = wide + gap * (count - 1.0) + pad * 2.0;
+            hud_capsule = RectF::new(
+                ((stage_w - capsule_w) * 0.5).round(),
+                bottom - row_h,
+                capsule_w,
+                row_h,
+            );
+            let mut x = hud_capsule.x + pad;
+            for &(control, wide, enabled) in row {
+                let high = if control == Control::ZoomLevel {
+                    btn_sm
+                } else {
+                    wide
+                };
+                let y = (hud_capsule.center_y() - high * 0.5).round();
+                if hud_shows {
+                    controls.push(ControlRect {
+                        control,
+                        rect: RectF::new(x, y, wide, high),
+                        enabled,
+                    });
+                }
+                x += wide + gap;
+            }
+        }
+
         // Playlist drawer header & rows when visible.
         let header_h = snap(42.0);
         let playlist_list_rect = RectF::new(
@@ -497,6 +570,21 @@ impl Layout {
             .filter(|c| c.enabled)
             .map(|c| c.control)
             .collect()
+    }
+
+    /// Where what does not play shows: under the title, or on all of a full display.
+    pub(crate) fn still_area(&self, full_screen: bool) -> RectF {
+        let top = if full_screen {
+            0.0
+        } else {
+            self.top_bar.bottom()
+        };
+        RectF::new(
+            0.0,
+            top,
+            self.stage_rect.width,
+            (self.height - top).max(1.0),
+        )
     }
 
     /// Computes normalized seek fraction (`0.0..=1.0`) for pointer coordinate `x`.
@@ -630,6 +718,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_controls_of_a_picture_stand_in_their_capsule_at_any_scale() {
+        for (dpi_scale, moves) in [(1.0, false), (1.5, true), (2.0, false), (2.0, true)] {
+            let input = LayoutInput {
+                width: (640.0 * dpi_scale) as u32,
+                height: (400.0 * dpi_scale) as u32,
+                dpi_scale,
+                full_screen: false,
+                has_media: false,
+                has_video: false,
+                still: Some(StillControls {
+                    can_previous: false,
+                    can_next: true,
+                    moves,
+                }),
+                hud_alpha: 1.0,
+                playlist_progress: 0.0,
+                playlist_len: 1,
+                playlist_scroll_px: 0.0,
+            };
+            let layout = Layout::compute(input);
+            let capsule = layout.hud_capsule;
+            let inside: Vec<_> = layout
+                .controls
+                .iter()
+                .filter(|c| capsule.contains(c.rect.center_x(), c.rect.center_y()))
+                .collect();
+            assert_eq!(inside.len(), if moves { 7 } else { 6 });
+            let mut x = capsule.x;
+            for control in inside {
+                assert!(control.rect.x >= x, "{:?} on another one", control.control);
+                assert_eq!(control.rect.x, control.rect.x.round());
+                x = control.rect.right();
+            }
+            assert!(x <= capsule.right() && capsule.right() <= layout.width);
+            for gone in [Control::OpenFile, Control::SeekBar, Control::VolumeSlider] {
+                assert!(layout.rect_of(gone).is_none(), "{gone:?}");
+            }
+            assert!(!layout.rect_of(Control::Previous).unwrap().enabled);
+
+            // Hidden, nothing catches the pointer over the picture; the title bar still does.
+            let hidden = Layout::compute(LayoutInput {
+                hud_alpha: 0.0,
+                ..input
+            });
+            assert_eq!(
+                hidden.hit_test(capsule.center_x(), capsule.center_y()),
+                None
+            );
+            assert!(hidden.rect_of(Control::TopOptionsMenu).is_some());
+            let full = Layout::compute(LayoutInput {
+                hud_alpha: 0.0,
+                full_screen: true,
+                ..input
+            });
+            assert!(full.controls.is_empty());
+            assert_eq!(full.still_area(true).y, 0.0);
+            assert_eq!(hidden.still_area(false).y, hidden.top_bar.bottom());
+        }
+    }
+
+    #[test]
     fn words_go_above_the_controls_while_these_show_and_come_back() {
         let shown = |hud_alpha| {
             Layout::compute(LayoutInput {
@@ -639,6 +788,7 @@ mod tests {
                 full_screen: false,
                 has_media: true,
                 has_video: true,
+                still: None,
                 hud_alpha,
                 playlist_progress: 0.0,
                 playlist_len: 1,
@@ -665,6 +815,7 @@ mod tests {
                 full_screen: false,
                 has_media: true,
                 has_video: true,
+                still: None,
                 hud_alpha: 1.0,
                 playlist_progress: 1.0,
                 playlist_len: 3,
@@ -707,6 +858,7 @@ mod tests {
                 full_screen: false,
                 has_media: true,
                 has_video: false,
+                still: None,
                 hud_alpha: 1.0,
                 playlist_progress: 0.0,
                 playlist_len: 1,
@@ -738,6 +890,7 @@ mod tests {
             full_screen: false,
             has_media: true,
             has_video: false,
+            still: None,
             hud_alpha: 1.0,
             playlist_progress: 0.0,
             playlist_len: 1,

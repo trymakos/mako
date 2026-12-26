@@ -178,3 +178,88 @@ impl MediaBackend for AdaptiveMediaBackend {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// What the player's engine makes of a file: a line for a person to read.
+    fn heard_and_seen(path: &Path) -> String {
+        let format = AudioFormat { sample_rate: 48_000, channels: 2 };
+        let (producer, mut sound, _shared) =
+            crate::media::audio_ring_channel(format, crate::media::DEFAULT_RING_CAPACITY_MS);
+        let gpu = crate::gpu::Gpu::alone_video(None);
+        let mut engine = AdaptiveMediaBackend::new(gpu.map(|gpu| gpu.device().clone()));
+        engine.set_audio_producer(producer, format);
+        engine.open(path, SeekGeneration::new(1), &DecodeLimits::default());
+        let (mut opened, mut picture, mut loudest) = (None, None, 0.0f32);
+        let mut samples = vec![0.0f32; 4096];
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            let mut events = Vec::new();
+            engine.poll_events(&mut events);
+            for event in events {
+                match event {
+                    BackendEvent::Opened(result) => {
+                        opened = Some(result);
+                        engine.play();
+                    }
+                    BackendEvent::Error { error, .. } => return format!("no: {error:?}"),
+                    _ => {}
+                }
+            }
+            if let Some(frame) = engine.pop_video_frame() {
+                picture.get_or_insert((frame.meta.width, frame.meta.height));
+            }
+            let read = sound.read_into_interleaved(&mut samples) * usize::from(format.channels);
+            loudest = samples[..read].iter().fold(loudest, |most, s| most.max(s.abs()));
+            if let Some(opened) = &opened
+                && (picture.is_some() || !opened.metadata.has_video)
+                && (loudest > 0.01 || !opened.metadata.has_audio)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.close();
+        let Some(opened) = opened else { return "no: silence for 8 s".into() };
+        let about = opened.metadata;
+        let ok = (picture.is_some() || !about.has_video)
+            && (loudest > 0.01 || !about.has_audio)
+            && (about.has_video || about.has_audio);
+        format!(
+            "{}: video {} {picture:?}, sound {} {loudest:.2}, {:.1} s",
+            if ok { "ok" } else { "HALF" },
+            about.has_video,
+            about.has_audio,
+            about.duration_us.unwrap_or(0) as f32 / 1e6,
+        )
+    }
+
+    /// Opens each file of the folder `MAKO_MEDIA_SAMPLES`, unseen and unheard, and says how it went.
+    #[test]
+    #[ignore = "needs a folder of files"]
+    fn what_opens() {
+        let folder = std::env::var("MAKO_MEDIA_SAMPLES").expect("MAKO_MEDIA_SAMPLES");
+        let mut files: Vec<_> =
+            std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).collect();
+        files.sort();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(path) =
+                        files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        println!(
+                            "{} | {}",
+                            path.file_name().unwrap().to_string_lossy(),
+                            heard_and_seen(path)
+                        );
+                    }
+                });
+            }
+        });
+    }
+}
