@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use shell_core::calendar::calendar_strings;
 use shell_core::i18n::{
-    media_strings_in, notes_strings_in, sonari_strings_in, space_strings, store_strings,
+    calculator_strings_in, media_strings_in, notes_strings_in, sonari_strings_in, space_strings,
+    store_strings,
 };
 use shell_core::installed_apps::{ListedApp, Listing, Sorter};
 use shell_core::{
@@ -52,10 +53,11 @@ const LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
 };
 
 /// Mako's own apps, by the names of their programs: they sit beside the Dock's.
-const OWN: [&str; 9] = [
+const OWN: [&str; 10] = [
     "mako-finder.exe",
     "mako-sonari.exe",
     "mako-calendar.exe",
+    "mako-calculator.exe",
     "mako-notes.exe",
     "mako-media.exe",
     "mako-activity.exe",
@@ -68,6 +70,7 @@ const OWN: [&str; 9] = [
 fn own_name(file: &str, lang: Language) -> Option<String> {
     Some(match file.to_ascii_lowercase().as_str() {
         "mako-calendar.exe" => calendar_strings(lang).calendar.to_owned(),
+        "mako-calculator.exe" => calculator_strings_in(lang).app_name.to_owned(),
         "mako-notes.exe" => notes_strings_in(lang).app_name.to_owned(),
         "mako-media.exe" => media_strings_in(lang).app_title.to_owned(),
         "mako-activity.exe" => activity_strings_in(lang).app_title.to_owned(),
