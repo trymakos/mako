@@ -1,0 +1,10 @@
+[package]
+name = "emoji-font"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Makes, on this PC, the emoji font that every app can use in place of Windows', from Google's Noto 3D pictures."
+
+[dependencies]
+flate2.workspace = true
