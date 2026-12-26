@@ -40,7 +40,7 @@ fn after(mut scroller: SmoothScroller, seconds: f32, frame: f32) -> f32 {
 }
 
 #[test]
-fn a_wheel_goes_as_far_as_the_macs_for_the_same_turns() {
+fn a_wheel_grows_as_the_macs_for_the_same_turns_and_only_a_little() {
     // Milliseconds, and the lines the Mac made of the notch that came then.
     let uneven: [&[(f64, f32)]; 2] = [
         &[
@@ -57,18 +57,36 @@ fn a_wheel_goes_as_far_as_the_macs_for_the_same_turns() {
     for turns in uneven {
         let mut pace = WheelPace::default();
         for &(at, mac) in turns {
-            let ours = pace.lines(at, -1.0);
-            assert!((ours + mac.max(LEAST)).abs() < 0.0002, "{at} ms: {ours}, and {mac} on the Mac");
+            let lines = pace.lines(at, -1.0);
+            assert!((lines + ours(mac)).abs() < 0.0002, "{at} ms: {lines}, and {mac} on the Mac");
         }
     }
 }
 
 #[test]
-fn a_wheel_that_turns_evenly_goes_as_far_as_the_macs() {
+fn a_wheel_that_turns_evenly_grows_as_the_macs() {
     for (gap, mac) in [(5.0, 9.62), (10.0, 9.42), (20.0, 8.95), (30.0, 8.49), (40.0, 7.77), (60.0, 6.41), (80.0, 4.57), (100.0, 2.00), (130.0, 0.45), (150.0, 0.1), (400.0, 0.1)] {
         let mut pace = WheelPace::default();
         let lines = (0..20).map(|turn| pace.lines(turn as f64 * gap, 1.0)).last().unwrap();
-        assert!((lines - LEAST.max(mac)).abs() < 0.006, "{lines} lines each {gap} ms, and {mac} on the Mac");
+        assert!((lines - ours(mac)).abs() < 0.006, "{lines} lines each {gap} ms, and {mac} on the Mac");
+    }
+}
+
+#[test]
+fn a_notch_goes_as_far_as_in_windows_and_a_fast_wheel_does_not_fly() {
+    for gap in [1000.0, 300.0, 150.0, 110.0] {
+        let mut pace = WheelPace::default();
+        for turn in 0..12 {
+            assert_eq!(pace.lines(turn as f64 * gap, 1.0), 3.0, "notch {turn}, each {gap} ms");
+        }
+    }
+    // However fast, no more than half as far again; and never less for turning faster.
+    let mut last = 0.0;
+    for gap in [80.0, 40.0, 20.0, 8.0, 1.0] {
+        let mut pace = WheelPace::default();
+        let lines = (0..60).map(|turn| pace.lines(turn as f64 * gap, 1.0)).last().unwrap();
+        assert!((3.0..=4.6).contains(&lines) && lines >= last, "{lines} lines each {gap} ms, {last} before");
+        last = lines;
     }
 }
 
@@ -81,11 +99,11 @@ fn a_wheel_that_turns_back_or_rests_begins_again() {
     // What it did the other way is forgotten, and not that it turns fast: the Mac made 2.7689 of a
     // notch that came back after 75 ms.
     let back = pace.lines(160.0, -1.0);
-    assert!((-3.83..-3.81).contains(&back), "{back}");
+    assert!((-ours(3.83)..-ours(3.81)).contains(&back), "{back}");
     // Two at the same pace go as far each. From the third on it is a turn, and goes further.
     assert_eq!(pace.lines(180.0, -1.0), back);
     assert!(pace.lines(200.0, -1.0) < back);
-    assert_eq!(pace.lines(720.0, -1.0), -LEAST);
+    assert_eq!(pace.lines(720.0, -1.0), -A_NOTCH);
     assert_eq!(pace.lines(730.0, 0.0), 0.0);
 }
 
@@ -106,11 +124,11 @@ fn a_fine_wheel_goes_as_far_as_one_with_notches() {
 fn a_notch_glides_for_a_moment_and_stops_at_the_ends() {
     let mut page = scroller(1000.0, 400.0, 0.0);
     let turns: [(&[Travel], f32, f32); 5] = [
-        (&[Travel::Lines(7.8)], LINE, 78.0),
+        (&[Travel::Lines(3.9)], LINE, 78.0),
         (&[Travel::Lines(-3.0)], 20.0, 18.0),
         (&[Travel::Lines(-3.0)], 20.0, 0.0),
         // Two in one frame are both gone.
-        (&[Travel::Lines(500.0), Travel::Lines(-2.0)], LINE, 580.0),
+        (&[Travel::Lines(500.0), Travel::Lines(-1.0)], LINE, 580.0),
         (&[Travel::Pages(-1.0)], LINE, 190.0),
     ];
     for (turns, line, to) in turns {
@@ -187,7 +205,7 @@ fn a_wheel_at_an_end_gets_there_and_rests() {
 fn a_wheel_stops_on_whole_pixels_and_loses_nothing() {
     let mut page = scroller(1000.0, 400.0, 0.0);
     for turn in 1..=40 {
-        page.wheel(Travel::Lines(0.1), LINE, 1.25);
+        page.wheel(Travel::Lines(0.1), 10.0, 1.25);
         page.step(FRAME);
         assert_eq!(page.target(), (turn as f32 * 1.25 + 0.001).floor());
         assert_eq!(page.offset().fract(), 0.0);

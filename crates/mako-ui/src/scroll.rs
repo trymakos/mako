@@ -5,9 +5,10 @@
 //! [`Travel`] what comes out of it, and [`SmoothScroller`] the one place where every list and page of
 //! Mako moves.
 //!
-//! In two things the wheel is not the Mac's, on purpose. There each notch is all there in one frame;
-//! here it glides for a moment, [`SETTLE`]. And a slow notch goes [`LEAST`], where the Mac's goes one
-//! pixel.
+//! In three things the wheel is not the Mac's, on purpose: it has to feel right to a hand that knows
+//! Windows. There each notch is all there in one frame; here it glides for a moment, [`SETTLE`]. A
+//! notch goes [`A_NOTCH`], where a slow one goes one pixel on the Mac. And a wheel that turns fast goes
+//! only a little further for it, [`FASTER`].
 //!
 //! Every curve is a function of time, not a sum of steps, so it is the same at 60 and at 240 Hz.
 
@@ -17,9 +18,9 @@ use crate::motion::bezier;
 use bar::Grip;
 pub use bar::REACH;
 
-/// How far a line goes, in DIPs, where the content has no rows. A list goes by the height of its
-/// own rows, as on the Mac.
-pub const LINE: f32 = 10.0;
+/// How far a line goes, in DIPs, where the content has no rows: twice the Mac's, so that a notch is
+/// about as far on a page as in a list. A list goes by the height of its own rows, as on the Mac.
+pub const LINE: f32 = 20.0;
 /// What a page leaves of the one before, in DIPs.
 const PAGE_KEEPS: f32 = 10.0;
 /// How long a page takes to turn, in seconds.
@@ -40,7 +41,7 @@ const LET_GO: f32 = 0.05;
 const COASTING: u8 = 4;
 /// How long the content takes to stop after a notch of the wheel, in seconds: less is closer to the
 /// Mac, where it is there at once, more is softer. It slows down evenly and has no tail.
-const SETTLE: f32 = 0.1;
+const SETTLE: f32 = 0.14;
 /// Notches further apart than this, in seconds, are each one on its own.
 const APART: f32 = 0.15;
 
@@ -82,11 +83,13 @@ pub fn page(view: f32, scale: f32) -> f32 {
 const FORGETS: f32 = 500.0;
 /// The longest gap that counts, in milliseconds. Slower than this, all turns are as slow.
 const SLOWEST: f32 = 150.0;
-/// The least a notch goes, in lines. The Mac's is a tenth of one: a pixel, for which the wheel would
-/// seem broken here.
-const LEAST: f32 = 1.0;
-/// The lines a notch goes, by how fast the wheel turns. Straight from one point to the next, and on
-/// past the last one.
+/// What a notch goes, in lines, at any pace at which the Mac's goes no further: Windows' own three.
+const A_NOTCH: f32 = 3.0;
+/// How much of what the Mac's goes further than that is kept. With all of it a fast wheel flies past
+/// what is looked for; with none it takes long to get to the end of a long list.
+const FASTER: f32 = 0.2;
+/// The lines a notch goes on the Mac, by how fast the wheel turns. Straight from one point to the next,
+/// and on past the last one.
 const GROWTH: [(f32, f32); 9] = [
     (0.0, 0.0),
     (0.059_402_466, 0.056_736_83),
@@ -102,7 +105,7 @@ const GROWTH: [(f32, f32); 9] = [
 /// How fast a wheel turns, and how many lines each notch goes for it.
 ///
 /// It looks at the last eight notches, no further back than half a second. A notch on its own goes
-/// one line; one each 20 ms, nine lines.
+/// three lines; one each 20 ms, a little more than four, where the Mac's goes nine.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WheelPace {
     /// The last notches, newest first: the milliseconds since the one before, and how many came.
@@ -125,7 +128,7 @@ impl WheelPace {
         let gap = self.last.map_or(f32::MAX, |last| (at - last).max(0.0) as f32);
         self.last = Some(at);
         if gap > FORGETS || self.forward != (notches > 0.0) {
-            (self.held, self.part, self.a_notch) = (0, (0.0, 0.0), LEAST);
+            (self.held, self.part, self.a_notch) = (0, (0.0, 0.0), A_NOTCH);
             self.forward = notches > 0.0;
         }
         let turned = notches.abs();
@@ -137,7 +140,7 @@ impl WheelPace {
             self.notches[0] = self.part;
             self.held = (self.held + 1).min(8);
             self.part = (0.0, 0.0);
-            self.a_notch = growth(self.speed()).max(LEAST) / whole;
+            self.a_notch = ours(growth(self.speed())) / whole;
         }
         self.a_notch * notches
     }
@@ -156,6 +159,11 @@ impl WheelPace {
         let speed = (2.0 * gap * gap - 955.0 * gap + 98_369.0) / 65_536.0 * turned / count;
         if count >= 3.0 { speed * count.sqrt() } else { speed }
     }
+}
+
+/// The lines a notch goes here, that goes `macs` lines on the Mac.
+fn ours(macs: f32) -> f32 {
+    A_NOTCH + (macs - A_NOTCH).max(0.0) * FASTER
 }
 
 fn growth(speed: f32) -> f32 {
