@@ -1405,6 +1405,158 @@ catalog! {
 }
 
 catalog! {
+    /// Mako's store (`mako-store.exe`). Those that begin with `shelf_`, `section_`, `feature_` and
+    /// `story_` are named in `store-core/data/shelves.json`.
+    pub struct StoreStrings {
+        app_name,
+        /// The rows of the sidebar, in their order.
+        tabs: [8],
+        mine,
+        mine_none,
+        mine_none_hint,
+        mine_looking,
+        search,
+        get,
+        open,
+        kept,
+        update,
+        update_all,
+        see_price,
+        stop,
+        remove,
+        see_all,
+        /// Shows the rest of a text.
+        more,
+        copy_link,
+        copy_command,
+        open_source,
+        refresh,
+        results_for,
+        filters,
+        filter_all,
+        filter_free,
+        nothing_found,
+        nothing_found_hint,
+        no_updates,
+        no_updates_hint,
+        updates_looking,
+        unreachable,
+        unreachable_hint,
+        retry,
+        version,
+        version_word,
+        latest,
+        marks,
+        out_of_five,
+        /// After a count of thousands: 34K.
+        thousand,
+        /// After a count of millions: 1.2M.
+        million,
+        fact_age,
+        fact_years,
+        fact_rank,
+        /// {0}: an app's place in a chart.
+        rank,
+        fact_kind,
+        fact_maker,
+        fact_source,
+        fact_price,
+        fact_licence,
+        free,
+        /// A price of nothing, as a number.
+        free_sign,
+        paid,
+        trial,
+        all_ages,
+        from_store,
+        from_winget,
+        this_pc,
+        site,
+        support,
+        ratings,
+        whats_new,
+        information,
+        alike,
+        /// Over the picture of the free games, in two lines.
+        free_hero: [2],
+        free_hero_button,
+        free_hero_note,
+        /// The kinds of games, as `store-core` has them.
+        genres: [10],
+        /// The kinds of apps, as `store-core` has them.
+        categories: [24],
+        shelf_top_apps,
+        shelf_new_apps,
+        shelf_to_create,
+        shelf_from_makers,
+        shelf_top_games,
+        shelf_top_paid_games,
+        shelf_libraries,
+        shelf_creative,
+        shelf_sound_video,
+        shelf_top_photo,
+        shelf_productivity,
+        shelf_safer,
+        shelf_top_productivity,
+        shelf_basics,
+        shelf_further,
+        shelf_top_develop,
+        shelf_picks,
+        shelf_top_here,
+        shelf_top_paid_here,
+        feature_comics: [3],
+        feature_vector: [3],
+        feature_brushes: [3],
+        feature_photos: [3],
+        feature_drawing: [3],
+        feature_video: [3],
+        feature_retouch: [3],
+        feature_sketch: [3],
+        feature_notes: [3],
+        feature_meetings: [3],
+        feature_documents: [3],
+        feature_remote: [3],
+        feature_editor: [3],
+        feature_databases: [3],
+        feature_commands: [3],
+        feature_containers: [3],
+        story_novo: [5],
+        story_livres: [5],
+        story_jogos: [5],
+        story_conversa: [5],
+        story_estudio: [5],
+        story_codigo: [5],
+        section_everyday,
+        section_life,
+        section_files,
+        section_drawing,
+        section_sound,
+        section_friends,
+        section_break,
+        section_messages,
+        section_meetings,
+        section_audio,
+        section_picture,
+        section_later,
+        failed_get,
+        failed_remove,
+        failed_open,
+        why_installer,
+        why_forbidden,
+        why_missing,
+        why_code,
+        ask_remove,
+        ask_remove_hint,
+        remove_now,
+        ask_terms,
+        ask_terms_hint,
+        accept,
+        /// Said to screen readers and the menu bar once an app is in place.
+        done_get,
+    }
+}
+
+catalog! {
     /// Complete localized copy for Mako Space (`mako-space.exe`).
     pub struct SpaceStrings {
         app_name,
@@ -2983,6 +3135,18 @@ pub const fn space_strings(lang: Language) -> &'static SpaceStrings {
     }
 }
 
+/// The texts of Mako's store in the chosen language.
+pub const fn store_strings(lang: Language) -> &'static StoreStrings {
+    match lang {
+        Language::PtBr => &pt_br::STORE,
+        Language::EnUs => &en_us::STORE,
+        Language::EsEs => &es_es::STORE,
+        Language::FrFr => &fr_fr::STORE,
+        Language::DeDe => &de_de::STORE,
+        Language::ItIt => &it_it::STORE,
+    }
+}
+
 pub const fn desktop_strings_in(lang: Language) -> &'static DesktopStrings {
     match lang {
         Language::PtBr => &pt_br::DESKTOP,
@@ -3120,6 +3284,7 @@ mod tests {
             all.extend(activity_strings_in(lang).entries());
             all.extend(notes_strings_in(lang).entries());
             all.extend(space_strings(lang).entries());
+            all.extend(store_strings(lang).entries());
             all.extend(sonari_strings_in(lang).entries());
             all.extend(media_strings_in(lang).entries());
             all.extend(ui_strings(lang).entries());

@@ -464,6 +464,22 @@ impl AppWindowConfig {
         }
     }
 
+    /// Preset for Mako Store (`MakoStoreWindow`).
+    pub(crate) fn store(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
+        Self {
+            class_name: "MakoStoreWindow".to_string(),
+            title: "Mako Store".to_string(),
+            initial_rect: rect,
+            min_size: (1000, 600),
+            dark_mode,
+            enable_glass_backdrop,
+            golden_gate_frame: true,
+            accept_drops: false,
+            auto_capture_on_lbutton: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+
     /// Preset for Activity Monitor (`MakoActivityWindow`).
     pub(crate) fn activity(rect: ScreenRect, dark_mode: bool, enable_glass_backdrop: bool) -> Self {
         Self {
@@ -1035,10 +1051,10 @@ impl MakoAppWindow {
         unsafe { GetForegroundWindow() == self.hwnd }
     }
 
-    #[cfg(test)]
+    /// Takes the window off the screen while its program goes on.
     pub(crate) fn hide(&self) {
         self.release_pointer();
-        // SAFETY: Hides this thread's own test window.
+        // SAFETY: Hides this thread's own window.
         let _ = unsafe {
             ShowWindow(
                 self.hwnd,

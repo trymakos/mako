@@ -108,6 +108,9 @@ flowchart TB
 | `shell/desktop-ui` | `#![forbid(unsafe_code)]` | The desktop in place of Explorer's: grid and places, Stacks, selection, rename, menus, and a CPU scene that draws only what changed. |
 | `shell/space-core` | `#![forbid(unsafe_code)]` | Pure domain model, Launch Library 2 parser, countdown formatting, filtering, navigation history, and disk cache store for Mako Space. |
 | `shell/space-bin` | `#![forbid(unsafe_code)]` | `mako-space.exe` single-instance native Mako Space application. |
+| `shell/store-core` | `#![forbid(unsafe_code)]` | What Mako Store knows of apps: the answers of the Microsoft Store and of winget, the same app in both joined into one, what each button says, and the shelves of its pages. |
+| `shell/store-winget` | FFI | winget through its COM interface: search, details, install, update and uninstall. Needs `Microsoft.Management.Deployment.winmd` beside the program. |
+| `shell/store-bin` | `#![forbid(unsafe_code)]` | `mako-store.exe` single-instance native Mako Store application (`\\.\pipe\mako-store-<user>`). |
 | `shell/notes-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Notes (`NoteDoc`, rich blocks, undo/redo, `#tags`, `>>` links, Smart Folders, grouping, Markdown codec, Math Notes, vector drawing). |
 | `shell/notes-bin` | `#![forbid(unsafe_code)]` | `mako-notes.exe` single-instance native Mako Notes application (SQLite WAL + FTS5, SHA-256 attachments, 9-tool Markup, WaveIn/WaveOut audio, CNG BCrypt Locked Notes, `\\.\pipe\mako-notes-<user>`). |
 | `shell/media-core` | `#![forbid(unsafe_code)]` | Pure domain model for Mako Media (`PlaybackSession`, `MasterClock`, `FrameScheduler`, `Playlist`, `MediaPreferences`, `ScrubPreviewState`, SRT/WebVTT/ASS subtitle parsers, color/HDR descriptors). |
@@ -158,7 +161,7 @@ flowchart TB
 
 - **Finder pipe:** `\\.\pipe\mako-finder-<sanitized_user>`
 - **Dock pipe:** `\\.\pipe\mako-dock-<sanitized_user>`, heard only from programs in Mako's own folder ([NOTES.md](../NOTES.md) has what guards it)
-- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,notes,activity,space,media,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
+- **The other apps' pipes:** `\\.\pipe\mako-{settings,calendar,notes,activity,space,store,media,desktop}-<sanitized_user>`. All of these are served by the same guarded listener; Settings and the desktop hear only programs in Mako's own folder.
 - **Control pipe:** `\\.\pipe\mako-control-<sanitized_user>-<session>`, for `mako-ctl` only, and only while *Settings → General → Let tools control Mako* is on. The server is `platform-windows/src/control/`; [NOTES.md](../NOTES.md) has what guards it.
 
 | Direction | Message Type | Purpose |

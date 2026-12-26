@@ -32,6 +32,10 @@ impl Win32FontSource {
 
     /// The TrueType bytes of a single [`FontFaceSlot`].
     pub fn load_face_bytes(slot: FontFaceSlot) -> Cow<'static, [u8]> {
+        // The semibold face stands for it.
+        if slot == FontFaceSlot::Medium {
+            return Cow::Borrowed(&[]);
+        }
         const MONO: [&str; 4] = ["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"];
         mako_ui::ipanema(slot).map_or_else(
             || Cow::Owned(Self::read_first_available(&Self::fonts_dir(), &MONO)),

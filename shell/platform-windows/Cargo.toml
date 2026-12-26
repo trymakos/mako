@@ -21,6 +21,8 @@ finder-core.workspace = true
 finder-render.workspace = true
 finder-ui.workspace = true
 space-core.workspace = true
+store-core.workspace = true
+store-winget.workspace = true
 notes-core.workspace = true
 media-core.workspace = true
 # Lock-free SPSC ring buffer, high-quality drift resampling, and pure-Rust WSOLA time-stretch

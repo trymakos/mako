@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use shell_ipc::{
     ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, MediaMessage,
-    NotesMessage, SettingsMessage, SpaceMessage, default_activity_pipe_name,
+    NotesMessage, SettingsMessage, SpaceMessage, StoreMessage, default_activity_pipe_name,
     default_calendar_pipe_name, default_desktop_pipe_name, default_dock_pipe_name,
     default_media_pipe_name, default_notes_pipe_name, default_pipe_name,
-    default_settings_pipe_name, default_space_pipe_name,
+    default_settings_pipe_name, default_space_pipe_name, default_store_pipe_name,
 };
 
 use crate::app_window::AppWakeHandle;
@@ -159,6 +159,19 @@ impl SpaceIpcServer {
     pub fn start(tx: Sender<SpaceMessage>, wake: AppWakeHandle) -> Option<Self> {
         let hear = hand_over(tx, move || wake.wake());
         let listener = PipeListener::start(&default_space_pipe_name(), hear, capture_log)?;
+        Some(Self { _listener: listener })
+    }
+}
+
+/// Listens on `\\.\pipe\mako-store-<user>` for Mako Store.
+pub struct StoreIpcServer {
+    _listener: PipeListener,
+}
+
+impl StoreIpcServer {
+    pub fn start(tx: Sender<StoreMessage>, wake: AppWakeHandle) -> Option<Self> {
+        let hear = hand_over(tx, move || wake.wake());
+        let listener = PipeListener::start(&default_store_pipe_name(), hear, capture_log)?;
         Some(Self { _listener: listener })
     }
 }

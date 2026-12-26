@@ -21,6 +21,8 @@ use crate::geom::RectF;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFace {
     Regular,
+    /// Between the regular and the semibold, which stands for it where it is not loaded.
+    Medium,
     Semibold,
     Bold,
     Italic,
@@ -331,6 +333,7 @@ fn quantize_half_px(size_px: f32) -> u16 {
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
     regular: OnceCell<Option<Arc<Font>>>,
+    medium: OnceCell<Option<Arc<Font>>>,
     semibold: OnceCell<Option<Arc<Font>>>,
     bold: OnceCell<Option<Arc<Font>>>,
     italic: OnceCell<Option<Arc<Font>>>,
@@ -340,7 +343,7 @@ pub struct TextEngine {
     ascii_tables: HashMap<AsciiTableKey, AsciiGlyphTable>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     /// The faces with their unusual letters, by `FontFaceSlot`, once one of these is asked for.
-    whole: [OnceCell<Option<Arc<Font>>>; 6],
+    whole: [OnceCell<Option<Arc<Font>>>; 7],
     cluster_cache: HashMap<ClusterKey, Option<CachedColorGlyph>>,
     /// Makes the next, and what draws the characters that none of the fonts has.
     makes_fallback: Option<MakesFallback>,
@@ -369,6 +372,7 @@ impl TextEngine {
 
         Self {
             regular: eager_cell(&fonts.regular),
+            medium: OnceCell::new(),
             semibold: eager_cell(&fonts.semibold),
             bold: eager_cell(&fonts.bold),
             italic: eager_cell(&fonts.italic),
@@ -390,6 +394,7 @@ impl TextEngine {
     fn resolve_slot(&self, slot: FontFaceSlot) -> Option<&Arc<Font>> {
         let cell = match slot {
             FontFaceSlot::Regular => &self.regular,
+            FontFaceSlot::Medium => &self.medium,
             FontFaceSlot::Semibold => &self.semibold,
             FontFaceSlot::Bold => &self.bold,
             FontFaceSlot::Italic => &self.italic,
@@ -446,6 +451,7 @@ impl TextEngine {
         use FontFaceSlot as Slot;
         let slots: &[Slot] = match face {
             FontFace::Regular => &[Slot::Regular],
+            FontFace::Medium => &[Slot::Medium, Slot::Semibold, Slot::Regular],
             FontFace::Semibold => &[Slot::Semibold, Slot::Regular],
             FontFace::Bold => &[Slot::Bold, Slot::Semibold, Slot::Regular],
             FontFace::Italic => &[Slot::Italic, Slot::Regular],

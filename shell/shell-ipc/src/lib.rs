@@ -224,6 +224,18 @@ pub enum SpaceMessage {
     AppearanceChanged { appearance: Appearance },
 }
 
+/// Messages sent to the Store app (`\\.\pipe\mako-store-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
+pub enum StoreMessage {
+    /// Bring the existing Mako Store window forward (single instance).
+    Focus,
+    /// The shell's appearance changed (theme, accent, glass, language).
+    AppearanceChanged { appearance: Appearance },
+}
+
 /// Messages sent to the Calendar app (`\\.\pipe\mako-calendar-<user>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -404,6 +416,12 @@ pub fn space_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-space-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-store-<user>`.
+pub fn store_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-store-{suffix}")
+}
+
 /// Builds the per-user Windows named pipe path `\\.\pipe\mako-calendar-<user>`.
 pub fn calendar_pipe_name_for_user(username: &str) -> String {
     let suffix = sanitize_username(username);
@@ -453,6 +471,11 @@ pub fn default_settings_pipe_name() -> String {
 /// Returns `\\.\pipe\mako-space-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_space_pipe_name() -> String {
     space_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-store-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_store_pipe_name() -> String {
+    store_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-calendar-<current_user>` using `USERNAME` / `USER` env vars.
@@ -580,6 +603,11 @@ pub fn send_space_message(pipe_path: &str, msg: &SpaceMessage) -> Result<(), Ipc
     say(pipe_path, msg).map(|_| ())
 }
 
+/// Sends a single `StoreMessage` to a listening Mako Store named pipe.
+pub fn send_store_message(pipe_path: &str, msg: &StoreMessage) -> Result<(), IpcError> {
+    say(pipe_path, msg).map(|_| ())
+}
+
 /// Sends a single `MediaMessage` to a listening Mako Media named pipe.
 pub fn send_media_message(pipe_path: &str, msg: &MediaMessage) -> Result<(), IpcError> {
     say(pipe_path, msg).map(|_| ())
@@ -686,6 +714,7 @@ mod tests {
         takes(NotesMessage::AppearanceChanged { appearance });
         takes(ActivityMessage::AppearanceChanged { appearance });
         takes(SpaceMessage::AppearanceChanged { appearance });
+        takes(StoreMessage::AppearanceChanged { appearance });
         takes(DesktopMessage::AppearanceChanged { appearance });
     }
 

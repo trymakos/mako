@@ -4,7 +4,8 @@
 
 use shell_ports::FontFaceSlot;
 
-/// The bytes of the face for `slot`. None for the monospaced one, which Mako iPanema does not have.
+/// The bytes of the face for `slot`. None for the monospaced one, which Mako iPanema does not have,
+/// and for [`medium`], which would weigh on every program that never draws it.
 pub fn ipanema(slot: FontFaceSlot) -> Option<&'static [u8]> {
     macro_rules! face {
         ($name:literal) => {
@@ -17,8 +18,13 @@ pub fn ipanema(slot: FontFaceSlot) -> Option<&'static [u8]> {
         FontFaceSlot::Bold => face!("Bold"),
         FontFaceSlot::Italic => face!("Italic"),
         FontFaceSlot::BoldItalic => face!("BoldItalic"),
-        FontFaceSlot::Mono => return None,
+        FontFaceSlot::Medium | FontFaceSlot::Mono => return None,
     })
+}
+
+/// The medium face, for the programs whose loader of faces hands it over.
+pub fn medium() -> &'static [u8] {
+    include_bytes!("../assets/ipanema/MakoiPanema-Medium.ttf").as_slice()
 }
 
 /// How wide each letter from the space to the tilde is, in thousandths of the size: the wider of the
@@ -52,7 +58,9 @@ mod tests {
 
     fn engine() -> TextEngine {
         TextEngine::from_system_fonts(&SystemFonts {
-            load_face: Some(|slot| Cow::Borrowed(ipanema(slot).unwrap_or_default())),
+            load_face: Some(|slot| {
+                Cow::Borrowed(ipanema(slot).unwrap_or(if slot == FontFaceSlot::Medium { medium() } else { &[] }))
+            }),
             ..SystemFonts::default()
         })
     }
@@ -76,6 +84,7 @@ mod tests {
         let mut text = engine();
         for face in [
             FontFace::Regular,
+            FontFace::Medium,
             FontFace::Semibold,
             FontFace::Bold,
             FontFace::Italic,
@@ -87,6 +96,19 @@ mod tests {
                 assert!((other - wide).abs() < 0.01, "{face:?} {time}: {other} and {wide}");
             }
         }
+    }
+
+    #[test]
+    fn a_medium_letter_is_between_the_two_others_and_a_semibold_one_where_there_is_none() {
+        let mut text = engine();
+        let mut wide = |face| text.measure_width("Adobe Lightroom", face, 30.0);
+        let (regular, medium, semibold) = (wide(FontFace::Regular), wide(FontFace::Medium), wide(FontFace::Semibold));
+        assert!(regular < medium && medium < semibold, "{regular} {medium} {semibold}");
+        let mut without = TextEngine::from_system_fonts(&SystemFonts {
+            load_face: Some(|slot| Cow::Borrowed(ipanema(slot).unwrap_or_default())),
+            ..SystemFonts::default()
+        });
+        assert_eq!(without.measure_width("Adobe Lightroom", FontFace::Medium, 30.0), semibold);
     }
 
     /// The usual letters are read first and the others when one is asked for: a text comes out as

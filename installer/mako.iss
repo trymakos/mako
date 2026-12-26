@@ -49,6 +49,9 @@ Source: "{#StageDir}\mako-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-calendar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-activity.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-space.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\mako-store.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\Microsoft.Management.Deployment.winmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\store\*"; DestDir: "{app}\store"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\mako-notes.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-media.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,6 +69,7 @@ Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE-CupertinoIcons.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE-winget-cli.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Mako Shell"; Filename: "{app}\mako-shell.exe"
@@ -74,6 +78,7 @@ Name: "{group}\Mako Settings"; Filename: "{app}\mako-settings.exe"
 Name: "{group}\Mako Calendar"; Filename: "{app}\mako-calendar.exe"
 Name: "{group}\Mako Activity Monitor"; Filename: "{app}\mako-activity.exe"
 Name: "{group}\Mako Space"; Filename: "{app}\mako-space.exe"
+Name: "{group}\Mako Store"; Filename: "{app}\mako-store.exe"
 Name: "{group}\Mako Notes"; Filename: "{app}\mako-notes.exe"
 Name: "{group}\Mako Media"; Filename: "{app}\mako-media.exe"
 Name: "{group}\Mako Emergency Recovery"; Filename: "{app}\shell-recovery.exe"

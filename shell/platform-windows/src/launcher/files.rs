@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Interface, PCWSTR};
 
 use super::PanelWake;
-use crate::icons::extract_path_icon_bitmap;
+use crate::icons::{downscale_area_premul, extract_path_icon_bitmap};
 use crate::tracker::{ComStaGuard, to_wide_null};
 
 /// The most kept between openings.
@@ -77,7 +77,7 @@ pub(super) fn newest_in(folder: &Path, side: u32) -> Vec<Inside> {
     }
     let left = 4 - seen.len();
     seen.extend(plain.into_iter().take(left).map(|path| Inside {
-        picture: Arc::new(extract_path_icon_bitmap(path, false, side.min(64))),
+        picture: Arc::new(icon_of(path, false, side.min(64))),
         thumbnail: false,
     }));
     seen
@@ -146,9 +146,18 @@ fn look_at(link: &str, side: u32) -> FileLook {
         inside,
         thumbnail: picture.is_some(),
         picture: Arc::new(
-            picture.unwrap_or_else(|| extract_path_icon_bitmap(shown, folder, side.min(96))),
+            picture.unwrap_or_else(|| icon_of(shown, folder, side.min(96))),
         ),
     }
+}
+
+/// The icon of a file or folder: that of an icon file (`.icns`) is the one in it.
+fn icon_of(path: &Path, folder: bool, side: u32) -> IconBitmap {
+    let own = !folder && crate::custom_icons::is_icon_file(path);
+    own.then(|| crate::custom_icons::icon_in_file(path, side))
+        .flatten()
+        .map(|(icon, _)| downscale_area_premul(icon, side))
+        .unwrap_or_else(|| extract_path_icon_bitmap(path, folder, side))
 }
 
 /// Where the shortcut at `link` leads, as it says itself: nothing is looked for.

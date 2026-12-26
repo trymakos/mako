@@ -27,6 +27,9 @@ members = [
     "shell/calendar-bin",
     "shell/activity-bin",
     "shell/space-bin",
+    "shell/store-bin",
+    "shell/store-core",
+    "shell/store-winget",
     "shell/settings-bin",
     "shell/sonari-bin",
     "shell/ctl-bin",
@@ -57,6 +60,8 @@ shell-ui = { path = "shell/shell-ui" }
 shell-render = { path = "shell/shell-render" }
 desktop-ui = { path = "shell/desktop-ui" }
 space-core = { path = "shell/space-core" }
+store-core = { path = "shell/store-core" }
+store-winget = { path = "shell/store-winget" }
 notes-core = { path = "shell/notes-core" }
 media-core = { path = "shell/media-core" }
 finder-core = { path = "shell/finder-core" }

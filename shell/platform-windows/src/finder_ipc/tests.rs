@@ -15,7 +15,7 @@ use shell_ipc::control::{CLIENT_ACCESS, Refusal};
 use shell_ipc::{
     IpcError, encode_line, send_activity_message, send_calendar_message, send_desktop_message,
     send_dock_message, send_finder_message, send_notes_message, send_settings_message,
-    send_space_message,
+    send_space_message, send_store_message,
 };
 use windows::Win32::Security::{RevertToSelf, WinLowLabelSid, WinMediumLabelSid};
 
@@ -79,6 +79,7 @@ told! {
     NotesMessage: AppearanceChanged, send_notes_message;
     ActivityMessage: AppearanceChanged, send_activity_message;
     SpaceMessage: AppearanceChanged, send_space_message;
+    StoreMessage: AppearanceChanged, send_store_message;
 }
 
 /// The end of the program that is told, and what it hears.
@@ -229,6 +230,7 @@ fn who_is_heard_on_which_pipe() {
         heard::<NotesMessage>(&names, from_mako);
         heard::<ActivityMessage>(&names, from_mako);
         heard::<SpaceMessage>(&names, from_mako);
+        heard::<StoreMessage>(&names, from_mako);
         let said = quiet(Command::new(exe))
             .args(["--exact", "finder_ipc::tests::says_one_thing_on_each_and_closes", "--ignored"])
             .env(SPEAKS_ON, &names)
@@ -259,6 +261,7 @@ fn three_pipes_are_for_makos_own_programs() {
         pipe::<NotesMessage>(),
         pipe::<ActivityMessage>(),
         pipe::<SpaceMessage>(),
+        pipe::<StoreMessage>(),
     ];
     let strict: Vec<_> = pipes.iter().filter(|pipe| pipe.1).map(|pipe| pipe.0).collect();
     assert_eq!(strict, ["dock", "settings", "desktop"]);

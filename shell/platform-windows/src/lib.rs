@@ -173,6 +173,8 @@ pub mod stack_fs;
 #[cfg(windows)]
 mod started_app;
 #[cfg(windows)]
+mod store;
+#[cfg(windows)]
 mod switcher;
 #[cfg(windows)]
 pub mod system_shortcuts;
@@ -372,6 +374,8 @@ pub use notes::{default_notes_data_path, run_notes_app};
 #[cfg(windows)]
 pub use space::run_space_app;
 #[cfg(windows)]
+pub use store::run_store_app;
+#[cfg(windows)]
 pub use system_status::{
     CatalogUpdates, MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,
     open_shell_target, probe_monitors_window_context, query_battery_status,
@@ -397,6 +401,7 @@ pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
     spawn_notify_activity, spawn_notify_calendar, spawn_notify_finder,
     spawn_notify_finder_language, spawn_notify_media, spawn_notify_notes, spawn_notify_settings,
+    spawn_notify_store,
     spawn_open_activity, spawn_open_calendar, spawn_open_media, spawn_tell_settings,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
     spawn_show_in_finder_or_explorer,

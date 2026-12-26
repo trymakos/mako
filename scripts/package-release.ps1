@@ -44,6 +44,7 @@ try {
         "calendar-bin",
         "activity-bin",
         "space-bin",
+        "store-bin",
         "notes-bin",
         "media-bin",
         "desktop-bin",
@@ -57,6 +58,7 @@ try {
         "mako-calendar.exe",
         "mako-activity.exe",
         "mako-space.exe",
+        "mako-store.exe",
         "mako-notes.exe",
         "mako-media.exe",
         "mako-desktop.exe",
@@ -114,6 +116,10 @@ try {
         Copy-Item $src (Join-Path $stageDir $bin) -Force
     }
 
+    # What Mako Store and winget say to each other: Windows looks for it beside the program.
+    $wingetTypes = "Microsoft.Management.Deployment.winmd"
+    Copy-Item (Join-Path $RepoRoot "shell\store-bin\assets\$wingetTypes") (Join-Path $stageDir $wingetTypes) -Force
+
     # Optionally stage FFmpeg 8.x / libass shared runtime DLLs next to mako-media.exe when supplied.
     $mediaRuntimeSource = if (-not [string]::IsNullOrWhiteSpace($FfmpegDir)) {
         $FfmpegDir
@@ -140,6 +146,8 @@ try {
 
     # The icons inside the executables come under a licence that goes with them.
     Copy-Item (Join-Path $RepoRoot "crates/mako-ui/assets/cupertino/LICENSE") (Join-Path $stageDir "LICENSE-CupertinoIcons.txt") -Force
+    # So does what Mako Store talks to winget with.
+    Copy-Item (Join-Path $RepoRoot "shell/store-bin/assets/LICENSE-winget-cli.txt") $stageDir -Force
 
     # Write SHA-256 checksums for every executable (and any bundled runtime DLL) in the staged bundle.
     $sumLines = New-Object System.Collections.Generic.List[string]

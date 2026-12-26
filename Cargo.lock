@@ -1464,6 +1464,8 @@ dependencies = [
  "shell-ports",
  "shell-ui",
  "space-core",
+ "store-core",
+ "store-winget",
  "tidal-glass",
  "webview2-com",
  "windows 0.101.0",
@@ -1953,6 +1955,35 @@ checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+]
+
+[[package]]
+name = "store-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "platform-windows",
+ "shell-ipc",
+ "shell-ports",
+]
+
+[[package]]
+name = "store-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "store-winget"
+version = "0.1.0"
+dependencies = [
+ "store-core",
+ "windows 0.62.2",
+ "windows-collections 0.3.2",
+ "windows-core 0.62.2",
+ "windows-future 0.3.2",
 ]
 
 [[package]]

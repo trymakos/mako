@@ -9,7 +9,7 @@ use tidal_glass::math::{Vec2, sdf_continuous_rect};
 /// The side of the picture made, in pixels.
 const SIDE: usize = 256;
 /// The square's side, of the picture's: 206 pixels of 256, less the margin `app_icons` cuts.
-const SQUARE: f32 = 0.8825;
+pub(crate) const SQUARE: f32 = 0.8825;
 /// How round its corners are, of its side.
 const ROUND: f32 = 0.296;
 /// How strong the shadow is, and how far it falls and spreads, of the square's side.

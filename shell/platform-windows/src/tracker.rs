@@ -531,6 +531,7 @@ pub fn spawn_notify_activity(appearance: Appearance) {
 /// The appearance the Calendar has not been told yet, and whether a worker is telling it.
 static CALENDAR_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
 static NOTES_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+static STORE_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
 
 /// The same for Finder.
 static FINDER_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
@@ -585,6 +586,14 @@ pub fn spawn_notify_notes(appearance: Appearance) {
             shell_ipc::send_notes_message(&shell_ipc::default_notes_pipe_name(), &message)
         },
     );
+}
+
+/// Tells an open Mako Store window that the appearance (theme, accent, glass, language) changed.
+pub fn spawn_notify_store(appearance: Appearance) {
+    tell_appearance(&STORE_NOTE, "mako-dock-store", appearance, |appearance| {
+        let message = shell_ipc::StoreMessage::AppearanceChanged { appearance };
+        shell_ipc::send_store_message(&shell_ipc::default_store_pipe_name(), &message)
+    });
 }
 
 /// Tells Finder that the appearance changed. With no Finder running there is nobody to tell.

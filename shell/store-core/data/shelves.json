@@ -1,0 +1,117 @@
+{
+  "apps": {
+    "7-zip": "winget:7zip.7zip", "acrobat": "store:XPDP273C0XHQH2", "affinity": "store:9NW9CX6H2JGL",
+    "angry": "store:9NTPJW96TSC0", "arduino": "store:9NBLGGH4RSD8", "asphalt": "store:9NZQPT0MWTD0",
+    "audacity": "store:XP8K0J757HHRDW", "bitwarden": "winget:Bitwarden.Bitwarden", "blender": "winget:BlenderFoundation.Blender",
+    "brave": "store:XP8C9QZMS2PC1T", "candy": "store:9NBLGGH18846", "canva": "store:XP8K17RNMM8MTN",
+    "capcut": "store:XP9KN75RRB9NHS", "chrome": "winget:Google.Chrome", "clipstudio": "store:XPDP32QDDFL4PK",
+    "dbeaver": "store:9PNKDR50694P", "discord": "store:XPDC2RH70K22MN", "djay": "store:9P9RB7ZF49XK",
+    "docker": "store:XP8CBJ40XLBWKX", "epic-games": "winget:EpicGames.EpicGamesLauncher", "figma": "winget:Figma.Figma",
+    "firefox": "store:9NZVDKPMR9RD", "fortnite": "store:BT5P2X999VH2", "gimp": "store:9PNSJCLXDZ0V",
+    "git": "winget:Git.Git", "github-desktop": "winget:GitHub.GitHubDesktop", "gog-galaxy": "winget:GOG.Galaxy",
+    "handbrake": "winget:HandBrake.HandBrake", "ibis": "store:9PFDF2ZD4Z4N", "inkscape": "store:9PD9BHGLFC7H",
+    "intellij-idea": "winget:JetBrains.IntelliJIDEA.Community", "krita": "store:9N6X57ZGRW96",
+    "libreoffice": "winget:TheDocumentFoundation.LibreOffice", "lightroom": "store:XPDP264X2DK8NB",
+    "lively": "store:9NTM2QC6QWS7", "minecraft": "store:9PGW18NPBZV5", "nodejs": "winget:OpenJS.NodeJS.LTS",
+    "notepad-plus-plus": "winget:Notepad++.Notepad++", "notion": "store:XPDBVSS44R0L9H", "obs": "store:XPFFH613W8V6LV",
+    "obsidian": "winget:Obsidian.Obsidian", "photoscape": "store:9NBLGGH4TWWG", "photoshop": "store:XPFD4T9N395QN6",
+    "postman": "winget:Postman.Postman", "powertoys": "store:XP89DCGQ3K6VLD", "python": "winget:Python.Python.3.14",
+    "roblox": "store:9PMF91N3LZ3M", "sharex": "winget:ShareX.ShareX", "signal": "winget:OpenWhisperSystems.Signal",
+    "sketchbook": "store:9NPQCDPGJ6SZ", "slack": "winget:SlackTechnologies.Slack", "solitaire": "store:9WZDNCRFHWD2",
+    "spotify": "store:9NCBCSZSJRSB", "steam": "winget:Valve.Steam", "teamviewer": "store:XPDM17HK323C4X",
+    "telegram": "store:9NZTWSQNTD0S", "terminal": "store:9N0DX20HK701", "thunderbird": "winget:Mozilla.Thunderbird",
+    "township": "store:9NBLGGH3VRMZ", "vlc": "store:XPDM1ZW6815MQM", "vscode": "store:XP9KHM4BK9FZ7Q",
+    "whatsapp": "store:9NKSQGP7F2NH", "zoom": "store:XP99J3KP4XZ4VV"
+  },
+  "features": {
+    "comics": { "app": "clipstudio", "art": "c-clipstudio" },
+    "vector": { "app": "affinity", "art": "c-affinity" },
+    "brushes": { "app": "krita", "art": "c-krita" },
+    "photos": { "app": "lightroom", "art": "c-lightroom" },
+    "drawing": { "app": "clipstudio", "art": "c-clipstudio2" },
+    "video": { "app": "capcut", "art": "c-capcut" },
+    "retouch": { "app": "photoshop", "art": "c-photoshop" },
+    "sketch": { "app": "ibis", "art": "c-ibis" },
+    "notes": { "app": "notion", "art": "c-notion" },
+    "meetings": { "app": "zoom", "art": "c-zoom" },
+    "documents": { "app": "acrobat", "art": "c-acrobat" },
+    "remote": { "app": "teamviewer", "art": "c-teamviewer" },
+    "editor": { "app": "vscode", "art": "c-vscode" },
+    "databases": { "app": "dbeaver", "art": "c-dbeaver" },
+    "commands": { "app": "terminal", "art": "c-terminal" },
+    "containers": { "app": "docker", "art": "c-docker" }
+  },
+  "stories": {
+    "novo": [
+      ["section_everyday", ["firefox", "whatsapp", "spotify", "vlc"]],
+      ["section_life", ["notion", "obsidian", "bitwarden"]],
+      ["section_files", ["7-zip", "acrobat", "sharex"]]
+    ],
+    "livres": [
+      ["section_drawing", ["krita", "inkscape", "gimp", "blender"]],
+      ["section_sound", ["audacity", "obs", "handbrake", "vlc"]]
+    ],
+    "jogos": [
+      ["section_friends", ["roblox", "fortnite", "minecraft"]],
+      ["section_break", ["solitaire", "candy", "angry", "township"]],
+      ["shelf_libraries", ["steam", "epic-games", "gog-galaxy"]]
+    ],
+    "conversa": [
+      ["section_messages", ["whatsapp", "telegram", "signal", "discord"]],
+      ["section_meetings", ["zoom", "slack", "teamviewer"]]
+    ],
+    "estudio": [
+      ["section_audio", ["audacity", "djay", "spotify"]],
+      ["section_picture", ["obs", "capcut", "handbrake"]]
+    ],
+    "codigo": [
+      ["shelf_basics", ["vscode", "git", "python"]],
+      ["section_later", ["docker", "dbeaver", "postman", "terminal"]]
+    ]
+  },
+  "pages": {
+    "discover": [
+      { "banners": ["novo", "livres"] },
+      { "stories": ["jogos", "conversa", "estudio", "codigo"] },
+      { "shelf": { "title": "shelf_top_apps", "rows": 3, "ranked": true, "list": { "chart": "top-free" } } },
+      { "features": { "title": "shelf_to_create", "of": ["comics", "vector", "brushes", "photos"] } },
+      { "shelf": { "title": "shelf_from_makers", "rows": 3, "list": ["blender", "obsidian", "handbrake", "figma", "bitwarden", "libreoffice", "sharex", "7-zip", "signal"] } },
+      { "shelf": { "title": "shelf_new_apps", "rows": 3, "list": { "chart": "new-and-trending" } } }
+    ],
+    "free": [
+      "hero",
+      "genres",
+      { "shown": ["asphalt", "fortnite", "township", "roblox"] },
+      { "shelf": { "title": "shelf_top_games", "rows": 3, "ranked": true, "list": { "chart": "top-free", "games": true } } },
+      { "shelf": { "title": "shelf_libraries", "rows": 2, "list": ["steam", "epic-games", "gog-galaxy", "discord"] } }
+    ],
+    "create": [
+      { "features": { "title": null, "of": ["drawing", "video", "retouch", "sketch"] } },
+      { "shelf": { "title": "shelf_creative", "rows": 2, "list": ["affinity", "lightroom", "canva", "krita", "inkscape", "blender", "gimp", "figma", "sketchbook", "photoscape"] } },
+      { "shelf": { "title": "shelf_sound_video", "rows": 3, "list": ["obs", "audacity", "djay", "handbrake", "vlc", "capcut"] } },
+      { "shelf": { "title": "shelf_top_photo", "rows": 3, "ranked": true, "list": { "chart": "top-free", "of": "Photo & video" } } }
+    ],
+    "work": [
+      { "features": { "title": null, "of": ["notes", "meetings", "documents", "remote"] } },
+      { "shelf": { "title": "shelf_productivity", "rows": 3, "list": ["notion", "obsidian", "libreoffice", "thunderbird", "slack", "zoom", "firefox", "chrome", "brave"] } },
+      { "shelf": { "title": "shelf_safer", "rows": 2, "list": ["bitwarden", "signal", "acrobat", "7-zip"] } },
+      { "shelf": { "title": "shelf_top_productivity", "rows": 3, "ranked": true, "list": { "chart": "top-free", "of": "Productivity" } } }
+    ],
+    "play": [
+      { "shown": { "chart": "top-free", "games": true } },
+      { "shelf": { "title": "shelf_top_games", "rows": 3, "ranked": true, "list": { "chart": "top-free", "games": true } } },
+      { "shelf": { "title": "shelf_top_paid_games", "rows": 3, "ranked": true, "list": { "chart": "top-paid", "games": true } } },
+      { "shelf": { "title": "shelf_libraries", "rows": 2, "list": ["steam", "epic-games", "gog-galaxy", "discord"] } }
+    ],
+    "develop": [
+      { "features": { "title": null, "of": ["editor", "databases", "commands", "containers"] } },
+      { "shelf": { "title": "shelf_basics", "rows": 3, "list": ["vscode", "git", "github-desktop", "terminal", "nodejs", "python", "docker", "postman"] } },
+      { "shelf": { "title": "shelf_further", "rows": 2, "list": ["intellij-idea", "dbeaver", "arduino", "powertoys", "notepad-plus-plus", "sharex"] } },
+      { "shelf": { "title": "shelf_top_develop", "rows": 3, "ranked": true, "list": { "chart": "top-free", "of": "Developer tools" } } }
+    ],
+    "categories": [
+      "categories",
+      { "shelf": { "title": "shelf_picks", "rows": 2, "list": ["obsidian", "krita", "lively", "affinity", "bitwarden", "blender", "djay", "inkscape"] } }
+    ]
+  }
+}

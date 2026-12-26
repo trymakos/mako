@@ -13,7 +13,7 @@
 
 Lightweight, native desktop shell for Windows 11 written in Rust. Built to run smoothly with **0% GPU/CPU at idle** and zero Electron, WebView2, or heavy runtime overhead.
 
-Mako ships as a cohesive ten-binary Liquid Glass suite:
+Mako ships as a cohesive eleven-binary Liquid Glass suite:
 
 - **`mako-shell.exe`** — Liquid Glass Dock (parabolic magnification, folder Stacks, live Trash, recent apps, multi-display support), launcher poured out of the Dock by the Windows key, macOS-style Top Menu Bar (the real menus of the app in front, Control Center, System Tray proxy, live Timer/Agenda pill, interactive Now Playing media pill), Spotlight Pro (`Alt+Space` — apps, math, unit/currency converter, open windows, clipboard history, quick timers/alarms/events), Liquid Glass `Alt+Tab` Window Switcher, `Ctrl+Alt` Window Tiling with snap preview, floating Volume/Brightness/Media HUD, and first-run Welcome guide.
 - **`mako-finder.exe`** — Native macOS-inspired file manager with live Tidal Glass sidebar/toolbar, List/Icon/Miller Column views, clickable breadcrumb Path Bar (with drag-and-drop), Go to Folder (`Ctrl+Shift+G`/`Ctrl+L`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), Duplicate (`Ctrl+D`), Batch Rename (`F2`), collapsible Preview/Inspector pane (`Ctrl+Shift+I`), Quick Look Pro (`Space` with syntax highlighting + multi-page PDF navigation), color tags, pinned Favorites, and external OLE drag-and-drop.
@@ -22,6 +22,7 @@ Mako ships as a cohesive ten-binary Liquid Glass suite:
 - **`mako-activity.exe`** — Activity Monitor: CPU, memory, energy, disk and network by program, and ending one that hangs
 - **`mako-desktop.exe`** — The macOS-style desktop (*Settings → Desktop*, off by default): icons from the top right, Stacks, Sort By, Clean Up, rename in place, Quick Look, drag and drop, and the Finder's menus, in place of Explorer's icons, which come back when it is turned off, on exit and after a crash.
 - **`mako-space.exe`** — Space launches, countdowns, filtering, and history backed by Launch Library 2 (`space-core`).
+- **`mako-store.exe`** — Mako Store: the apps of the Microsoft Store and of winget in one place, to get, update, open and uninstall.
 - **`mako-sonari.exe`** — Sonari, Mako's WebView2 web browser.
 - **`mako-ctl.exe`** — Asks the running Mako, from a terminal or a script, for its state, to quit or restart, and to open what a click opens (*Settings → General → Let tools control Mako*, off by default). `mako-ctl help` lists it all.
 - **`shell-recovery.exe`** — Standalone emergency recovery utility and zero-CPU kernel-wait (`WaitForSingleObject`) crash failsafe watchdog.
@@ -49,6 +50,8 @@ shell/
   finder-render/      Finder CPU renderer, procedural icons, syntax highlighter, thumbnail framing, icon LRU cache
   desktop-ui/         The desktop: grid, Stacks, selection, menus, and its CPU scene
   space-core/         Pure domain model, Launch Library 2 parser, countdowns, filtering, and cache for Mako Space
+  store-core/         What Mako Store knows of apps: both sources' answers read, the same app joined, buttons and shelves
+  store-winget/       winget's own COM interface, for search, details, install, update and uninstall
   platform-windows/   Win32/DComp/DXGI/WIC/WinRT/OLE adapters, HLSL glass shaders, hooks, Settings & Finder hosts
   platform-linux/     Wayland stub + portable FS adapter (enforces platform-agnostic core boundaries)
   shell-bin/          mako-shell.exe (Dock, Menu Bar, Spotlight, HUD, Switcher, Tiling)
@@ -58,13 +61,14 @@ shell/
   activity-bin/       mako-activity.exe (Activity Monitor)
   desktop-bin/        mako-desktop.exe (the desktop in place of Explorer's)
   space-bin/          mako-space.exe (Mako Space)
+  store-bin/          mako-store.exe (Mako Store)
   sonari-bin/         mako-sonari.exe (Sonari web browser)
   ctl-bin/            mako-ctl.exe (control of the running Mako from a terminal)
 tools/
   shell-recovery/     shell-recovery.exe (standalone recovery utility and kernel-wait crash failsafe)
 ```
 
-All 23 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows` and `shell-recovery`.
+All 25 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows`, `store-winget` and `shell-recovery`.
 
 ## Building & Packaging
 
@@ -75,8 +79,8 @@ Requires Rust **1.85+** (edition 2024) on Windows `x86_64` MSVC.
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Build all ten core release binaries
-cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p sonari-bin -p ctl-bin -p shell-recovery
+# Build all eleven core release binaries
+cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p activity-bin -p desktop-bin -p space-bin -p store-bin -p sonari-bin -p ctl-bin -p shell-recovery
 ```
 
 To build a portable standalone ZIP release (static CRT, no VC++ redistributable needed) with `SHA256SUMS.txt`:
@@ -91,7 +95,7 @@ Optional Windows installer (Inno Setup 6):
 iscc /DMyAppVersion=0.1.0 installer\mako.iss
 ```
 
-Keep all ten executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `mako-space.exe`, `mako-sonari.exe`, `mako-ctl.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
+Keep all eleven executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `mako-activity.exe`, `mako-desktop.exe`, `mako-space.exe`, `mako-store.exe`, `mako-sonari.exe`, `mako-ctl.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
 
 ## Running & Essential Shortcuts
 
@@ -147,5 +151,7 @@ Licensed under the [GNU General Public License v3.0](LICENSE).
 The interface's icons are [Cupertino Icons](https://pub.dev/packages/cupertino_icons), © 2016 Vladimir Kharlampidi, under the [MIT License](crates/mako-ui/assets/cupertino/LICENSE).
 
 Mako's typeface is Mako iPanema, made from [Inter](https://github.com/rsms/inter), © 2016 The Inter Project Authors, under the [SIL Open Font License 1.1](crates/mako-ui/assets/ipanema/OFL.txt).
+
+`Microsoft.Management.Deployment.winmd`, with which Mako Store talks to winget, is from [winget-cli](https://github.com/microsoft/winget-cli), © Microsoft Corporation, under the [MIT License](shell/store-bin/assets/LICENSE-winget-cli.txt). Where the icons of winget's apps are comes from the list of [UniGetUI](https://github.com/marticliment/UniGetUI), also under the MIT License.
 
 The emojis' list, names and search words are from the [Unicode CLDR](https://cldr.unicode.org), © Unicode, Inc., under the [Unicode License v3](shell/shell-core/src/i18n/emoji/LICENSE). The emojis themselves are the ones in Windows. The 3D ones offered in their place are Google's [Noto Emoji](https://github.com/googlefonts/noto-emoji), under the [SIL Open Font License 1.1](https://github.com/googlefonts/noto-emoji/blob/3f09871afd5de7289104b2feb6192f5c196af32a/3D/fonts/LICENSE): they are not part of Mako, which downloads them from Google's repository when asked to. For every app to show them, Mako makes a font out of them and of Mako iPanema on the user's own PC, under the same licence; that font is not distributed.

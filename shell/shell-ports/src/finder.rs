@@ -101,6 +101,8 @@ pub struct ClipboardFiles {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontFaceSlot {
     Regular,
+    /// Only a program that asks for it has it: see `mako_ui::typeface::medium`.
+    Medium,
     Semibold,
     Bold,
     Italic,

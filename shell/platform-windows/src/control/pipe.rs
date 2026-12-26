@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use shell_ipc::control::{ControlCommand, ControlReply, MAX_COMMAND_BYTES, Refusal};
 use shell_ipc::{
     ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage,
-    MAX_MESSAGE_BYTES, MediaMessage, NotesMessage, SettingsMessage, SpaceMessage, decode_message,
+    MAX_MESSAGE_BYTES, MediaMessage, NotesMessage, SettingsMessage, SpaceMessage, StoreMessage, decode_message,
     encode_line,
 };
 use windows::Win32::Foundation::{
@@ -144,6 +144,7 @@ told_to_apps! {
     NotesMessage: "notes", from_mako: false;
     ActivityMessage: "activity", from_mako: false;
     SpaceMessage: "space", from_mako: false;
+    StoreMessage: "store", from_mako: false;
 }
 
 /// An event set by hand.

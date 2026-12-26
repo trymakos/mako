@@ -268,6 +268,7 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
         "mako-sonari" => "Sonari".to_string(),
         "mako-notes" => "Notes".to_string(),
         "mako-media" => "Media".to_string(),
+        "mako-store" => "Mako Store".to_string(),
         "explorer" => "Explorer".to_string(),
         "msedge" => "Microsoft Edge".to_string(),
         "chrome" => "Google Chrome".to_string(),

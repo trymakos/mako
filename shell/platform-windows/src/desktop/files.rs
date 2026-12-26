@@ -14,7 +14,9 @@ use desktop_ui::{DesktopItem, ItemKey, RawItem, merge};
 use finder_core::{
     FileEntry, FileKind, TagColor, TagStore, UndoAction, UndoStack, compute_duplicate_name,
 };
-use finder_render::{frame_film_thumbnail, frame_image_thumbnail, frame_pdf_thumbnail};
+use finder_render::{
+    frame_film_thumbnail, frame_icon_file_on_sheet, frame_image_thumbnail, frame_pdf_thumbnail,
+};
 use shell_core::IconBitmap;
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
 use shell_ports::{DiskKind, DiskState, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw};
@@ -365,7 +367,13 @@ fn icon_loop(wanted: &Receiver<IconWant>, teller: &Teller) {
             IconNeed::Preview { path, of: Previewed::Picture } => files
                 .load_image_thumbnail(path, size)
                 .ok()
-                .map(|raw| frame_image_thumbnail(&raw, size)),
+                .map(|raw| {
+                    if crate::custom_icons::is_icon_file(path) {
+                        frame_icon_file_on_sheet(&raw, size)
+                    } else {
+                        frame_image_thumbnail(&raw, size)
+                    }
+                }),
             IconNeed::Preview { path, of: Previewed::Pdf } => files
                 .load_pdf_preview(path, size, size)
                 .ok()

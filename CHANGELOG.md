@@ -11,6 +11,10 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Mako Store, for apps.** It finds the apps of the Microsoft Store and of winget in one search, and an app that is in both is shown once.
+  - Its pages: what is new and what most people get, categories, an app's page with its pictures, ratings and versions, the apps of this PC and the ones with a newer version, one by one or all at once.
+  - *Get* installs right there and fills a ring; the second press stops it. What an app's maker wants accepted is shown first and asked. An app that costs money opens in the Microsoft Store.
+  - Apps can be uninstalled from their page or with a right click. Closing the window does not stop an app on its way.
 - **The Finder opens and saves in every app**: where an app would show Windows' Open or Save dialog, the Finder comes up over it, with the kinds of file, the name and the folder it asked for, one file or several. Nothing goes into the app: its own dialog is there, unseen, and gets the answer typed in. A Finder stands ready for this, unseen and at rest, so it is there before Windows' own dialog would be, on a busy computer too. A dialog that is not understood stays Windows'. *Settings → Default Apps → Open and save with Finder in every app*.
 - **Get Info is laid out as macOS'**: the item's icon, name, size and tags on top, sections that open and close with the window's height, a name and an extension to change, comments, *Open with* for one file alone, previews of pictures, PDFs and films, and sharing and permissions. A folder takes a picture as its icon.
 - **Lists scroll as macOS' do**: pages, ends and scrollbars move as they do there. A notch of the wheel goes three lines, as in Windows, a little further the faster it is turned, and glides for a moment.

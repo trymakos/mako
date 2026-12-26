@@ -9,7 +9,7 @@ import os
 import struct
 import sys
 
-FACES = ["Regular", "SemiBold", "Bold", "Italic", "BoldItalic"]
+FACES = ["Regular", "Medium", "SemiBold", "Bold", "Italic", "BoldItalic"]
 DIGITS = "zero one two three four five six seven eight nine".split()
 OLD, NEW = "Mako Sans", "Mako iPanema"
 # The letters of the languages Mako speaks and of their neighbours, punctuation, currency, arrows.

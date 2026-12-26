@@ -6,7 +6,8 @@ use std::time::Duration;
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64,
+    WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
@@ -15,6 +16,8 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 /// What programs say they are. No name, no version of Windows, nothing of the user's.
 const AGENT: PCWSTR = w!("lyrics-client/1.0");
+/// The same, for the files that put apps in this PC.
+const FILE_AGENT: PCWSTR = w!("app-client/1.0");
 /// The way of packing that Windows undoes by itself (`winhttp.h` has the name, not its crate).
 const WINHTTP_DECOMPRESSION_FLAG_GZIP: u32 = 1;
 /// More than that is not what was asked for.
@@ -85,9 +88,19 @@ impl Server {
 /// Reads what is at `path`, as [`get`] does, and gives it to `part` as it comes, until that says to
 /// stop. For a file too large to have in memory.
 pub(crate) fn stream(server: &Server, path: &str, mut part: impl FnMut(&[u8]) -> bool) -> Streamed {
+    ended(server, path, true, |bytes, _| part(bytes))
+}
+
+/// The same for a file as it is kept at the server; `part` hears how large all of it is too, when
+/// the server says so.
+pub(crate) fn stream_file(server: &Server, path: &str, part: impl FnMut(&[u8], Option<u64>) -> bool) -> Streamed {
+    ended(server, path, false, part)
+}
+
+fn ended(server: &Server, path: &str, packed: bool, mut part: impl FnMut(&[u8], Option<u64>) -> bool) -> Streamed {
     let mut stopped = false;
-    let asked = request(server, path, |bytes| {
-        stopped = !part(bytes);
+    let asked = request(server, path, packed, |bytes, all| {
+        stopped = !part(bytes, all);
         !stopped
     });
     match asked {
@@ -115,7 +128,7 @@ enum Raw {
 
 fn ask(host: &str, path: &str, most: usize) -> Option<Raw> {
     let mut body = Vec::new();
-    let asked = request(&Server::https(host), path, |bytes| {
+    let asked = request(&Server::https(host), path, true, |bytes, _| {
         body.extend_from_slice(bytes);
         body.len() <= most
     })?;
@@ -134,18 +147,25 @@ enum Asked {
     Later(Duration),
 }
 
-fn request(server: &Server, path: &str, mut taken: impl FnMut(&[u8]) -> bool) -> Option<Asked> {
+fn request(
+    server: &Server,
+    path: &str,
+    packed: bool,
+    mut taken: impl FnMut(&[u8], Option<u64>) -> bool,
+) -> Option<Asked> {
     // SAFETY: Each handle is closed with its `Handle`, the last opened first; the buffers outlive
     // the calls that fill them.
     unsafe {
         let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-        let session = Handle::of(WinHttpOpen(AGENT, proxy, PCWSTR::null(), PCWSTR::null(), 0))?;
+        let session = Handle::of(WinHttpOpen(if packed { AGENT } else { FILE_AGENT }, proxy, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 12000).ok()?;
         // Packed it is a tenth of the size; without, it only takes longer.
         // Not `deflate`: some servers put it in the wrapping its name was meant for, which WinHTTP
         // does not read, and the answer is lost.
-        let packed = WINHTTP_DECOMPRESSION_FLAG_GZIP.to_ne_bytes();
-        let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_DECOMPRESSION, Some(&packed));
+        if packed {
+            let packed = WINHTTP_DECOMPRESSION_FLAG_GZIP.to_ne_bytes();
+            let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_DECOMPRESSION, Some(&packed));
+        }
         let connection = Handle::of(WinHttpConnect(session.0, &HSTRING::from(&server.host), server.port, 0))?;
         let secure = if server.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let request = Handle::of(WinHttpOpenRequest(
@@ -176,14 +196,22 @@ fn request(server: &Server, path: &str, mut taken: impl FnMut(&[u8]) -> bool) ->
             }
             _ => return Some(Asked::Nothing),
         }
-        let mut part = vec![0u8; 32 << 10];
+        // How much is to come. Of a file that is packed on its way it is not the file's own size.
+        let (mut all, mut size) = (0u64, size_of::<u64>() as u32);
+        let what = WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64;
+        let into = Some((&raw mut all).cast());
+        let all = WinHttpQueryHeaders(request.0, what, PCWSTR::null(), into, &mut size, std::ptr::null_mut())
+            .is_ok()
+            .then_some(all)
+            .filter(|_| !packed);
+        let mut part = vec![0u8; if packed { 32 << 10 } else { 256 << 10 }];
         loop {
             let mut read = 0;
             WinHttpReadData(request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut read).ok()?;
             if read == 0 {
                 break;
             }
-            if !taken(&part[..read as usize]) {
+            if !taken(&part[..read as usize], all) {
                 break;
             }
         }

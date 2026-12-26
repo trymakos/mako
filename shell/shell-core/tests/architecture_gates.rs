@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 /// Crates allowed to contain Win32 FFI (`unsafe`). Everything else must enforce
 /// `#![forbid(unsafe_code)]` and be listed in `.github/workflows/ci.yml` (`SAFE_CRATE_ROOTS`).
-const FFI_CRATES: [&str; 2] = ["shell/platform-windows", "tools/shell-recovery"];
+const FFI_CRATES: [&str; 3] =
+    ["shell/platform-windows", "shell/store-winget", "tools/shell-recovery"];
 
 /// Only these three modifier helpers may query `GetKeyState(` directly so UI logic and unit
 /// tests never read live global keyboard state unexpectedly.

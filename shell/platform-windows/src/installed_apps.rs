@@ -7,7 +7,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use shell_core::calendar::calendar_strings;
-use shell_core::i18n::{media_strings_in, notes_strings_in, sonari_strings_in, space_strings};
+use shell_core::i18n::{
+    media_strings_in, notes_strings_in, sonari_strings_in, space_strings, store_strings,
+};
 use shell_core::installed_apps::{ListedApp, Listing, Sorter};
 use shell_core::{
     Language, PinnedApp, SpotlightItem, SpotlightItemKind, StartedApp, activity_strings_in,
@@ -50,7 +52,7 @@ const LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
 };
 
 /// Mako's own apps, by the names of their programs: they sit beside the Dock's.
-const OWN: [&str; 8] = [
+const OWN: [&str; 9] = [
     "mako-finder.exe",
     "mako-sonari.exe",
     "mako-calendar.exe",
@@ -59,6 +61,7 @@ const OWN: [&str; 8] = [
     "mako-activity.exe",
     "mako-settings.exe",
     "mako-space.exe",
+    "mako-store.exe",
 ];
 
 /// How the app of Mako's whose program is `file` is called; `None` for any other.
@@ -70,6 +73,7 @@ fn own_name(file: &str, lang: Language) -> Option<String> {
         "mako-activity.exe" => activity_strings_in(lang).app_title.to_owned(),
         "mako-settings.exe" => ui_strings(lang).search_settings_category.to_owned(),
         "mako-space.exe" => space_strings(lang).app_name.to_owned(),
+        "mako-store.exe" => store_strings(lang).app_name.to_owned(),
         "mako-sonari.exe" => sonari_strings_in(lang).app_title.to_owned(),
         "mako-finder.exe" => display_name_from_exe(file, ""),
         _ => return None,

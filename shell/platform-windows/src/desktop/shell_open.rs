@@ -318,6 +318,9 @@ pub(super) fn ask_to_shut_down() {
 
 /// How large a picture is, from its first bytes alone.
 pub(super) fn picture_size(path: &Path) -> Option<(u32, u32)> {
+    if crate::custom_icons::is_icon_file(path) {
+        return crate::custom_icons::side_of_icon_file(path).map(|side| (side, side));
+    }
     // SAFETY: The imaging objects are used on this COM thread only.
     unsafe {
         let factory: IWICImagingFactory =
