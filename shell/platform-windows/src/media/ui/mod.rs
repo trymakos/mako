@@ -30,8 +30,8 @@ use media_core::{
     MediaPreferences, PREVIOUS_RESTART_THRESHOLD_US, PlaybackEffect, PlaybackSession,
     PlaybackSpeed, PlaybackState, Playlist, PreviousAction, RepeatMode, ScrubAction,
     ScrubPreviewState, SeekGeneration, SeekTarget, SubtitleFormat, SubtitleStyle, SyncSource,
-    TrackId, TrackInventory, TrackSelection, TransportCommand, VideoSink,
-    discover_sidecar_subtitles,
+    THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH, TrackId, TrackInventory, TrackSelection,
+    TransportCommand, VideoSink, discover_sidecar_subtitles, fit_thumbnail_dimensions,
 };
 use shell_core::i18n::{Language, MediaStrings, fill, media_strings_in};
 use shell_core::{
@@ -63,6 +63,7 @@ use crate::finder_window::{
 };
 use crate::glass_menu::{GlassBackdropContext, show_glass_menu};
 use crate::media::subtitles::SubtitlePaintKey;
+use crate::media::thumbnail_worker::STAND_IN_US;
 use crate::media::{
     AdaptiveMediaBackend, AudioClockShared, DecodedVideoFrame, MediaSmtcPublisher, SmtcCommand,
     SmtcMetadata, SmtcNavCaps, SmtcPlaybackState, SubtitleCompositor, SubtitleEngine,
@@ -457,6 +458,16 @@ pub(crate) fn compute_animation_decision(
     }
 }
 
+/// How long after a film opened it plays with all it needs.
+const SETTLES_AFTER: Duration = Duration::from_secs(3);
+
+/// Gives back the memory nothing uses any more, on a thread of its own: the film goes on.
+fn settle_memory_aside() {
+    let _ = std::thread::Builder::new()
+        .name("mako-media-settle".into())
+        .spawn(crate::dpi::settle_memory);
+}
+
 /// Drops the CPU overlay framebuffer and pending damage while the window is minimized so
 /// background audio playback does not hold a 4-32 MB software surface in RAM.
 pub(crate) fn release_minimized_buffers(pixels: &mut Vec<u32>, damage: &mut Damage) {
@@ -519,10 +530,15 @@ pub fn run_media_app(initial_paths: Vec<PathBuf>, test_ms: Option<u32>) -> Resul
 
     let prefs_path = default_media_prefs_path();
     let prefs = load_media_prefs(&prefs_path);
-    let monitor = if test_ms.is_some() { test_monitor() } else { pointer_monitor_metrics() };
+    let monitor = if test_ms.is_some() {
+        test_monitor()
+    } else {
+        pointer_monitor_metrics()
+    };
     let rect = centered_rect(monitor);
     let fonts: SystemFonts = Win32FontSource.load_ui_fonts();
 
+    crate::gpu::Gpu::share_video();
     let mut window = MakoAppWindow::create(&AppWindowConfig::media(rect, host_dark, true))?;
     window.set_title(media_strings_in(resolved_lang).app_title);
 
@@ -610,6 +626,8 @@ struct MediaApp {
     modal_open: Rc<Cell<bool>>,
     pending_presenter_resize: bool,
     last_resize_at: Option<Instant>,
+    /// When what opening a film took and playing it does not need goes back to Windows.
+    memory_settles_at: Option<Instant>,
     layout: Layout,
     pixels: Vec<u32>,
     hovered: Option<Control>,
@@ -754,6 +772,7 @@ impl MediaApp {
             modal_open: Rc::new(Cell::new(false)),
             pending_presenter_resize: false,
             last_resize_at: None,
+            memory_settles_at: None,
             layout,
             pixels: vec![0u32; (width as usize).saturating_mul(height as usize)],
             hovered: None,
@@ -875,6 +894,21 @@ impl MediaApp {
             allow_hardware_decode: self.prefs.hardware_decode,
             ..DecodeLimits::default()
         }
+    }
+
+    /// What the previews over the timeline measure, dot for dot, as wide as the film is shown.
+    fn preview_size(&self) -> (u32, u32) {
+        let of = |side: u32| (side as f32 * self.dpi_scale).round() as u32;
+        self.tracks.video.first().map_or((0, 0), |film| {
+            let shown_w = u64::from(film.width) * u64::from(film.sar_num.max(1))
+                / u64::from(film.sar_den.max(1));
+            fit_thumbnail_dimensions(
+                u32::try_from(shown_w).unwrap_or(film.width),
+                film.height,
+                of(THUMBNAIL_MAX_WIDTH),
+                of(THUMBNAIL_MAX_HEIGHT),
+            )
+        })
     }
 
     fn persist_prefs(&mut self) {
@@ -1286,6 +1320,7 @@ impl MediaApp {
                 }
                 self.metadata = opened.metadata;
                 self.tracks = opened.tracks;
+                self.memory_settles_at = Some(Instant::now() + SETTLES_AFTER);
 
                 // Auto-discover external sidecar subtitles next to the media file.
                 if let Some(src) = self.session.source() {
@@ -1323,6 +1358,7 @@ impl MediaApp {
                     self.flush_presenter_resize();
                     if let Some(src) = self.session.source() {
                         let limits = self.decode_limits();
+                        self.thumb_worker.set_size(self.preview_size());
                         self.thumb_worker.open(src, limits);
                     }
                 } else {
@@ -1744,7 +1780,7 @@ impl MediaApp {
         // nothing else asks for the frames that bring the controls back. A notice goes by itself.
         let settling = !self.minimized
             && !modal_open
-            && (self.motion.is_moving() || self.status_notice.is_some());
+            && (self.motion.is_moving() || self.status_notice.is_some() || self.scrub.is_waiting());
         window.set_animating(decision.should_animate || settling);
 
         let want_hidden = !self.minimized
@@ -1814,12 +1850,12 @@ impl MediaApp {
                     self.scrub.hover_bucket().and_then(|bucket| {
                         self.thumb_worker
                             .get_exact(bucket)
-                            .or_else(|| self.thumb_worker.get_nearest(hover_pts, 15_000_000))
+                            .or_else(|| self.thumb_worker.get_nearest(hover_pts, STAND_IN_US))
                     })
                 } else {
                     None
                 };
-                let (tw, th) = thumb.as_ref().map_or((0, 0), |t| (t.width, t.height));
+                let (tw, th) = self.preview_size();
                 let stamp = thumb.as_ref().map(|t| (t.pts_us, t.width, t.height));
                 (
                     Some(scrub_popover_bounds(
@@ -1903,7 +1939,7 @@ impl MediaApp {
             self.scrub.hover_bucket().and_then(|bucket| {
                 self.thumb_worker.get_exact(bucket).or_else(|| {
                     self.thumb_worker
-                        .get_nearest(self.scrub.hover_pts_us(), 15_000_000)
+                        .get_nearest(self.scrub.hover_pts_us(), STAND_IN_US)
                 })
             })
         } else {
@@ -1911,6 +1947,7 @@ impl MediaApp {
         };
         let status_banner = self.status_banner_text();
 
+        let preview_size = self.preview_size();
         let strings = self.strings();
         let sub_vp = self.layout.subtitle_viewport();
         let sub_content = if has_video && has_media {
@@ -1949,7 +1986,7 @@ impl MediaApp {
             None
         };
         self.visual.scrub_bounds = self.scrub.hover_fraction().map(|frac| {
-            let (tw, th) = scrub_thumb.as_ref().map_or((0, 0), |t| (t.width, t.height));
+            let (tw, th) = preview_size;
             scrub_popover_bounds(
                 &self.layout,
                 frac,
@@ -1999,6 +2036,7 @@ impl MediaApp {
             scrub_hover_pts_us: self.scrub.hover_pts_us(),
             scrub_chapter_title: scrub_chapter,
             scrub_thumbnail: scrub_thumb.as_ref(),
+            scrub_thumbnail_size: preview_size,
             status_banner: status_banner.as_deref(),
             audio_artist_album: self.cached_audio_artist_album.as_deref(),
             audio_codec_badge: self.cached_audio_codec_badge.as_deref(),
@@ -3019,6 +3057,7 @@ impl AppWindowHandler for MediaApp {
                     self.width = width.max(1);
                     self.height = height.max(1);
                     self.dpi_scale = dpi_scale.clamp(1.0, 3.0);
+                    self.thumb_worker.set_size(self.preview_size());
                     self.display_period_us =
                         display_period(window.monitor_rect()).as_micros().max(1) as i64;
                     let maximized_changed = self.lights.state.on_maximized_changed(maximized);
@@ -3047,6 +3086,10 @@ impl AppWindowHandler for MediaApp {
                 self.scrub.on_hover_leave();
                 self.thumb_worker.cancel_pending();
                 release_minimized_buffers(&mut self.pixels, &mut self.damage);
+                if let Some(film) = &self.presenter {
+                    film.rest();
+                }
+                settle_memory_aside();
                 self.sleep_guard.set_inhibit(false);
                 window.set_animating(false);
             }
@@ -3144,6 +3187,10 @@ impl AppWindowHandler for MediaApp {
                         .is_none_or(|t| t.elapsed() >= RESIZE_COALESCE_IDLE)
                 {
                     self.flush_presenter_resize();
+                }
+                if self.memory_settles_at.is_some_and(|at| now >= at) {
+                    self.memory_settles_at = None;
+                    settle_memory_aside();
                 }
                 if self.chrome_anim.is_animating() {
                     self.chrome_anim.step(dt);

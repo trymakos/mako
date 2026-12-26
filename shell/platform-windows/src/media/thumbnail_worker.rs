@@ -1,23 +1,21 @@
-//! Low-priority background keyframe thumbnail worker and pure-Rust YUV→BGRA thumbnail scaler.
+//! The small pictures over the timeline: read from the film on a thread of their own, and scaled
+//! down there to the size they are shown in.
 //!
-//! # Design & Idle Guarantees
-//! - **0 threads before `open()` and after `close()`**.
-//! - **Lazy file open**: the worker sleeps on a `Condvar` at 0% CPU until the user actually hovers
-//!   over the timeline bar; watching a video without scrubbing allocates zero FFmpeg handles.
-//! - **Software-only isolated decode**: forces `allow_hardware_decode = false` so scrub previews
-//!   never contend with the main playback `D3D11VA` decoder or audio thread.
-//! - **Latest-wins coalescing & 16 MiB bounded LRU cache**: rapid pointer sweeps cancel obsolete
-//!   buckets and never exceed [`media_core::DEFAULT_THUMBNAIL_CACHE_BYTES`].
+//! - Nothing is opened until the pointer is on the timeline, and the film is closed again
+//!   [`KEEP_OPEN`] after the last picture asked for: a decoder keeps tens of megabytes.
+//! - Without the graphics card, so that they never hold up the film itself.
+//! - The last one asked for wins, and [`media_core::ThumbnailCache`] keeps a few.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use media_core::{
     ColorDescriptor, ColorRange, ColorSpace, ColorTransfer, DecodeLimits, PixelFormat, ScrubBucket,
     ScrubThumbnailRequest, SeekGeneration, THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH,
-    ThumbnailCache, ThumbnailImage, fit_thumbnail_dimensions,
+    ThumbnailCache, ThumbnailImage,
 };
 
 use super::backend::ffmpeg::demuxer::Demuxer;
@@ -25,17 +23,25 @@ use super::backend::ffmpeg::ffi::{AVRational, FfmpegApi};
 use super::backend::ffmpeg::session::WakeCallback;
 use super::backend::ffmpeg::video_decoder::{DecodedVideoFrame, VideoDecoder, VideoStreamConfig};
 use super::backend::ffmpeg::wrappers::AvPacket;
-use super::backend::mf::MfThumbnailReader;
+use super::backend::mf::{MfThumbnailReader, PREVIEW_LOOKS_FOR};
 use super::video_pipeline::VideoFrameSurface;
 
-/// Cap on compressed packets scanned per scrub keyframe seek so broken files never stall.
-const MAX_PACKETS_PER_THUMBNAIL: usize = 96;
+/// Cap on compressed packets read for one preview, so that broken files never stall.
+const MAX_PACKETS_PER_THUMBNAIL: usize = 4_096;
+
+/// How long the film stays open once no more previews are asked for.
+const KEEP_OPEN: Duration = Duration::from_secs(2);
+
+/// How far from the pointer a picture may be to stand in for the one that is on its way.
+pub(crate) const STAND_IN_US: i64 = 15_000_000;
 
 struct WorkerShared {
     shutdown: AtomicBool,
     pending_request: Mutex<Option<ScrubThumbnailRequest>>,
     wake_cv: Condvar,
     cache: Mutex<ThumbnailCache>,
+    /// What the pictures measure, exactly as they are shown.
+    size: Mutex<(u32, u32)>,
     waker: Option<WakeCallback>,
 }
 
@@ -43,8 +49,6 @@ struct WorkerShared {
 pub struct ThumbnailWorker {
     shared: Arc<WorkerShared>,
     thread: Option<JoinHandle<()>>,
-    max_width: u32,
-    max_height: u32,
 }
 
 impl Default for ThumbnailWorker {
@@ -54,7 +58,7 @@ impl Default for ThumbnailWorker {
 }
 
 impl ThumbnailWorker {
-    /// Creates an idle thumbnail worker with zero threads and an empty 16 MiB LRU cache.
+    /// Creates an idle thumbnail worker with zero threads and an empty cache.
     pub fn new(waker: Option<WakeCallback>) -> Self {
         Self {
             shared: Arc::new(WorkerShared {
@@ -62,11 +66,10 @@ impl ThumbnailWorker {
                 pending_request: Mutex::new(None),
                 wake_cv: Condvar::new(),
                 cache: Mutex::new(ThumbnailCache::default()),
+                size: Mutex::new((THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT)),
                 waker,
             }),
             thread: None,
-            max_width: THUMBNAIL_MAX_WIDTH,
-            max_height: THUMBNAIL_MAX_HEIGHT,
         }
     }
 
@@ -100,14 +103,30 @@ impl ThumbnailWorker {
             ..limits
         };
         let shared = Arc::clone(&self.shared);
-        let max_w = self.max_width;
-        let max_h = self.max_height;
 
         if let Ok(handle) = thread::Builder::new()
             .name("mako-media-thumb".into())
-            .spawn(move || worker_main(path, sw_limits, max_w, max_h, shared))
+            .spawn(move || worker_main(&path, &sw_limits, &shared))
         {
             self.thread = Some(handle);
+        }
+    }
+
+    /// Has the pictures made in exactly `size` from now on; those of another size are let go of.
+    pub fn set_size(&self, size: (u32, u32)) {
+        let mut now = self
+            .shared
+            .size
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *now != size {
+            *now = size;
+            let mut cache = self
+                .shared
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.clear();
         }
     }
 
@@ -256,58 +275,52 @@ impl LazyThumbDecoder {
         })
     }
 
-    fn decode_keyframe_at(
+    /// The picture at `target_pts_us`, or the nearest before it that is found in time.
+    fn decode_at(
         &mut self,
         target_pts_us: i64,
         generation: SeekGeneration,
-        max_w: u32,
-        max_h: u32,
+        size: (u32, u32),
         should_cancel: impl Fn() -> bool,
     ) -> Option<ThumbnailImage> {
         self.demuxer.seek_us(target_pts_us.max(0)).ok()?;
         self.decoder.flush();
         let _ = &self.api;
 
+        let began = Instant::now();
         let mut decoded: Vec<DecodedVideoFrame> = Vec::with_capacity(2);
+        let mut nearest: Option<DecodedVideoFrame> = None;
         for _ in 0..MAX_PACKETS_PER_THUMBNAIL {
             if should_cancel() {
                 return None;
             }
-            match self.demuxer.read_packet(&mut self.packet) {
-                Ok(false) => break,
-                Ok(true) => {
-                    if self.packet.stream_index() != self.video_stream_index as i32 {
-                        continue;
-                    }
-                    decoded.clear();
-                    if self
-                        .decoder
-                        .decode_packet(Some(&self.packet), generation, &mut decoded)
-                        .is_err()
-                    {
-                        return None;
-                    }
-                    if let Some(frame) = decoded.drain(..).next() {
-                        let surface = frame.as_surface()?;
-                        return downscale_surface_to_thumbnail(
-                            &surface,
-                            frame.meta.color,
-                            frame.meta.pts_us,
-                            max_w,
-                            max_h,
-                        );
-                    }
+            let more = self.demuxer.read_packet(&mut self.packet).ok()?;
+            if more && self.packet.stream_index() != self.video_stream_index as i32 {
+                continue;
+            }
+            // Without a packet, at the end of the film, the decoder gives what it still holds.
+            let packet = more.then_some(&self.packet);
+            self.decoder
+                .decode_packet(packet, generation, &mut decoded)
+                .ok()?;
+            for frame in decoded.drain(..) {
+                if nearest
+                    .as_ref()
+                    .is_none_or(|had| had.meta.pts_us < target_pts_us)
+                {
+                    nearest = Some(frame);
                 }
-                Err(_) => return None,
+            }
+            let reached = nearest
+                .as_ref()
+                .is_some_and(|had| had.meta.pts_us >= target_pts_us);
+            if reached || !more || (nearest.is_some() && began.elapsed() >= PREVIEW_LOOKS_FOR) {
+                break;
             }
         }
-
-        // Drain decoder on short clips near EOF.
-        decoded.clear();
-        let _ = self.decoder.decode_packet(None, generation, &mut decoded);
-        let frame = decoded.into_iter().next()?;
+        let frame = nearest?;
         let surface = frame.as_surface()?;
-        downscale_surface_to_thumbnail(&surface, frame.meta.color, frame.meta.pts_us, max_w, max_h)
+        downscale_surface_to_thumbnail(&surface, frame.meta.color, frame.meta.pts_us, size)
     }
 }
 
@@ -316,100 +329,173 @@ enum ThumbDecoder {
     Mf(MfThumbnailReader),
 }
 
-fn worker_main(
-    path: PathBuf,
-    limits: DecodeLimits,
-    max_w: u32,
-    max_h: u32,
-    shared: Arc<WorkerShared>,
-) {
-    let mut decoder: Option<ThumbDecoder> = None;
-    let mut open_failed = false;
+impl WorkerShared {
+    fn cache(&self) -> std::sync::MutexGuard<'_, ThumbnailCache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-    loop {
-        let req = {
-            let mut pending = shared
-                .pending_request
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            while pending.is_none() && !shared.shutdown.load(Ordering::Acquire) {
-                pending = shared
-                    .wake_cv
-                    .wait(pending)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            if shared.shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            pending.take()
-        };
+    fn size(&self) -> (u32, u32) {
+        *self.size.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-        let Some(req) = req else {
-            continue;
-        };
-
-        if open_failed {
-            continue;
-        }
-        if decoder.is_none() {
-            if let Some(ffmpeg) = LazyThumbDecoder::open(&path, &limits) {
-                decoder = Some(ThumbDecoder::Ffmpeg(Box::new(ffmpeg)));
-            } else if FfmpegApi::load().is_err()
-                && let Some(mf) = MfThumbnailReader::open(&path)
-            {
-                decoder = Some(ThumbDecoder::Mf(mf));
-            } else {
-                // Permanently stop retrying for audio-only or unreadable files.
-                open_failed = true;
-                continue;
+    /// Keeps `pictures`, made in `size`, and has the window show them; unless it went to a display
+    /// of another scale meanwhile, where they would be blurred.
+    fn keep(
+        &self,
+        size: (u32, u32),
+        pictures: impl IntoIterator<Item = (ScrubBucket, ThumbnailImage)>,
+    ) {
+        // Held on to, so that `ThumbnailWorker::set_size` comes before or after, never between.
+        let now = self.size.lock().unwrap_or_else(PoisonError::into_inner);
+        if *now == size {
+            let mut cache = self.cache();
+            for (of, picture) in pictures {
+                cache.insert(of, picture);
             }
         }
-
-        let should_cancel = || {
-            shared.shutdown.load(Ordering::Acquire)
-                || shared
-                    .pending_request
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some()
-        };
-        let thumb = match decoder.as_mut() {
-            Some(ThumbDecoder::Ffmpeg(dec)) => dec.decode_keyframe_at(
-                req.target_pts_us,
-                req.generation,
-                max_w,
-                max_h,
-                should_cancel,
-            ),
-            Some(ThumbDecoder::Mf(mf)) => {
-                mf.decode_at(req.target_pts_us, max_w, max_h, should_cancel)
-            }
-            None => None,
-        };
-
-        if let Some(image) = thumb {
-            {
-                let mut cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.insert(req.bucket, image);
-            }
-            if let Some(waker) = &shared.waker {
-                waker();
-            }
+        drop(now);
+        if let Some(waker) = &self.waker {
+            waker();
         }
     }
 
-    // Explicit drop order: release FFmpeg/MF handles cleanly before the worker thread exits.
-    drop(decoder);
+    /// Waits for the next picture to be asked for, `at_most` so long if that is given.
+    fn next_request(&self, at_most: Option<Duration>) -> Asked {
+        let until = at_most.map(|at_most| Instant::now() + at_most);
+        let mut pending = self
+            .pending_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return Asked::Close;
+            }
+            if let Some(asked) = pending.take() {
+                return Asked::For(asked);
+            }
+            pending = match until.map(|until| until.saturating_duration_since(Instant::now())) {
+                None => self
+                    .wake_cv
+                    .wait(pending)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(Duration::ZERO) => return Asked::Nothing,
+                Some(left) => {
+                    self.wake_cv
+                        .wait_timeout(pending, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
+
+    /// Whether another picture than that of `bucket` is wanted meanwhile. The same one again, by a
+    /// pointer that left the timeline and came back, is what is already being looked for.
+    fn cancelled(&self, bucket: ScrubBucket) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+            || self
+                .pending_request
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|asked| asked.bucket != bucket)
+    }
 }
 
-/// Converts and downscales a software [`VideoFrameSurface`] into a premultiplied BGRA8
-/// [`ThumbnailImage`] fitting inside `(max_w, max_h)` without requiring `libswscale`.
+enum Asked {
+    For(ScrubThumbnailRequest),
+    Nothing,
+    Close,
+}
+
+fn worker_main(path: &Path, limits: &DecodeLimits, shared: &WorkerShared) {
+    let mut decoder: Option<ThumbDecoder> = None;
+    loop {
+        let asked = match shared.next_request(decoder.is_some().then_some(KEEP_OPEN)) {
+            Asked::For(asked) => asked,
+            Asked::Nothing => {
+                decoder = None;
+                crate::dpi::settle_memory();
+                continue;
+            }
+            Asked::Close => return,
+        };
+        if shared.cache().contains(asked.bucket) {
+            continue;
+        }
+        if decoder.is_none() {
+            decoder = if let Some(ffmpeg) = LazyThumbDecoder::open(path, limits) {
+                Some(ThumbDecoder::Ffmpeg(Box::new(ffmpeg)))
+            } else if FfmpegApi::load().is_err() {
+                MfThumbnailReader::open(path).map(ThumbDecoder::Mf)
+            } else {
+                None
+            };
+        }
+        let size = shared.size();
+        let (bucket, target_us) = (asked.bucket, asked.target_pts_us);
+        // Those passed on the way are shown together with the one asked for: one by one they would
+        // run by like a film.
+        let mut passed: Vec<(ScrubBucket, ThumbnailImage)> = Vec::new();
+        let found = match decoder.as_mut() {
+            // Audio only, or not to be read: there is never going to be a picture.
+            None => return,
+            Some(ThumbDecoder::Ffmpeg(ffmpeg)) => {
+                ffmpeg.decode_at(target_us, asked.generation, size, || {
+                    shared.cancelled(bucket)
+                })
+            }
+            Some(ThumbDecoder::Mf(mf)) => {
+                let last_passed = std::cell::Cell::new(None);
+                mf.read_to(
+                    target_us,
+                    size,
+                    || shared.cancelled(bucket),
+                    |pts_us| {
+                        let of = bucket.at(pts_us);
+                        last_passed.replace(Some(of)) != Some(of) && !shared.cache().contains(of)
+                    },
+                    |picture| {
+                        let of = bucket.at(picture.pts_us);
+                        let alone = passed.is_empty()
+                            && of != bucket
+                            && shared.cache().get_nearest(target_us, STAND_IN_US).is_none();
+                        if alone {
+                            shared.keep(size, [(of, picture)]);
+                        } else {
+                            passed.push((of, picture));
+                        }
+                    },
+                )
+            }
+        };
+        let found = found.map(|picture| (bucket, picture));
+        shared.keep(size, passed.into_iter().chain(found));
+    }
+}
+
+/// How many of the film's dots, along each side, one dot of a preview is made of at most. More are
+/// passed over evenly: a preview costs the same whatever the film measures.
+const MOST_DOTS_AVERAGED: usize = 6;
+
+/// The dots of a side `from` long that dot `to_at` of a side `to` long is made of.
+fn dots_averaged(from: usize, to: usize, to_at: usize) -> impl Iterator<Item = usize> + Clone {
+    let each = (from as f32 / to as f32).max(1.0);
+    let count = (each.round() as usize).clamp(1, MOST_DOTS_AVERAGED);
+    let start = to_at as f32 * (from as f32 / to as f32);
+    (0..count).map(move |i| {
+        let at = start + (i as f32 + 0.5) * each / count as f32;
+        (at as usize).min(from - 1)
+    })
+}
+
+/// Converts a software [`VideoFrameSurface`] into a premultiplied BGRA8 [`ThumbnailImage`] of
+/// exactly `size`, without requiring `libswscale`. Each dot is the mean of those it stands for, so
+/// that thin lines and letters stay whole.
 pub(crate) fn downscale_surface_to_thumbnail(
     surface: &VideoFrameSurface<'_>,
     color: ColorDescriptor,
     pts_us: i64,
-    max_w: u32,
-    max_h: u32,
+    size: (u32, u32),
 ) -> Option<ThumbnailImage> {
     let VideoFrameSurface::SoftwarePlanes {
         plane0,
@@ -426,8 +512,8 @@ pub(crate) fn downscale_surface_to_thumbnail(
         return None;
     };
 
-    let (out_w, out_h) = fit_thumbnail_dimensions(width, height, max_w, max_h);
-    if out_w == 0 || out_h == 0 {
+    let (out_w, out_h) = size;
+    if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
         return None;
     }
 
@@ -451,31 +537,36 @@ pub(crate) fn downscale_surface_to_thumbnail(
     let s1 = stride1 as usize;
     let s2 = stride2 as usize;
 
+    let columns: Vec<Vec<usize>> = (0..out_w as usize)
+        .map(|dx| dots_averaged(sw, out_w as usize, dx).collect())
+        .collect();
     for dy in 0..(out_h as usize) {
-        let sy = ((dy as f32 + 0.5) * (sh as f32 / out_h as f32))
-            .floor()
-            .clamp(0.0, (sh - 1) as f32) as usize;
         let dst_row = dy * (out_w as usize) * 4;
-
-        for dx in 0..(out_w as usize) {
-            let sx = ((dx as f32 + 0.5) * (sw as f32 / out_w as f32))
-                .floor()
-                .clamp(0.0, (sw - 1) as f32) as usize;
-
-            let (r_u8, g_u8, b_u8) = match format {
-                PixelFormat::Bgra8 => {
-                    let i = sy * s0 + sx * 4;
-                    if i + 3 >= plane0.len() {
-                        (0, 0, 0)
+        let rows = dots_averaged(sh, out_h as usize, dy);
+        for (dx, column) in columns.iter().enumerate() {
+            let mut sum = (0.0_f32, 0.0_f32, 0.0_f32);
+            for sy in rows.clone() {
+                for &sx in column {
+                    let one = if format == PixelFormat::Bgra8 {
+                        let i = sy * s0 + sx * 4;
+                        let of = |i: usize| f32::from(plane0.get(i).copied().unwrap_or(0));
+                        (of(i + 2), of(i + 1), of(i))
                     } else {
-                        (plane0[i + 2], plane0[i + 1], plane0[i])
-                    }
+                        sample_yuv_normalized(format, plane0, s0, plane1, s1, plane2, s2, sx, sy)
+                    };
+                    sum = (sum.0 + one.0, sum.1 + one.1, sum.2 + one.2);
                 }
-                _ => {
-                    let (y_norm, cb_norm, cr_norm) =
-                        sample_yuv_normalized(format, plane0, s0, plane1, s1, plane2, s2, sx, sy);
-                    yuv_to_rgb8(y_norm, cb_norm, cr_norm, is_full, kr, kg, kb, is_hdr)
-                }
+            }
+            let count = (rows.clone().count() * column.len()) as f32;
+            let mean = (sum.0 / count, sum.1 / count, sum.2 / count);
+            let (r_u8, g_u8, b_u8) = if format == PixelFormat::Bgra8 {
+                (
+                    mean.0.round() as u8,
+                    mean.1.round() as u8,
+                    mean.2.round() as u8,
+                )
+            } else {
+                yuv_to_rgb8(mean.0, mean.1, mean.2, is_full, kr, kg, kb, is_hdr)
             };
 
             let di = dst_row + dx * 4;
@@ -645,8 +736,7 @@ mod tests {
             &surface,
             ColorDescriptor::sdr_bt709(),
             12_000_000,
-            8,
-            8,
+            (8, 8),
         )
         .expect("thumbnail");
         assert_eq!((thumb.width, thumb.height), (8, 8));
@@ -671,10 +761,80 @@ mod tests {
             format: PixelFormat::Nv12,
         };
         let dark =
-            downscale_surface_to_thumbnail(&nv12, ColorDescriptor::sdr_bt709(), 0, 8, 8).unwrap();
+            downscale_surface_to_thumbnail(&nv12, ColorDescriptor::sdr_bt709(), 0, (8, 8)).unwrap();
         for px in dark.pixels_bgra.as_chunks::<4>().0 {
             assert!(px[0] <= 2 && px[1] <= 2 && px[2] <= 2 && px[3] == 255);
         }
+    }
+
+    #[test]
+    fn a_dot_is_the_mean_of_those_it_stands_for() {
+        // Lines one dot wide, black and white in turn: picked one by one, all of one kind would go.
+        let (w, h) = (48usize, 48usize);
+        let bright: Vec<u8> = (0..w * h)
+            .map(|i| if i % w % 2 == 0 { 16 } else { 235 })
+            .collect();
+        let colour = vec![128u8; w * h / 2];
+        let film = VideoFrameSurface::SoftwarePlanes {
+            plane0: &bright,
+            stride0: w as u32,
+            plane1: Some(&colour),
+            stride1: w as u32,
+            plane2: None,
+            stride2: 0,
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Nv12,
+        };
+        let small =
+            downscale_surface_to_thumbnail(&film, ColorDescriptor::sdr_bt709(), 0, (12, 12))
+                .unwrap();
+        assert_eq!((small.width, small.height), (12, 12));
+        for px in small.pixels_bgra.as_chunks::<4>().0 {
+            assert!((120..=135).contains(&px[1]), "{px:?}");
+        }
+        // Every dot of a larger side is looked at, from its first to its last.
+        assert!(dots_averaged(12, 4, 0).eq([0, 1, 2]));
+        assert!(dots_averaged(12, 4, 3).eq([9, 10, 11]));
+        assert!(dots_averaged(3_840, 208, 207).all(|at| (3_821..3_840).contains(&at)));
+        assert!(dots_averaged(4, 8, 7).eq([3]));
+    }
+
+    #[test]
+    fn pictures_of_another_size_are_not_kept() {
+        let worker = ThumbnailWorker::new(None);
+        worker.set_size((4, 2));
+        let bucket = ScrubBucket::from_pts(3_000_000, 60_000_000);
+        let picture = || ThumbnailImage::new(4, 2, 3_000_000, vec![0; 32]).unwrap();
+        worker.shared.keep((4, 2), [(bucket, picture())]);
+        assert!(worker.get_exact(bucket).is_some());
+        // The window went to a display of twice the scale while one more was being made.
+        worker.set_size((8, 4));
+        worker.shared.keep((4, 2), [(bucket, picture())]);
+        assert!(worker.get_exact(bucket).is_none());
+    }
+
+    #[test]
+    fn nobody_asking_is_told_from_the_same_picture_asked_for_again() {
+        let worker = ThumbnailWorker::new(None);
+        let asked = |pts_us| ScrubThumbnailRequest {
+            bucket: ScrubBucket::from_pts(pts_us, 60_000_000),
+            target_pts_us: pts_us,
+            generation: SeekGeneration::new(1),
+        };
+        let ask = |pts_us| {
+            *worker.shared.pending_request.lock().unwrap() = Some(asked(pts_us));
+        };
+        assert!(matches!(
+            worker.shared.next_request(Some(Duration::ZERO)),
+            Asked::Nothing
+        ));
+        ask(3_000_000);
+        assert!(!worker.shared.cancelled(asked(3_400_000).bucket));
+        assert!(worker.shared.cancelled(asked(9_000_000).bucket));
+        assert!(matches!(worker.shared.next_request(None), Asked::For(_)));
+        worker.shared.shutdown.store(true, Ordering::Release);
+        assert!(matches!(worker.shared.next_request(None), Asked::Close));
     }
 
     #[test]

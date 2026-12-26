@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use media_core::{
     AudioFormat, AudioTrackInfo, BackendEvent, ColorDescriptor, ColorPrimaries, ColorRange,
@@ -26,8 +26,9 @@ use media_core::{
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
-    IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    CODECAPI_AVDecNumWorkerThreads, ICodecAPI, IMF2DBuffer2, IMFAttributes, IMFDXGIBuffer,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
+    IMFSourceReaderEx, IMFTransform, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
@@ -49,6 +50,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToString};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{GUID, Interface, PCWSTR};
 
@@ -1863,24 +1865,25 @@ fn run_mf_worker(
     }
 }
 
-/// Stateful Windows Media Foundation thumbnail reader kept open for the lifetime of a
-/// single video file on the thumbnail worker thread.
-///
-/// Opens the container and configures the NV12 video decoder once, reuses a single NV12 scratch
-/// buffer across scrubs, skips `MF_SOURCE_READERF_STREAMTICK` / format-change notifications
-/// emitted after seeks, and checks `should_abort` so stale hover buckets cancel immediately.
+/// One picture of the film, in the size it is previewed in.
+type Preview = Option<ThumbnailImage>;
+
+/// What the film's previews are read with, on the previews' own thread: a second decoder, small and
+/// without the graphics card, so that it never holds up the film itself.
 pub(crate) struct MfThumbnailReader {
     // Declaration order guarantees `reader` drops BEFORE `MFShutdown` and `CoUninitialize`.
     reader: IMFSourceReader,
     info: VideoStreamInfo,
     nv12_scratch: Vec<u8>,
+    /// When the last picture read is shown.
+    at_us: Option<i64>,
     _mf: MfSessionGuard,
     _com: ComMtaGuard,
 }
 
 impl MfThumbnailReader {
-    /// Opens `path` for keyframe thumbnail decoding, returning `None` immediately when the file
-    /// does not exist or contains no video stream (e.g. audio-only `.mp3`/`.wav`/`.flac`).
+    /// Opens `path`, returning `None` immediately when the file does not exist or contains no video
+    /// stream (e.g. audio-only `.mp3`/`.wav`/`.flac`).
     pub(crate) fn open(path: &Path) -> Option<Self> {
         if !path.is_file() {
             return None;
@@ -1889,41 +1892,72 @@ impl MfThumbnailReader {
         let mf = MfSessionGuard::startup().ok()?;
         let reader = open_source_reader(path, None).ok()?;
         let info = configure_video_stream(&reader)?;
+        few_decoder_threads(&reader);
         Some(Self {
             reader,
             info,
             nv12_scratch: Vec::new(),
+            at_us: None,
             _mf: mf,
             _com: com,
         })
     }
 
-    /// Seeks the persistent `IMFSourceReader` to `pts_us`, reads the first decoded video frame
-    /// (skipping stream ticks and handling dynamic media-type updates), and downscales it into a
-    /// premultiplied BGRA [`ThumbnailImage`].
-    pub(crate) fn decode_at(
+    /// Reads on to the picture shown at `asked_us`. A file can only be entered at one of its whole
+    /// pictures, often many seconds before, and everything in between has to be decoded: each
+    /// picture there that is `wanted` goes to `keep` on the way.
+    ///
+    /// Returns the nearest one when that at `asked_us` was not reached: the film ended before it, or
+    /// it took longer than [`PREVIEW_LOOKS_FOR`].
+    pub(crate) fn read_to(
         &mut self,
-        pts_us: i64,
-        max_w: u32,
-        max_h: u32,
+        asked_us: i64,
+        size: (u32, u32),
         should_abort: impl Fn() -> bool,
-    ) -> Option<ThumbnailImage> {
-        if should_abort() {
-            return None;
+        mut wanted: impl FnMut(i64) -> bool,
+        mut keep: impl FnMut(ThumbnailImage),
+    ) -> Preview {
+        let asked_us = asked_us.max(0);
+        if !reads_on(self.at_us, asked_us) {
+            self.at_us = None;
+            let position = PROPVARIANT::from(asked_us.saturating_mul(10));
+            // SAFETY: Seeks our own reader.
+            unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) }.ok()?;
         }
-        let ticks = pts_us.max(0).saturating_mul(10);
-        let pos_var = PROPVARIANT::from(ticks);
-        // SAFETY: Seeks persistent `IMFSourceReader` to requested thumbnail timestamp.
-        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &pos_var) }.ok()?;
-
-        for _ in 0..MAX_MF_THUMBNAIL_READS {
-            if should_abort() {
+        let began = Instant::now();
+        let mut last = None;
+        while !should_abort() {
+            let Some((pts_us, sample)) = self.next_picture()? else {
+                // The film ended.
+                let (pts_us, sample) = last?;
+                return self.preview(&sample, pts_us, size);
+            };
+            self.at_us = Some(pts_us);
+            let reached = pts_us >= asked_us;
+            if wanted(pts_us)
+                && let Some(picture) = self.preview(&sample, pts_us, size)
+            {
+                keep(picture);
+            }
+            if reached {
                 return None;
             }
+            if began.elapsed() >= PREVIEW_LOOKS_FOR {
+                return self.preview(&sample, pts_us, size);
+            }
+            last = Some((pts_us, sample));
+        }
+        None
+    }
+
+    /// The next picture and when it is shown. `Some(None)` at the end of the film.
+    #[allow(clippy::option_option)]
+    fn next_picture(&mut self) -> Option<Option<(i64, IMFSample)>> {
+        for _ in 0..MAX_MF_THUMBNAIL_READS {
             let mut flags = 0u32;
             let mut timestamp_100ns = 0i64;
-            let mut sample_opt: Option<IMFSample> = None;
-            // SAFETY: Reads next decoded NV12 video sample from the persistent reader.
+            let mut sample: Option<IMFSample> = None;
+            // SAFETY: Reads the next decoded picture of our own reader.
             unsafe {
                 self.reader.ReadSample(
                     STREAM_VIDEO,
@@ -1931,60 +1965,113 @@ impl MfThumbnailReader {
                     None,
                     Some(&raw mut flags),
                     Some(&raw mut timestamp_100ns),
-                    Some(&raw mut sample_opt),
+                    Some(&raw mut sample),
                 )
             }
             .ok()?;
-
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
                 && let Ok(mt) = unsafe { self.reader.GetCurrentMediaType(STREAM_VIDEO) }
                 && let Some(updated) = read_video_info(&mt, self.info.codec)
             {
                 self.info = updated;
             }
-            if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0
-                || (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0
-            {
+            if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
                 return None;
             }
-            if (flags & MF_SOURCE_READERF_STREAMTICK.0 as u32) != 0 {
-                continue;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                self.at_us = None;
+                return Some(None);
             }
-            let Some(sample) = sample_opt else {
-                continue;
-            };
-            let (stride, y_bytes) = extract_nv12_into(&sample, &self.info, &mut self.nv12_scratch)?;
-            let surface = crate::media::video_pipeline::VideoFrameSurface::SoftwarePlanes {
-                plane0: &self.nv12_scratch[..y_bytes],
-                stride0: stride,
-                plane1: Some(&self.nv12_scratch[y_bytes..]),
-                stride1: stride,
-                plane2: None,
-                stride2: 0,
-                width: self.info.width,
-                height: self.info.height,
-                format: PixelFormat::Nv12,
-            };
-            let actual_pts_us = if timestamp_100ns >= 0 {
-                timestamp_100ns / 10
-            } else {
-                pts_us.max(0)
-            };
-            return crate::media::thumbnail_worker::downscale_surface_to_thumbnail(
-                &surface,
-                self.info.color,
-                actual_pts_us,
-                max_w,
-                max_h,
-            );
+            if (flags & MF_SOURCE_READERF_STREAMTICK.0 as u32) == 0
+                && let Some(sample) = sample
+            {
+                // Files keep time in units of their own: a picture at 24 s says 23.9999.
+                return Some(Some((
+                    timestamp_100ns.max(0) / 10 + PTS_ROUNDING_US,
+                    sample,
+                )));
+            }
         }
         None
+    }
+
+    fn preview(&mut self, sample: &IMFSample, pts_us: i64, size: (u32, u32)) -> Preview {
+        let (stride, y_bytes) = extract_nv12_into(sample, &self.info, &mut self.nv12_scratch)?;
+        let surface = crate::media::video_pipeline::VideoFrameSurface::SoftwarePlanes {
+            plane0: &self.nv12_scratch[..y_bytes],
+            stride0: stride,
+            plane1: Some(&self.nv12_scratch[y_bytes..]),
+            stride1: stride,
+            plane2: None,
+            stride2: 0,
+            width: self.info.width,
+            height: self.info.height,
+            format: PixelFormat::Nv12,
+        };
+        crate::media::thumbnail_worker::downscale_surface_to_thumbnail(
+            &surface,
+            self.info.color,
+            pts_us,
+            size,
+        )
+    }
+}
+
+/// How long a preview is looked for beyond the whole picture before it: a long way to go in a large
+/// film would keep the pointer waiting, and the nearest found by then says enough.
+pub(crate) const PREVIEW_LOOKS_FOR: Duration = Duration::from_millis(700);
+/// A preview at most so far ahead of the last one is reached by reading on.
+const PREVIEW_READS_ON_US: i64 = 1_500_000;
+/// More than any file rounds the time of a picture by, and less than one is shown for.
+const PTS_ROUNDING_US: i64 = 1_000;
+
+/// Whether the picture at `asked_us` is so near after the last one read that going back to a whole
+/// picture would only be a detour.
+fn reads_on(last_us: Option<i64>, asked_us: i64) -> bool {
+    last_us.is_some_and(|at| (0..=PREVIEW_READS_ON_US).contains(&(asked_us - at)))
+}
+
+/// More make a preview come sooner, and each keeps some 10 MB of a 1080p film.
+const PREVIEW_DECODER_THREADS: i32 = 2;
+
+/// Has the video decoder of `reader` work with [`PREVIEW_DECODER_THREADS`]. By itself it takes one
+/// for each core, and pictures of its own for every one of them.
+fn few_decoder_threads(reader: &IMFSourceReader) {
+    let Ok(reader) = reader.cast::<IMFSourceReaderEx>() else {
+        return;
+    };
+    for index in 0..4 {
+        let mut step: Option<IMFTransform> = None;
+        // SAFETY: Asks our own reader for what it decodes with.
+        if unsafe { reader.GetTransformForStream(STREAM_VIDEO, index, None, &raw mut step) }
+            .is_err()
+        {
+            break;
+        }
+        if let Some(codec) = step.and_then(|step| step.cast::<ICodecAPI>().ok()) {
+            let threads = VARIANT::from(PREVIEW_DECODER_THREADS);
+            // SAFETY: A plain setting, which a step that does not know it turns down.
+            let _ = unsafe { codec.SetValue(&CODECAPI_AVDecNumWorkerThreads, &threads) };
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_just_ahead_is_reached_by_reading_on() {
+        assert!(reads_on(Some(10_000_000), 11_000_000));
+        assert!(reads_on(Some(10_000_000), 10_000_000));
+        for (last, asked) in [
+            (None, 0),
+            (Some(10_000_000), 9_000_000),
+            (Some(10_000_000), 40_000_000),
+        ] {
+            assert!(!reads_on(last, asked), "{last:?} {asked}");
+        }
+    }
 
     #[test]
     fn a_picture_smaller_than_its_file_says_is_refused() {

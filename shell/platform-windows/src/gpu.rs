@@ -11,7 +11,7 @@
 //! keyboard: with a game keeping the GPU busy, a turn of somebody else's lasted up to 300 ms.
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,9 @@ pub(crate) struct Gpu(Arc<Device>);
 
 static SHARED: Mutex<Vec<(AdapterId, Weak<Device>)>> = Mutex::new(Vec::new());
 
+/// The one everybody shares decodes video too (`Gpu::share_video`).
+static SHARED_WITH_VIDEO: AtomicBool = AtomicBool::new(false);
+
 /// How often the graphics card is looked for once it was lost.
 const LOOKS_EVERY: Duration = Duration::from_millis(500);
 /// How many looks in a row are to find the same one: it comes and goes while its driver is installed.
@@ -82,7 +85,7 @@ impl Gpu {
     pub(crate) fn shared(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
         let first = adapter.is_none().then(first_adapter).flatten();
         let Some(id) = adapter.or(first.as_ref()).and_then(adapter_id) else {
-            return Self::make(adapter, true, false);
+            return Self::make_shared(adapter);
         };
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
         shared.retain(|(_, device)| device.strong_count() > 0);
@@ -91,10 +94,34 @@ impl Gpu {
             .filter(|(of, _)| *of == id)
             .find_map(|(_, device)| device.upgrade().map(Self).filter(Self::works));
         there.or_else(|| {
-            let made = Self::make(adapter, true, false)?;
+            let made = Self::make_shared(adapter)?;
             shared.push((id, Arc::downgrade(&made.0)));
             Some(made)
         })
+    }
+
+    /// Has the device everybody shares decode video too. For a program that is one window with a film
+    /// in it, before that window is made: a second device for the film would cost it as much again,
+    /// and there is no Dock to hold up.
+    pub(crate) fn share_video() {
+        SHARED_WITH_VIDEO.store(true, Ordering::Release);
+    }
+
+    /// The one everybody draws with, if it decodes video.
+    pub(crate) fn shared_video() -> Option<Self> {
+        SHARED_WITH_VIDEO
+            .load(Ordering::Acquire)
+            .then(|| Self::shared(None))
+            .flatten()
+            .filter(Self::supports_video)
+    }
+
+    fn make_shared(adapter: Option<&IDXGIAdapter>) -> Option<Self> {
+        SHARED_WITH_VIDEO
+            .load(Ordering::Acquire)
+            .then(|| Self::make(adapter, true, true))
+            .flatten()
+            .or_else(|| Self::make(adapter, true, false))
     }
 
     /// One that nobody else draws with.

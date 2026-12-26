@@ -7,12 +7,12 @@ use std::collections::VecDeque;
 
 use crate::playback::SeekGeneration;
 
-/// Maximum scrub preview thumbnail width in pixels (16:9 @2x crisp popover).
-pub const THUMBNAIL_MAX_WIDTH: u32 = 240;
-/// Maximum scrub preview thumbnail height in pixels.
-pub const THUMBNAIL_MAX_HEIGHT: u32 = 135;
-/// Default bounded memory ceiling for cached BGRA8 thumbnails (16 MiB).
-pub const DEFAULT_THUMBNAIL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Widest a scrub preview is at 100% scale: 208 by 117 for a 16:9 film.
+pub const THUMBNAIL_MAX_WIDTH: u32 = 208;
+/// Tallest a scrub preview is at 100% scale, for films filmed upright.
+pub const THUMBNAIL_MAX_HEIGHT: u32 = 156;
+/// Default bounded memory ceiling for cached BGRA8 thumbnails (6 MiB, some 60 at 100% scale).
+pub const DEFAULT_THUMBNAIL_CACHE_BYTES: usize = 6 * 1024 * 1024;
 /// Default maximum number of cached thumbnail entries.
 pub const DEFAULT_THUMBNAIL_CACHE_ENTRIES: usize = 128;
 /// Pointer-hover debounce interval in microseconds before dispatching a new decode job (35 ms).
@@ -53,7 +53,21 @@ impl ScrubBucket {
         Self { index, step_us }
     }
 
-    /// Representative target timestamp (in microseconds) at the center/start of this bucket.
+    /// Whether a picture shown at `pts_us` belongs to this bucket or to one after it.
+    pub const fn reached_by(self, pts_us: i64) -> bool {
+        pts_us >= self.target_pts_us()
+    }
+
+    /// The bucket of the same film that `pts_us` falls into.
+    pub const fn at(self, pts_us: i64) -> Self {
+        let pts_us = if pts_us < 0 { 0 } else { pts_us };
+        Self {
+            index: (pts_us / self.step_us) as u64,
+            step_us: self.step_us,
+        }
+    }
+
+    /// Representative target timestamp (in microseconds) at the start of this bucket.
     pub const fn target_pts_us(self) -> i64 {
         (self.index as i64).saturating_mul(self.step_us)
     }
@@ -274,6 +288,12 @@ impl ScrubPreviewState {
         self.hover_fraction.is_some()
     }
 
+    /// Whether a preview is still to be asked for ([`Self::poll_debounce`]), which takes one more
+    /// tick even when nothing else moves.
+    pub const fn is_waiting(&self) -> bool {
+        self.pending_bucket.is_some()
+    }
+
     pub const fn is_dragging(&self) -> bool {
         self.dragging
     }
@@ -399,7 +419,13 @@ impl ScrubPreviewState {
         self.dragging = true;
         self.hover_fraction = Some(frac);
         self.hover_pts_us = pts_us;
-        self.hover_bucket = Some(ScrubBucket::from_pts(pts_us, duration_us));
+        let bucket = ScrubBucket::from_pts(pts_us, duration_us);
+        self.hover_bucket = Some(bucket);
+        if self.last_dispatched_bucket != Some(bucket) {
+            // The film itself is following the pointer: its preview can wait until that slows down.
+            self.pending_bucket = Some(bucket);
+            self.debounce_deadline_us = now_us.saturating_add(SCRUB_HOVER_DEBOUNCE_US);
+        }
 
         if first_drag
             || now_us.saturating_sub(self.last_drag_commit_us) >= SCRUB_DRAG_COMMIT_INTERVAL_US
@@ -437,6 +463,46 @@ impl ScrubPreviewState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_asked_for_is_waited_for_and_a_drag_asks_too() {
+        let dur = 100_000_000;
+        let cache = ThumbnailCache::default();
+        let mut scrub = ScrubPreviewState::new();
+        assert!(matches!(
+            scrub.on_hover_move(0.10, dur, 0, &cache),
+            ScrubAction::DecodeThumbnail(_)
+        ));
+        assert!(!scrub.is_waiting());
+        // The pointer goes on and stops there: nothing else happens, and the picture still comes.
+        assert_eq!(scrub.on_hover_move(0.20, dur, 0, &cache), ScrubAction::Idle);
+        assert!(scrub.is_waiting());
+        let later = SCRUB_HOVER_DEBOUNCE_US;
+        let ScrubAction::DecodeThumbnail(asked) = scrub.poll_debounce(dur, later, &cache) else {
+            panic!("not asked for");
+        };
+        assert_eq!(asked.target_pts_us, 20_000_000);
+        assert!(!scrub.is_waiting());
+
+        let _ = scrub.on_drag_move(0.50, dur, later);
+        assert!(scrub.is_waiting());
+        let ScrubAction::DecodeThumbnail(asked) = scrub.poll_debounce(dur, later * 2, &cache)
+        else {
+            panic!("a drag shows an old picture");
+        };
+        assert_eq!(asked.target_pts_us, 50_000_000);
+    }
+
+    #[test]
+    fn a_picture_belongs_to_the_bucket_it_is_shown_in() {
+        let asked = ScrubBucket::from_pts(24_600_000, 122_000_000);
+        assert_eq!(asked.target_pts_us(), 24_000_000);
+        // The nearest whole picture of the file comes seven seconds before.
+        assert!(!asked.reached_by(16_666_667));
+        assert_eq!(asked.at(16_666_667).index, 16);
+        assert!(asked.reached_by(24_000_000));
+        assert_eq!(asked.at(24_033_333), asked);
+    }
 
     fn dummy_thumb(w: u32, h: u32, pts_us: i64) -> ThumbnailImage {
         ThumbnailImage::new(w, h, pts_us, vec![0xAA; (w * h * 4) as usize]).unwrap()

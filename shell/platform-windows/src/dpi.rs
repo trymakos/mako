@@ -53,6 +53,13 @@ pub(crate) fn give_back_freed_memory() {
     }
 }
 
+/// Both of the above: for once much was made ready and there is only going on from there. It takes a
+/// moment; not for a thread that draws.
+pub(crate) fn settle_memory() {
+    give_back_freed_memory();
+    trim_process_working_set();
+}
+
 /// Enables Per-Monitor v2 DPI awareness so window coordinates and icons are razor-sharp.
 pub fn enable_per_monitor_v2() {
     // SAFETY: Process-wide DPI awareness setup; safe to call once before window creation.

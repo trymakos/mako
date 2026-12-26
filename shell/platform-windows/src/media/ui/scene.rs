@@ -8,6 +8,7 @@
 
 use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect};
+use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::{CornerRadius, ThemeTokens, Typography};
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
@@ -55,6 +56,8 @@ pub(crate) struct MediaView<'a> {
     pub scrub_hover_pts_us: i64,
     pub scrub_chapter_title: Option<&'a str>,
     pub scrub_thumbnail: Option<&'a ThumbnailImage>,
+    /// What the previews of this film measure, known before the first of them is there.
+    pub scrub_thumbnail_size: (u32, u32),
     pub status_banner: Option<&'a str>,
     pub audio_artist_album: Option<&'a str>,
     pub audio_codec_badge: Option<&'a str>,
@@ -136,7 +139,7 @@ impl MediaScene {
         let banner_bounds = status_banner_band(layout);
         let scrub_bounds = view.scrub_hover_fraction.map(|frac| {
             let (tw, th) = if view.has_video {
-                view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height))
+                view.scrub_thumbnail_size
             } else {
                 (0, 0)
             };
@@ -924,7 +927,7 @@ impl MediaScene {
     ) {
         let s = layout.scale;
         let (tw, th) = if view.has_video {
-            view.scrub_thumbnail.map_or((0, 0), |t| (t.width, t.height))
+            view.scrub_thumbnail_size
         } else {
             (0, 0)
         };
@@ -994,15 +997,23 @@ impl MediaScene {
             } else {
                 (22.0 * s).round()
             };
+            let img_h = (pop.height - label_h - pad * 2.0).max(8.0);
+            let img_w = if tw > 0 {
+                tw as f32
+            } else {
+                (pop.width - pad * 2.0).max(8.0)
+            };
             let img_rect = RectF::new(
-                pop.x + pad,
+                (pop.x + (pop.width - img_w) * 0.5).round(),
                 pop.y + pad,
-                (pop.width - pad * 2.0).max(8.0),
-                (pop.height - label_h - pad * 2.0).max(8.0),
+                img_w,
+                img_h,
             );
-            canvas.fill_rounded_rect(img_rect, (6.0 * s).round(), with_alpha(0xFF_28282E, alpha));
+            let img_radius = (6.0 * s).round();
             if let Some(thumb) = view.scrub_thumbnail {
-                blit_thumbnail_into_canvas(canvas, thumb, img_rect, alpha);
+                blit_thumbnail_into_canvas(canvas, thumb, img_rect, img_radius, alpha);
+            } else {
+                canvas.fill_rounded_rect(img_rect, img_radius, with_alpha(0xFF_28282E, alpha));
             }
 
             let ts_rect = RectF::new(
@@ -1311,6 +1322,7 @@ fn blit_thumbnail_into_canvas(
     canvas: &mut Canvas<'_>,
     thumb: &ThumbnailImage,
     dst: RectF,
+    radius: f32,
     opacity: f32,
 ) {
     let sw = thumb.width as usize;
@@ -1322,7 +1334,7 @@ fn blit_thumbnail_into_canvas(
     let y0 = (dst.y.floor() as i32).clamp(canvas.clip.y0, canvas.clip.y1);
     let x1 = (dst.right().ceil() as i32).clamp(canvas.clip.x0, canvas.clip.x1);
     let y1 = (dst.bottom().ceil() as i32).clamp(canvas.clip.y0, canvas.clip.y1);
-    let alpha_u32 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let opacity = opacity.clamp(0.0, 1.0);
 
     for py in y0..y1 {
         let sy = ((((py as f32 + 0.5) - dst.y) / dst.height) * sh as f32)
@@ -1333,6 +1345,8 @@ fn blit_thumbnail_into_canvas(
                 .floor()
                 .clamp(0.0, (sw - 1) as f32) as usize;
             let idx = (sy * sw + sx) * 4;
+            let (outside, _, _) = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, dst, radius);
+            let alpha_u32 = ((0.5 - outside).clamp(0.0, 1.0) * opacity * 255.0).round() as u32;
             let b = (u32::from(thumb.pixels_bgra[idx]) * alpha_u32) / 255;
             let g = (u32::from(thumb.pixels_bgra[idx + 1]) * alpha_u32) / 255;
             let r = (u32::from(thumb.pixels_bgra[idx + 2]) * alpha_u32) / 255;
@@ -1727,6 +1741,7 @@ mod tests {
                     scrub_hover_pts_us: 0,
                     scrub_chapter_title: None,
                     scrub_thumbnail: None,
+                    scrub_thumbnail_size: (0, 0),
                     status_banner: None,
                     audio_artist_album: None,
                     audio_codec_badge: None,
@@ -1786,6 +1801,7 @@ mod tests {
                     scrub_hover_pts_us: 30_000_000,
                     scrub_chapter_title: Some("Opening"),
                     scrub_thumbnail: Some(&thumb),
+                    scrub_thumbnail_size: (thumb.width, thumb.height),
                     status_banner: Some(strings.status_buffering),
                     audio_artist_album: None,
                     audio_codec_badge: None,
@@ -1863,6 +1879,7 @@ mod tests {
                 scrub_hover_pts_us: 0,
                 scrub_chapter_title: None,
                 scrub_thumbnail: None,
+                scrub_thumbnail_size: (0, 0),
                 status_banner: None,
                 audio_artist_album: Some("Artist — Album"),
                 audio_codec_badge: Some("AAC 48 kHz"),
@@ -1966,6 +1983,7 @@ mod tests {
                 scrub_hover_pts_us: 45_000_000,
                 scrub_chapter_title: None,
                 scrub_thumbnail: None,
+                scrub_thumbnail_size: (0, 0),
                 status_banner: None,
                 audio_artist_album: Some("Artist"),
                 audio_codec_badge: Some("MP3 44100 Hz"),

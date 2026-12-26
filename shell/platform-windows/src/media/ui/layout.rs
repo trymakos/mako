@@ -549,19 +549,15 @@ impl Layout {
             } else {
                 (22.0 * s).round()
             };
-            let img_w = if thumb_w > 0 {
-                (thumb_w as f32).min((184.0 * s).round())
+            // Dot for dot: the pictures come in the size they are shown in.
+            let (img_w, img_h) = if thumb_w > 0 && thumb_h > 0 {
+                (thumb_w as f32, thumb_h as f32)
             } else {
-                (160.0 * s).round()
+                ((160.0 * s).round(), (90.0 * s).round())
             };
-            let img_h = if thumb_w > 0 && thumb_h > 0 {
-                (img_w * (thumb_h as f32 / thumb_w as f32))
-                    .round()
-                    .clamp((64.0 * s).round(), (116.0 * s).round())
-            } else {
-                (90.0 * s).round()
-            };
-            (img_w + pad * 2.0, img_h + label_h + pad * 2.0)
+            // An upright film still leaves room for the time under it.
+            let inner_w = img_w.max((64.0 * s).round());
+            (inner_w + pad * 2.0, img_h + label_h + pad * 2.0)
         };
 
         let anchor_x =

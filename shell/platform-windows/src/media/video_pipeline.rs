@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
 };
 use windows::core::{Error, Interface, Result};
 
@@ -159,10 +159,11 @@ pub struct VideoPresenter {
 }
 
 impl VideoPresenter {
-    /// Creates a new D3D11 video presenter using a dedicated video-capable device (`Gpu::alone_video`)
-    /// with automatic fallback to `Gpu::alone` if hardware video support is unavailable.
+    /// Creates a new D3D11 video presenter on the device the window draws with, when that decodes
+    /// video (`Gpu::share_video`). Otherwise it gets one of its own, with video support if there is.
     pub fn new(width: u32, height: u32, waitable_latency: bool) -> Result<Self> {
-        let gpu = Gpu::alone_video(None)
+        let gpu = Gpu::shared_video()
+            .or_else(|| Gpu::alone_video(None))
             .or_else(|| Gpu::alone(None))
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         Self::with_gpu(gpu, width, height, waitable_latency)
@@ -298,6 +299,16 @@ impl VideoPresenter {
     /// Whether the underlying D3D11 device was created with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`.
     pub fn supports_hardware_video(&self) -> bool {
         self.gpu.supports_video()
+    }
+
+    /// Has the display's driver give back what it keeps for the next frame, when there is none for
+    /// a while: it makes that again by itself.
+    pub fn rest(&self) {
+        let _turn = self.gpu.turn();
+        if let Ok(device) = self.gpu.device().cast::<IDXGIDevice3>() {
+            // SAFETY: Plain call on a live device, with nothing bound since the turn began.
+            unsafe { device.Trim() };
+        }
     }
 
     /// Returns the DXGI composition swapchain.
