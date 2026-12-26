@@ -55,7 +55,7 @@ const SOURCES: [&str; 47] = [
 ];
 
 /// What reads the same in every language: names, formats and units.
-const NAMES: [&str; 38] = [
+const NAMES: [&str; 39] = [
     "Mako",
     "Mako Shell",
     "Mako Finder",
@@ -86,6 +86,8 @@ const NAMES: [&str; 38] = [
     "program files (x86)",
     // A value of an installed app's, in Windows' registry.
     "Publisher",
+    // What Windows puts before the names of its voices.
+    "Microsoft ",
     // What tools call a file with a picture of the screen.
     "screen shot",
     "captura de tela",
@@ -101,7 +103,7 @@ const NAMES: [&str; 38] = [
 ];
 
 /// Calls whose text goes to a log, a panic or Windows, not to the screen.
-const NOT_SHOWN: [&str; 21] = [
+const NOT_SHOWN: [&str; 22] = [
     "eprintln!",
     "println!",
     "panic!",
@@ -124,6 +126,8 @@ const NOT_SHOWN: [&str; 21] = [
     ".join(",
     // A DevTools protocol method's name.
     "devtools(",
+    // A script for a page.
+    "ExecuteScript(",
     // What the Chrome Web Store's page reads back, in Chrome's own words.
     "store_words(",
     // Test-only fixture values.

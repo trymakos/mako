@@ -103,7 +103,7 @@ impl Round {
     }
 }
 
-fn run_in(view: &ICoreWebView2, context: i64, call: &str, done: impl FnOnce(String) + 'static) {
+pub(super) fn run_in(view: &ICoreWebView2, context: i64, call: &str, done: impl FnOnce(String) + 'static) {
     let run = serde_json::json!({ "expression": call, "contextId": context, "returnByValue": true, "awaitPromise": true });
     ask_devtools(view, "Runtime.evaluate", &run.to_string(), done);
 }

@@ -35,6 +35,10 @@ sha2 = "0.11"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json.workspace = true
 windows-wv = { package = "windows", version = "0.62", features = [
+    "Foundation_Collections",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_UI_WindowsAndMessaging",

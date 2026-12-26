@@ -1245,7 +1245,8 @@ impl Scene {
         };
         if view.favorites.is_empty() && layout.favorites_more.is_none() {
             let hint = RectF::new(bar.x + 14.0 * s, bar.y, (bar.width - 28.0 * s).max(4.0), bar.height);
-            self.text.draw_text_in_rect(canvas, view.strings.fav_bar_empty, hint, FontFace::Regular, size, palette.secondary);
+            let words = super::shortcuts::told(view.strings.fav_bar_empty, view.strings, super::Command::AddFavorite);
+            self.text.draw_text_in_rect(canvas, &words, hint, FontFace::Regular, size, palette.secondary);
         }
         if let Some(over) = view.fav_drop.filter(|o| bar.contains(o.rect().center_x(), o.rect().center_y())) {
             super::favorites_menu::draw_drop(canvas, over, (0.0, 0.0), palette, s);

@@ -27,6 +27,7 @@ use super::group_side::SideLanding;
 use super::moving::{Kept, Moving};
 use super::prefs_places::Place;
 use super::prefs_window::{opening_place, settings_asked};
+use super::taskbar_tasks::{self, PROFILE_ARG, TAB_ARG, WINDOW_ARG};
 use super::update::{self, Launch, Updater};
 use super::{Command, PRIVATE_ARG, SonariApp, left, open_window, profile_work, rebuild_window, tab_groups, web, web_apps};
 use crate::app_window::hosted::{Hosted, run_hosted};
@@ -75,6 +76,10 @@ pub(super) struct Opening {
     pub(super) maximized: bool,
     /// Asked for by starting Sonari, not from one of its windows.
     pub(super) launched: bool,
+    /// A window that is not private was asked for by that name, whatever Sonari opens with.
+    pub(super) openly: bool,
+    /// Only a tab was, where there is a window for it.
+    pub(super) tab: bool,
     /// A window that was open before, to open as it was.
     pub(super) again: Option<Box<LeftWindow>>,
     /// The profile whose pages it shows.
@@ -109,16 +114,24 @@ impl AppAsked {
 }
 
 impl Opening {
-    /// What Sonari was started with: addresses or files, `--private`, or an app.
+    /// What Sonari was started with: addresses or files, an app, or what a line of its menu in the
+    /// taskbar asks for.
     fn launch(args: &[String]) -> Self {
         // One that is no more leaves nothing of what it was asked with.
         if args.iter().any(|arg| arg.starts_with(APP_ARG)) {
             return Self { app: AppAsked::launch(args), launched: true, ..Self::default() };
         }
+        let asks = |name: &str| args.iter().any(|arg| arg == name);
+        let profile = args.iter().find_map(|arg| arg.strip_prefix(PROFILE_ARG));
+        let is_page = |arg: &&String| ![PRIVATE_ARG, WINDOW_ARG, TAB_ARG].contains(&arg.as_str()) && !arg.starts_with(PROFILE_ARG);
         Self {
-            private: args.iter().any(|arg| arg == PRIVATE_ARG),
+            private: asks(PRIVATE_ARG),
+            openly: asks(WINDOW_ARG) || profile.is_some(),
+            tab: asks(TAB_ARG),
+            // One that is no more is as none: the window is of the first.
+            profile: profile.unwrap_or_default().to_string(),
             // Windows, Finder and Explorer name a file by its path; from here on it has an address.
-            urls: args.iter().filter(|arg| *arg != PRIVATE_ARG).map(|arg| path_address(arg).unwrap_or_else(|| arg.clone())).collect(),
+            urls: args.iter().filter(is_page).map(|arg| path_address(arg).unwrap_or_else(|| arg.clone())).collect(),
             launched: true,
             ..Self::default()
         }
@@ -132,7 +145,7 @@ impl Opening {
     /// Whether it is only addresses from another program: they go to a window that is open, each
     /// in a tab. Asked for with none (from the Dock), a window is what is wanted.
     fn is_links(&self) -> bool {
-        self.launched && !self.private && !self.urls.is_empty()
+        self.launched && !self.private && !self.openly && !self.urls.is_empty()
     }
 }
 
@@ -241,6 +254,8 @@ pub(super) struct Shared {
     pub(super) open_sites: RefCell<Vec<String>>,
     pub(super) front_page: RefCell<Option<String>>,
     pages: Cell<u64>,
+    /// The menu of Sonari's icon in Windows' taskbar.
+    pub(super) tasks: taskbar_tasks::Told,
 }
 
 impl Shared {
@@ -624,6 +639,10 @@ fn start(shared: &Rc<Shared>, mut opening: Opening, windows: &mut Vec<Window>) -
         }
         shared.order(Order::Settings { place, near: None, profile: None });
     }
+    if opening.tab && opening.is_plain() && last_used(windows).is_some() {
+        run_errand(shared, Errand::Run(Command::NewTab), windows);
+        return Ok(());
+    }
     let first = opening.launched && !opening.private && last_used(windows).is_none();
     if first && kept_preferences().settings.opens_with == OpensWith::LastSession {
         for again in shared.left.take_session() {
@@ -631,7 +650,9 @@ fn start(shared: &Rc<Shared>, mut opening: Opening, windows: &mut Vec<Window>) -
             windows.push(open(shared, opening, windows)?);
             shared.count(windows);
         }
-        if opening.urls.is_empty() && last_used(windows).is_some() {
+        // A profile that was asked for gets its window all the same, when none of those is of it.
+        let asked = Some(opening.profile.as_str()).filter(|id| !id.is_empty());
+        if opening.urls.is_empty() && last_used_of(windows, asked).is_some() {
             return Ok(());
         }
     }
@@ -700,6 +721,9 @@ fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
         tab_groups::sync(&store, &mine);
     }
     tell_pages(shared, windows);
+    if let Some(window) = windows.iter().find(|w| !w.is_leaving()) {
+        window.with(|_, app| shared.keep_tasks(&app.prefs.settings.profiles));
+    }
     if shared.left.is_due() {
         let open = windows.iter().filter(|w| browses_openly(w));
         let open = open.filter_map(|w| w.with(|window, app| app.as_left(window)));
@@ -1196,6 +1220,24 @@ mod tests {
         assert!(!opening.is_plain() && !Opening::launch(&["C:\\b.html".to_string()]).is_plain());
         assert!(!Opening::launch(&["--private".to_string()]).is_plain());
         assert!(!Opening { app: Some(AppAsked::new("a")), ..Opening::launch(&[]) }.is_plain());
+    }
+
+    #[test]
+    fn the_menu_in_the_taskbar_asks_for_a_window_a_tab_or_a_profile_and_never_for_a_page() {
+        let of = |args: &[&str]| Opening::launch(&args.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let window = of(&["--new-window"]);
+        assert!(window.openly && !window.private && !window.tab && window.is_plain() && window.urls.is_empty());
+        let tab = of(&["--new-tab"]);
+        assert!(tab.tab && !tab.openly && tab.is_plain() && tab.urls.is_empty());
+        let work = of(&["--profile=p2"]);
+        assert_eq!((work.profile.as_str(), work.openly, work.is_plain(), work.urls.len()), ("p2", true, true, 0));
+        let private = of(&["--private"]);
+        assert!(private.private && !private.openly && private.urls.is_empty());
+        // Started by itself, it opens with what the settings say.
+        assert!(!of(&[]).openly && !of(&[]).tab && of(&[]).profile.is_empty());
+        // With a page they say where it goes.
+        let page = of(&["--new-window", "https://a.com/"]);
+        assert_eq!((page.urls.len(), page.is_links()), (1, false), "in a window of its own, not in a tab of another");
     }
 
     #[test]

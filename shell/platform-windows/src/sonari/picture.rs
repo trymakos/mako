@@ -238,13 +238,13 @@ impl SonariApp {
                     self.shared.order(Order::Show { profile: self.profile.clone(), url: post.url.clone(), post: Some(Box::new(post)) });
                     return;
                 }
-                let id = self.open_tab(window, &post.url.clone(), true);
+                let id = self.open_linked(window, &post.url.clone(), true);
                 self.web.send_first(id, post);
                 self.after_switch(window);
             }
             // One the page would not give, out of a frame of another site: Lens fetches it.
             (Want::Lens, _) if source.starts_with("http") => {
-                self.open_tab(window, &format!("{LENS_ADDRESS}{}", encode_query(source)), true);
+                self.open_linked(window, &format!("{LENS_ADDRESS}{}", encode_query(source)), true);
                 self.after_switch(window);
             }
             (Want::Background, Some(picture)) => {

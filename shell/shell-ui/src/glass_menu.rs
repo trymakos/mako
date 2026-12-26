@@ -315,6 +315,13 @@ pub enum WebIcon {
     SideBar,
     TopBar,
     FootBar,
+    /// Two pages side by side.
+    Halves,
+    /// What a tab's menu does that a plain cross would not tell apart.
+    CloseOthers,
+    CloseRight,
+    SwapSides,
+    Unsplit,
     Reader,
     Camera,
     Microphone,
@@ -349,6 +356,9 @@ pub enum WebIcon {
     Record,
     /// A piece of a puzzle: an extension.
     Puzzle,
+    /// An eye struck out, and one that sees.
+    Hide,
+    Show,
 }
 
 impl GlassMenuIcon {
@@ -369,7 +379,7 @@ impl From<WebIcon> for GlassMenuIcon {
 }
 
 impl WebIcon {
-    pub const ALL: [Self; 92] = [
+    pub const ALL: [Self; 99] = [
         Self::Add,
         Self::PrivateWindow,
         Self::NewTab,
@@ -435,6 +445,11 @@ impl WebIcon {
         Self::SideBar,
         Self::TopBar,
         Self::FootBar,
+        Self::Halves,
+        Self::CloseOthers,
+        Self::CloseRight,
+        Self::SwapSides,
+        Self::Unsplit,
         Self::Reader,
         Self::Camera,
         Self::Microphone,
@@ -462,6 +477,8 @@ impl WebIcon {
         Self::Console,
         Self::Devices,
         Self::Record,
+        Self::Hide,
+        Self::Show,
     ];
 }
 

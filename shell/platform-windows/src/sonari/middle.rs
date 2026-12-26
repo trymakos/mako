@@ -46,11 +46,11 @@ impl SonariApp {
         }
     }
 
-    /// Opens `url` in a new tab, behind this one unless it is to come to the `front`.
+    /// Opens `url` in a new tab beside this one, and behind it unless it is to come to the `front`.
     pub(super) fn open_beside(&mut self, window: &mut MakoAppWindow, url: &str, front: bool) {
         self.library.mark_read(url);
         self.library_dirty = true;
-        self.open_tab(window, url, front);
+        self.open_linked(window, url, front);
         if front {
             self.focus_page(window);
         }

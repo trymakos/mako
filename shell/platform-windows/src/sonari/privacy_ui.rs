@@ -183,6 +183,11 @@ impl SonariApp {
         self.settings().trackers_allowed(url) || site_key(url).is_some_and(|key| self.privacy.let_through.contains(&key))
     }
 
+    /// Whether ads or trackers are kept off sites, as `url` is of one.
+    pub(super) fn guards(&self, url: &str) -> bool {
+        self.keeps_out() && site_key(url).is_some()
+    }
+
     /// Has the engine keep trackers out as the settings say.
     pub(super) fn guard_pages(&mut self) {
         let wanted = Wanted { trackers: self.settings().block_trackers, ads: self.settings().block_ads, sites: self.tracker_exceptions() };

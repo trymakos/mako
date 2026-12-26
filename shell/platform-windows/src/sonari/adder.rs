@@ -11,9 +11,10 @@ use shell_core::sonari::is_own_page;
 use shell_core::sonari::library::{Bookmark, Library, TOP};
 use shell_ui::WebIcon;
 
-use super::SonariApp;
 use super::favorites::FavAction;
 use super::menus::{Action, Builder};
+use super::shortcuts::of as keys;
+use super::{Command, SonariApp};
 
 /// Its circle and the arms of its plus, in DIPs, and how thick they are.
 const RADIUS: f32 = 6.5;
@@ -120,9 +121,9 @@ fn places_menu(t: &SonariStrings, library: &Library, listed: bool, favorite: boo
         }
     }
     let mut b = Builder::default();
-    b.item_with(t.sidebar_reading_list, WebIcon::Glasses, Some("Ctrl+Shift+D"), Action::AddToReadingList, listed, !listed)
+    b.item_with(t.sidebar_reading_list, WebIcon::Glasses, keys(t, Command::AddReadingList).as_deref(), Action::AddToReadingList, listed, !listed)
         .separator()
-        .item_with(t.fav_top, WebIcon::Book, Some("Ctrl+D"), Action::Favorite(FavAction::AddThis(TOP)), favorite, !favorite);
+        .item_with(t.fav_top, WebIcon::Book, keys(t, Command::AddFavorite).as_deref(), Action::Favorite(FavAction::AddThis(TOP)), favorite, !favorite);
     folders(&mut b, &library.favorites, !favorite);
     b
 }

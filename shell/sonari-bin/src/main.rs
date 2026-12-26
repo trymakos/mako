@@ -47,4 +47,16 @@ mod tests {
         sizes.sort_unstable();
         assert_eq!(sizes, expected);
     }
+
+    /// Those of the lines of its menu in the taskbar, which Windows shows at 16 to 32 pixels.
+    #[test]
+    fn the_menus_icons_have_a_picture_for_each_size_a_menu_shows() {
+        for ico in [include_bytes!("../assets/private.ico").as_slice(), include_bytes!("../assets/new-tab.ico").as_slice()] {
+            assert_eq!(ico[..4], [0, 0, 1, 0]);
+            let sides: Vec<u8> = ico[6..].chunks(16).take(usize::from(ico[4])).map(|line| line[0]).collect();
+            for side in [16, 20, 24, 32, 48, 0] {
+                assert!(sides.contains(&side), "{side}");
+            }
+        }
+    }
 }

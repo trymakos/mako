@@ -835,6 +835,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pressed_button_outlives_the_pointer_said_to_have_left() {
+        let bar = ChromeRect::new(0.0, 0.0, 900.0, 52.0);
+        let metrics = TrafficLightMetrics::default();
+        let lights = &TrafficLightsLayout::compute_centered_in_band(bar, TrafficLightSide::Left, 18.0, 1.0, metrics);
+        let at = (lights.maximize.center_x(), lights.maximize.center_y());
+        let mut state = WindowChromeState::default();
+        state.on_pointer_down(lights, at.0, at.1);
+        assert!(!state.on_pointer_away(), "Windows says so as the window takes the mouse");
+        assert!(state.is_capturing());
+        assert_eq!(state.on_pointer_up(lights, at.0, at.1).action, Some(ChromeAction::ToggleMaximize));
+        // With nothing pressed what was pointed at goes out, and a mouse taken away ends a press.
+        assert!(state.on_pointer_away() && state.hovered.is_none());
+        state.on_pointer_down(lights, at.0, at.1);
+        assert!(state.on_pointer_leave());
+        assert_eq!(state.on_pointer_up(lights, at.0, at.1).action, None);
+    }
+
+    #[test]
     fn state_machine_requires_release_inside_same_button_and_respects_capabilities() {
         let chrome = ChromeLayout::compute(
             800.0,

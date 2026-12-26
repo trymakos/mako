@@ -872,7 +872,7 @@ impl SonariApp {
                 self.welcome.bringing = Some(Source::File(file));
                 self.ask_import(file);
             }
-            Part::DownloadFolder => self.pending_folder = true,
+            Part::DownloadFolder => self.pending_folder = Some(Key::DownloadPlace),
             Part::DefaultBrowser => super::input::make_default_browser(),
             Part::Tongue(n) => self.press_tongue(n),
             Part::Back => self.welcome_go(path.back(step)),

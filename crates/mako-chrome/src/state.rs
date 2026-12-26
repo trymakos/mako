@@ -202,6 +202,14 @@ impl WindowChromeState {
         }
     }
 
+    /// The pointer is said to have left the window. A button being pressed stays so: the window holds
+    /// the mouse until it is let go, and Windows says that it left the frame as soon as the window
+    /// takes it from there.
+    pub fn on_pointer_away(&mut self) -> bool {
+        !self.is_capturing() && self.on_pointer_leave()
+    }
+
+    /// Nothing is pointed at or pressed any more: the mouse was taken from the window.
     pub fn on_pointer_leave(&mut self) -> bool {
         let changed = self.group_hovered || self.hovered.is_some() || self.pressed.is_some();
         self.group_hovered = false;

@@ -338,11 +338,11 @@ impl Scene {
             } else if g.listing.folder != TOP {
                 (t.fav_folder_empty, None)
             } else {
-                (t.fav_empty, Some(t.fav_empty_detail))
+                (t.fav_empty, Some(super::shortcuts::told(t.fav_empty_detail, t, super::Command::AddFavorite)))
             };
             self.text.draw_text_centered(&mut canvas, title, RectF::new(empty.x, empty.y + 100.0 * s, empty.width, 26.0 * s), FontFace::Semibold, (17.0 * s).round(), palette.primary);
             if let Some(detail) = detail {
-                self.text.draw_text_centered(&mut canvas, detail, RectF::new(empty.x, empty.y + 130.0 * s, empty.width, 22.0 * s), FontFace::Regular, size, palette.secondary);
+                self.text.draw_text_centered(&mut canvas, &detail, RectF::new(empty.x, empty.y + 130.0 * s, empty.width, 22.0 * s), FontFace::Regular, size, palette.secondary);
             }
         }
         for &(n, rect) in &g.shown {

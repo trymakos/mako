@@ -750,8 +750,15 @@ th, td { padding: 6px 8px; border: 1px solid var(--cell); text-align: start; ver
 th { background: var(--head); text-align: center; font-weight: bold; }
 td > :first-child, th > :first-child { margin-top: 0; }
 td > :last-child, th > :last-child { margin-bottom: 0; }
+dialog.whole { position: absolute; bottom: auto; height: auto; min-height: 100%; overflow: visible; }
+.whole .scroll { position: relative; display: flow-root; overflow: visible; }
+.whole .sheet { margin-bottom: 22px; }
+.plain.whole .sheet { margin-bottom: 0; }
 sub, sup { font-size: .75em; line-height: 0; }
 mark { background: rgba(255, 214, 10, .4); color: inherit; }
+::highlight(sonari-said) { background-color: rgba(10, 132, 255, .26); }
+.sepia ::highlight(sonari-said) { background-color: rgba(209, 150, 0, .32); }
+.gray ::highlight(sonari-said), .night ::highlight(sonari-said) { background-color: rgba(10, 132, 255, .55); }
 :lang(ja), :lang(zh), :lang(ko) { word-break: normal; line-break: strict; }
 @media print {
   dialog { position: absolute; height: auto; overflow: visible; }
@@ -761,6 +768,11 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
   img, figure, blockquote, table { break-inside: avoid; }
   h1, h2, h3, h4 { break-after: avoid; }
 }`;
+    const sheetOf = css => {
+        const made = new CSSStyleSheet();
+        made.replaceSync(css);
+        return made;
+    };
     /// While it shows, printing the page prints it alone.
     const PRINT = '@media print { html { background: none !important; } body { display: none !important; } }';
 
@@ -874,11 +886,6 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         const host = make('div');
         for (const [name, value] of [['all', 'initial'], ['display', 'block']]) host.style.setProperty(name, value, 'important');
         const root = host.attachShadow({ mode: 'closed' });
-        const sheetOf = css => {
-            const made = new CSSStyleSheet();
-            made.replaceSync(css);
-            return made;
-        };
         root.adoptedStyleSheets = [sheetOf(STYLE)];
         const dialog = make('dialog'), back = make('div'), scroll = make('div'), sheet = make('main'), probe = make('div'), title = make('h1');
         back.className = 'back';
@@ -925,6 +932,9 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         for (const what of ['keydown', 'keyup', 'keypress', 'click', 'auxclick', 'dblclick', 'mousedown', 'mouseup', 'mousemove', 'pointerdown', 'pointerup', 'pointermove', 'wheel', 'touchstart', 'touchmove', 'touchend']) {
             dialog.addEventListener(what, e => e.stopPropagation(), { passive: true });
         }
+        // The person goes through it by themself: what is read out loud does not take them back.
+        const turns = e => { if (aloud && (e.type !== 'keydown' || /^(Arrow|Page|Home|End| $)/.test(e.key)) && (e.type !== 'pointerdown' || e.target === scroll)) view.turned = performance.now(); };
+        for (const what of ['wheel', 'touchmove', 'keydown', 'pointerdown']) dialog.addEventListener(what, turns, { passive: true });
         // Esc is Sonari's: it closes it with its motion.
         dialog.addEventListener('cancel', e => e.preventDefault());
         // A link to another place of the article goes there in it.
@@ -965,8 +975,105 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         scroll.focus({ preventScroll: true });
     };
 
+    /// All of the article is there at once, for a picture of it, and the page is not; or it scrolls
+    /// again, where it was. What it is in, or nothing where it is not open.
+    const whole = on => {
+        if (!view || on === !!view.alone) return null;
+        const { dialog, scroll } = view;
+        if (on) {
+            view.from = scroll.scrollTop;
+            view.alone = sheetOf('body { display: none !important; }');
+            document.adoptedStyleSheets = [...document.adoptedStyleSheets, view.alone];
+        } else {
+            const { alone } = view;
+            document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(one => one !== alone);
+            view.alone = null;
+        }
+        dialog.classList.toggle('whole', on);
+        if (!on) scroll.scrollTop = view.from;
+        return dialog;
+    };
+
+    /// What is not read out loud, and the number of a note.
+    const SILENT = 'pre,math,mjx-container,svg,audio,video,iframe,script,style,button,rt,rp';
+    const NOTE = /^\s*(\[[^\]]{1,14}\]|\(?\d{1,3}\)?|[*\u2020\u2021])\s*$/;
+    /// The 2 of a square metre is no note: one is a link, or in brackets.
+    const isNote = sup => NOTE.test(sup.textContent) && (/[[*\u2020\u2021]/.test(sup.textContent) || !!sup.closest('a') || !!sup.querySelector('a'));
+    const MARKED = 'sonari-said';
+    /// The paragraphs that are read out loud: the text of each, and which letters it is of.
+    let aloud = null;
+    const paragraphs = () => {
+        const homes = new Map(), out = [];
+        const home = el => {
+            let at = homes.get(el);
+            if (!at) homes.set(el, at = el !== view.sheet && getComputedStyle(el).display.startsWith('inline') ? home(el.parentElement) : el);
+            return at;
+        };
+        const walk = document.createTreeWalker(view.sheet, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        let now = null;
+        for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                if (node.localName === 'br' && now) now.text += ' ';
+                continue;
+            }
+            const el = node.parentElement, small = el.closest('sup');
+            if (!node.data || el.closest(SILENT) || small && isNote(small)) continue;
+            const at = home(el);
+            if (now?.home !== at) out.push(now = { home: at, text: '', parts: [] });
+            now.parts.push({ node, from: now.text.length });
+            // Each letter stays where it was.
+            now.text += node.data.replace(/\s/g, ' ');
+        }
+        return out.filter(one => one.text.trim());
+    };
+    /// All there is to read, what language the page says that it is in, and which is the first in view.
+    const listen = () => {
+        if (!view) return null;
+        aloud = paragraphs();
+        const top = view.scroll.scrollTop < 60 ? -1 : aloud.findIndex(one => one.home.getBoundingClientRect().bottom > 80);
+        return { lang: view.sheet.lang || document.documentElement.lang || '', at: Math.max(top, 0), blocks: aloud.map(one => one.text) };
+    };
+    /// Where the letter `at` of a paragraph is.
+    const letter = (one, at) => {
+        const part = one.parts.findLast(part => part.from <= at) ?? one.parts[0];
+        return [part.node, Math.min(at - part.from, part.node.length)];
+    };
+    /// The word from `from` to `to` of the paragraph `n` is being said: it is marked, and stays in view
+    /// unless the person went elsewhere. Answers what changed since of those that come after it, as a
+    /// page is translated on the way down.
+    const said = (n, from, to) => {
+        const one = aloud?.[n];
+        if (!view || !one) return [];
+        try {
+            const word = new Range();
+            word.setStart(...letter(one, from));
+            word.setEnd(...letter(one, Math.max(to - 1, from)));
+            if (to > from && word.endOffset < word.endContainer.length) word.setEnd(word.endContainer, word.endOffset + 1);
+            CSS.highlights.set(MARKED, new Highlight(word));
+            const box = word.getBoundingClientRect(), high = view.scroll.clientHeight, now = performance.now();
+            const seen = box.bottom > 0 && box.top < high;
+            if (view.turned && now - view.turned > 2500 && seen) view.turned = 0;
+            if (!view.turned && box.height && (box.top < 76 * view.undo || box.bottom > high * 0.82)) {
+                view.scroll.scrollBy({ top: box.top - high * 0.3, behavior: view.still ? 'instant' : 'smooth' });
+            }
+        } catch {}
+        const near = aloud.slice(n + 1, n + 4), had = near.map(next => next.text);
+        if (near.every(next => next.parts.every(part => part.node.isConnected && next.text.startsWith(part.node.data.replace(/\s/g, ' '), part.from)))) return [];
+        const again = paragraphs();
+        if (again.length !== aloud.length) return [];
+        aloud = again;
+        return had.flatMap((text, k) => (again[n + 1 + k].text === text ? [] : [[n + 1 + k, again[n + 1 + k].text]]));
+    };
+    /// No one reads any more.
+    const hush = () => {
+        aloud = null;
+        CSS.highlights.delete(MARKED);
+    };
+
     const close = still => {
         if (!view) return state(!!find());
+        whole(false);
+        hush();
         const { host, dialog, back, scroll, print, resized } = view;
         const at = reading(1);
         if (at) bring(at, 0);
@@ -1006,5 +1113,5 @@ mark { background: rgba(255, 214, 10, .4); color: inherit; }
         return state(!!view || !!find());
     };
 
-    globalThis.sonariReader = { look, open, close, style, letters, sheet: () => view && view.sheet };
+    globalThis.sonariReader = { look, open, close, style, whole, letters, listen, said, hush, sheet: () => view && view.sheet };
 })();

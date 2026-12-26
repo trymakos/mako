@@ -1,6 +1,6 @@
 # The pictures that tell what is new
 
-They are Sonari's own window, panels and drawings over photographs, graded and cut for this page.
+They are Sonari's own window over photographs, graded and cut for this page.
 
 The photographs are from [Unsplash](https://unsplash.com), under the
 [Unsplash License](https://unsplash.com/license), and not under Sonari's own license. Each one, by the name of its
@@ -8,11 +8,16 @@ original there:
 
 | In | Photograph |
 | --- | --- |
-| `window.jpg`, `booklet.jpg`, `night.jpg`, `card.jpg` | Mountains: `photo-1761651025382-0f28ca7e8f98`, by Lex Brogan |
-| `window.jpg`, `toolbar.jpg`, `palette.jpg`, `wall.jpg`, `bar.jpg` | A wall under the sky: `photo-1599577215410-266db4327135` |
-| `page.jpg`, `marked.jpg`, `photo.jpg`, `dusk.jpg` | A road through a forest |
-| `lighthouse.jpg`, `lighthouse-front.png` | A lighthouse: `photo-1779098563150-ace90637be8f` |
-| `film.jpg`, `new-tab.jpg` | A wave: `photo-1616141893496-fbc65370493e` |
-| `dusk.jpg`, `last-tab.jpg` | A loaf of bread |
+| `split-one.jpg`, `split-two.jpg`, `under-above.jpg`, `under-below.jpg`, `page-saved.jpg` | A beach from above: `photo-1796963544420-b1ee0a875c1a`, by Vivu Vietnam |
+| `split-two.jpg` | A macaw: `photo-1797282967430-10fb1cdec2f3`, by Rafael Rodrigues |
+| `split-one.jpg`, `split-two.jpg`, `page-saved.jpg` | Dunes: `photo-1796479629594-8da301bb6ac9`, by Rafael Peier |
+| `hide-bare.jpg`, `hide-ad.jpg` | Santorini: `photo-1795620694900-2221bf349015`, by Ace Lucas |
+| `hide-ad.jpg`, `cape.jpg` | Grapefruits: `photo-1797490275197-91731b26d0b7`, by Mustafa akın |
+| `under-above.jpg`, `under-below.jpg`, `page-saved.jpg` | Poppies: `photo-1798129574743-c1a10e78c7ed`, by Emma Yang |
+| `cape.jpg` | The lighthouse of Cape Reinga: `photo-1796725128758-fed4ece9434e`, by Zachary Cui |
+| `cookies.jpg` | Cookies: `photo-1788530519918-20a7389b0d2c`, by Wouter Supardi Salari |
+| `page-seen.jpg`, `page-saved.jpg` | A lake among mountains: `photo-1798231058180-afe6760ce217`, by Wesley |
+| `page-saved.jpg` | A field: `photo-1797957177053-07f79ed45a93`, by David Cayeros |
+| `reef.jpg` | A reef: `photo-1796964000998-d5f687ad3a60`, by Patrice Bouffard |
 
-`tree.png` is Sonari's Web Inspector. The icons of the extensions, and the websites, are made up.
+The websites, and what they say, are made up.

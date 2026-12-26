@@ -19,7 +19,7 @@ use super::tells::News;
 use super::translate_card::{Card, Geom};
 use super::translate_packs::PackState;
 use super::web::Told;
-use super::{Damage, SonariApp};
+use super::{Command, Damage, SonariApp, shortcuts};
 use crate::app_window::MakoAppWindow;
 use crate::windows_display_language;
 
@@ -173,15 +173,25 @@ impl TranslateNow {
     /// The line that translates the page or puts it back. Where neither can be, the one that opens
     /// the card, to say what the page is in, only if `always`.
     pub(super) fn first_line(&self, b: &mut Builder, t: &'static SonariStrings, always: bool) {
-        let mut line = |words: &str, icon: WebIcon, act: TranslateAct| {
-            b.item(words, icon, None, Action::Translate(act));
+        let Some(act) = self.first_act(always) else {
+            return;
         };
+        let (words, icon) = match act {
+            TranslateAct::Start => (fill(t.tr_into, &[&self.named(t, self.into)]), WebIcon::Translate),
+            TranslateAct::StopFetching => (t.tr_stop_fetch.to_string(), WebIcon::Close),
+            TranslateAct::Original => (t.tr_original.to_string(), WebIcon::Original),
+            _ => (t.tr_open.to_string(), WebIcon::Translate),
+        };
+        b.item(&words, icon, shortcuts::of(t, Command::Translate).as_deref(), Action::Translate(act));
+    }
+
+    /// What that line does.
+    pub(super) fn first_act(&self, always: bool) -> Option<TranslateAct> {
         match self.stage {
-            Stage::Written if self.can() => line(&fill(t.tr_into, &[&self.named(t, self.into)]), WebIcon::Translate, TranslateAct::Start),
-            Stage::Written if always => line(t.tr_open, WebIcon::Translate, TranslateAct::Card),
-            Stage::Written => {}
-            Stage::Fetching => line(t.tr_stop_fetch, WebIcon::Close, TranslateAct::StopFetching),
-            Stage::Working | Stage::Shown => line(t.tr_original, WebIcon::Original, TranslateAct::Original),
+            Stage::Written if self.can() => Some(TranslateAct::Start),
+            Stage::Written => always.then_some(TranslateAct::Card),
+            Stage::Fetching => Some(TranslateAct::StopFetching),
+            Stage::Working | Stage::Shown => Some(TranslateAct::Original),
         }
     }
 }
@@ -207,6 +217,12 @@ impl SonariApp {
     /// The language page `id` is read in.
     pub(super) fn page_into(&self, id: u64) -> &'static str {
         self.translation.met.get(&id).and_then(|met| met.into).unwrap_or_else(|| self.reads_in())
+    }
+
+    /// The language page `id` is seen in now, where that is known.
+    pub(super) fn tongue_of(&self, id: u64) -> Option<&'static str> {
+        let met = self.translation.met.get(&id)?;
+        if met.stage == Stage::Shown { Some(self.page_into(id)) } else { met.from }
     }
 
     /// The packs that page `id` takes.

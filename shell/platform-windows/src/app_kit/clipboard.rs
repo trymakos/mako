@@ -1,6 +1,8 @@
 //! The Windows clipboard: plain text, for the text field's copy, cut and paste, and a picture to be
 //! pasted elsewhere.
 
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::time::Duration;
 
 use shell_core::IconBitmap;
@@ -12,7 +14,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::core::w;
 
 use mako_ui::widgets::text_field::Clipboard;
@@ -99,17 +101,46 @@ fn plain_bitmap(picture: &IconBitmap) -> Vec<u8> {
     out
 }
 
+/// Opens the clipboard for this thread, waiting a little for another program that has it.
+fn open() -> bool {
+    /// How many times it is tried.
+    const TRIES: u32 = 10;
+    (0..TRIES).any(|n| {
+        std::thread::sleep(Duration::from_millis(20) * n.min(1));
+        // SAFETY: Closed by who asked.
+        unsafe { OpenClipboard(None) }.is_ok()
+    })
+}
+
+/// The file at `path` as Windows tells of files that are copied: a head, and its name after it.
+fn dropped_file(path: &Path) -> Vec<u8> {
+    const HEAD: u32 = 20;
+    // Where the names begin, no point, and that they are in wide letters.
+    let head = [HEAD, 0, 0, 0, 1].into_iter().flat_map(u32::to_le_bytes);
+    head.chain(path.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes)).collect()
+}
+
+/// Puts the file at `path` on the clipboard, as one copied in a folder.
+pub(crate) fn set_file(path: &Path) -> bool {
+    /// It is copied, and not taken from where it is.
+    const COPY: u32 = 1;
+    if !open() {
+        return false;
+    }
+    // SAFETY: The clipboard is open on this thread until `CloseClipboard`.
+    unsafe {
+        let _ = EmptyClipboard();
+        let kept = put(u32::from(CF_HDROP.0), &dropped_file(path));
+        put(RegisterClipboardFormatW(w!("Preferred DropEffect")), &COPY.to_le_bytes());
+        let _ = CloseClipboard();
+        kept
+    }
+}
+
 /// Puts the picture of a PNG on the clipboard, as that and as a plain bitmap.
 pub(crate) fn set_picture(png: &[u8]) -> bool {
-    /// How many times it is tried while another program has the clipboard.
-    const TRIES: u32 = 10;
     let bitmap = super::image::decode_bytes(png, u32::MAX).map(|picture| plain_bitmap(&picture));
-    let open = (0..TRIES).any(|n| {
-        std::thread::sleep(Duration::from_millis(20) * n.min(1));
-        // SAFETY: Closed below.
-        unsafe { OpenClipboard(None) }.is_ok()
-    });
-    if !open {
+    if !open() {
         return false;
     }
     // SAFETY: The clipboard is open on this thread until `CloseClipboard`.
@@ -157,6 +188,14 @@ mod tests {
         assert_eq!(out[48..56], [0, 0, 255, 255, 127, 127, 0, 0], "red, then the blue on white");
     }
 
+    #[test]
+    fn a_file_is_told_as_windows_does() {
+        let out = dropped_file(Path::new("C:\\é.pdf"));
+        assert_eq!(out[..20], [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        let name: Vec<u16> = out[20..].as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+        assert_eq!(String::from_utf16(&name).unwrap(), "C:\\é.pdf\0\0");
+    }
+
     /// Run by hand, by a program that starts it on a window station of its own and says so: there the
     /// clipboard is not the user's.
     #[test]
@@ -184,5 +223,10 @@ mod tests {
         assert!(kept(unsafe { RegisterClipboardFormatW(w!("PNG")) }).starts_with(&png));
         let picture = super::super::image::decode_bytes(&png, u32::MAX).unwrap();
         assert!(kept(u32::from(CF_DIB.0)).starts_with(&plain_bitmap(&picture)));
+        let file = std::env::temp_dir().join("a page.pdf");
+        assert!(set_file(&file));
+        assert!(kept(u32::from(CF_HDROP.0)).starts_with(&dropped_file(&file)));
+        // SAFETY: Asks whether there is a bitmap.
+        assert!(unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(u32::from(CF_DIB.0)) }.is_err(), "the picture gave way");
     }
 }

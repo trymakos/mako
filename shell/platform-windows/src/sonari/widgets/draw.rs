@@ -466,11 +466,12 @@ impl Scene {
     fn draw_listed(&mut self, canvas: &mut Canvas<'_>, geom: &StartGeom, n: usize, item: &Item, data: &StartData, hovered: Option<PageHit>, ink: &Ink, look: &PageLook<'_>) {
         let s = ink.s;
         let panel = &geom.panels[n];
+        let starred = crate::sonari::shortcuts::told(look.strings.start_no_favorites, look.strings, crate::sonari::Command::AddFavorite);
         let (entries, nothing): (&[Entry], &str) = match &item.view {
             View::Tiles { entries, nothing, .. } | View::Rows { entries, nothing, .. } => (entries, nothing),
             _ => match section_of(item.kind) {
                 Some(Section::Favorites) if data.shortcut => (&data.favorites, ""),
-                Some(Section::Favorites) => (&data.favorites, look.strings.start_no_favorites),
+                Some(Section::Favorites) => (&data.favorites, &starred),
                 Some(section) => (data.section(section), look.strings.widget_nothing_yet),
                 None => return,
             },

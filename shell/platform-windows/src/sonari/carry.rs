@@ -248,7 +248,7 @@ impl SonariApp {
 
     /// Where a tab of another window would go at `(x, y)`: on this one's toolbar and tabs.
     fn landing_for_tab(&self, x: f32, y: f32) -> Option<Landing> {
-        let above = RectF::new(0.0, 0.0, self.width as f32, self.layout.page.y);
+        let above = RectF::new(0.0, 0.0, self.width as f32, self.layout.whole().y);
         if self.front_sheet().is_some() || !self.layout.has_chrome() || !above.contains(x, y) {
             return None;
         }
@@ -285,7 +285,7 @@ impl SonariApp {
 
     /// Whether what is dragged over `(x, y)` is the page's, with nothing of Sonari's over it.
     fn page_takes_drags(&self, x: f32, y: f32) -> bool {
-        self.surface() == Surface::Web
+        (self.surface() == Surface::Web || self.beside_page().is_some())
             && self.front_sheet().is_none()
             && !self.is_covered(x, y)
             && !self.forms.panel_at(x, y)
@@ -336,7 +336,7 @@ impl SonariApp {
             return Some(Landing::Favorite(drop));
         }
         let opens = offer.link.is_some() || offer.text.is_some() || offer.files.iter().any(|f| shown(f));
-        if !opens || self.is_covered(x, y) || !self.layout.has_chrome() && y < self.layout.page.y {
+        if !opens || self.is_covered(x, y) || !self.layout.has_chrome() && y < self.layout.whole().y {
             return None;
         }
         if self.layout.address.contains(x, y) {

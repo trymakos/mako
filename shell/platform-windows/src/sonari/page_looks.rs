@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use windows_core_wv::HSTRING;
 
 use super::block_lists::{LOOK, SCRIPTS};
-use super::web::{devtools, frame_devtools};
+use super::web::{Consent, Hidden, devtools, frame_devtools};
 
 /// What the lists change in pages, by site. Which site has what is in memory; what that is stays
 /// in a file, of which a page's part is read.
@@ -93,13 +93,18 @@ impl Table {
 
     /// The host of `url`, when it is a site's and not one that is let through.
     fn host(&self, url: &str) -> Option<String> {
-        let key = site_key(url).filter(|key| !self.through.contains(key))?;
-        // The table names hosts as the page itself does, `www.` and all, and without a port.
-        let rest = url.split_once("://")?.1;
-        let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
-        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
-        (!key.is_empty() && !host.is_empty()).then(|| host.to_ascii_lowercase())
+        site_key(url).filter(|key| !self.through.contains(key))?;
+        host_of(url)
     }
+}
+
+/// The host of `url`, a site's, as the page itself names it: `www.` and all, and without a port.
+pub(super) fn host_of(url: &str) -> Option<String> {
+    site_key(url)?;
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 /// A script the engine runs in each document a page makes, until it is taken back.
@@ -186,11 +191,15 @@ pub(super) struct Giver {
     state: Rc<RefCell<State>>,
     /// Its light pages are darkened.
     dark: Rc<Cell<bool>>,
+    /// What the person hid in its pages.
+    pub(super) hidden: Hidden,
+    /// Its notices about cookies, closed.
+    pub(super) consent: Consent,
 }
 
 impl Giver {
     pub(super) fn new(table: Shared, says: Says) -> Self {
-        Self { table: Rc::new(RefCell::new(table)), says: Rc::new(RefCell::new(says)), state: Rc::default(), dark: Rc::default() }
+        Self { table: Rc::new(RefCell::new(table)), says: Rc::new(RefCell::new(says)), state: Rc::default(), dark: Rc::default(), hidden: Hidden::default(), consent: Consent::default() }
     }
 
     /// The page sets off for `url`.

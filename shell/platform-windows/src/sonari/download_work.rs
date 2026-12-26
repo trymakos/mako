@@ -131,10 +131,7 @@ impl SonariApp {
         };
         if state == DownloadEnd::Completed {
             self.fresh_tried.remove(&before.path);
-            if self.prefs.settings.downloads_show_done && self.surface() != Surface::Downloads && !self.library.downloads.is_empty() {
-                self.downloads_open = true;
-                self.rest_pointer();
-            }
+            self.show_done();
             if before.open_done || (self.prefs.settings.open_safe_downloads && is_safe_file(&before.path)) {
                 opener::open(&before.path);
             }
@@ -221,6 +218,20 @@ impl SonariApp {
     }
 
     // ----- Every window's list -----
+
+    /// The list opens as a file is in, where the settings say so.
+    fn show_done(&mut self) {
+        if self.prefs.settings.downloads_show_done && self.surface() != Surface::Downloads && !self.library.downloads.is_empty() {
+            self.downloads_open = true;
+            self.rest_pointer();
+        }
+    }
+
+    /// File `id`, which Sonari made itself, is in.
+    pub(super) fn file_came(&mut self, window: &MakoAppWindow, id: u64) {
+        self.show_done();
+        self.file_changed(window, id);
+    }
 
     /// Something of file `id` changed here: it is written, drawn, and the other windows are told.
     fn file_changed(&mut self, window: &MakoAppWindow, id: u64) {

@@ -12,7 +12,7 @@ use shell_core::sonari::downloads::format_size;
 use shell_core::sonari::groups::GroupId;
 use shell_core::sonari::profiles::{Symbol, Tint};
 use shell_core::sonari::settings::{
-    AutoPlay, CloseTabs, DownloadsKept, FONT_SIZES, HistoryKept, MemorySaver, NewPage, OpensWith, PAGE_LANGUAGES,
+    AutoPlay, CaptureKeys, CapturePaper, CapturePlace, CloseTabs, DownloadsKept, FONT_SIZES, HistoryKept, MemorySaver, NewPage, OpensWith, PAGE_LANGUAGES,
     PagesInTabs, Permission, PermissionKind, PopUps, SearchEngine, SonariSettings, StartBackground, TabLayout, ThemeChoice, WindowButtons,
     ThirdPartyCookies, TrackingLevel, UserAgent, ZOOM_STEPS,
 };
@@ -148,6 +148,12 @@ pub(super) enum Key {
     HistoryKept,
     /// Where downloads go: a folder, asked each time, or another folder.
     DownloadPlace,
+    /// The whole of a page in a file: what its keys do, where it goes, on what paper, and whether it
+    /// is copied too.
+    CaptureKeys,
+    CapturePlace,
+    CapturePaper,
+    CaptureCopy,
     DefaultBrowser,
     Welcome,
     Theme,
@@ -155,6 +161,7 @@ pub(super) enum Key {
     /// Mako's Marbles, or the buttons Windows has.
     WindowButtons,
     ColorInTabBar,
+    PageUnderToolbar,
     FavoritesBar,
     FavoritesButton,
     PrivacyButton,
@@ -188,6 +195,8 @@ pub(super) enum Key {
     /// Trackers kept out; the Privacy Report.
     BlockTrackers,
     BlockAds,
+    /// Notices about cookies refused or hidden by themselves.
+    CloseNotices,
     /// Pages that can be read open in the Reader by themselves.
     ReaderAlways,
     PrivacyReport,
@@ -293,6 +302,8 @@ pub(super) enum Key {
     TranslateInto,
     TranslateOffer,
     TranslateAgain(usize),
+    /// Every command of Sonari's with the keys it came with again.
+    KeysBack,
 }
 
 /// What there is to change of an app, or to do with it.
@@ -558,6 +569,8 @@ pub(super) struct About {
     pub apps: Vec<WebApp>,
     pub app_keys: KeysAsk,
     pub app_keys_taken: bool,
+    /// How the choosing of the keys of one of Sonari's commands goes, while it does.
+    pub keys_asked: Option<super::shortcuts::Asked>,
     /// What the person reads, and the languages Sonari translates that are here or on their way.
     pub reader: Reader,
     pub packs: Vec<(&'static Pack, PackState)>,
@@ -680,6 +693,33 @@ pub(super) fn download_places(set: &SonariSettings, t: &SonariStrings) -> (Vec<S
     ([download_folder(set, t), t.download_each, t.form_other].map(str::to_string).into(), usize::from(set.downloads_ask))
 }
 
+/// Where a whole page can go: the places there are, and another folder, which is asked for.
+fn capture_places(set: &SonariSettings, t: &SonariStrings) -> (Vec<String>, usize) {
+    let places = set.captures.places();
+    let named = |place: &CapturePlace| match place {
+        CapturePlace::Downloads => t.capture_same,
+        CapturePlace::Folder => last_part(&set.captures.folder),
+        CapturePlace::Ask => t.capture_ask,
+    };
+    (places.iter().map(named).chain([t.form_other]).map(str::to_string).collect(), index_of(&places, set.captures.place))
+}
+
+/// The whole of a page in a file.
+fn captures(set: &SonariSettings, t: &SonariStrings) -> Group {
+    let had = &set.captures;
+    let place = named(Key::CapturePlace, t.capture_place, capture_places(set, t));
+    let sheets = fill(t.capture_sheets, &[&super::whole_page::Paper::here().name(t)]);
+    group(
+        t.capture_title,
+        vec![
+            choice(Key::CaptureKeys, &super::shortcuts::told(t.capture_keys, t, super::Command::TakePage), &[t.capture_image, t.capture_pdf, t.capture_ask], index_of(&CaptureKeys::ALL, had.keys)),
+            if had.place == CapturePlace::Folder { place.with_glyph(WebIcon::Folder) } else { place },
+            choice(Key::CapturePaper, t.capture_paper, &[t.capture_one, &sheets], index_of(&CapturePaper::ALL, had.paper)),
+            toggle(Key::CaptureCopy, t.capture_copy, had.copy),
+        ],
+    )
+}
+
 /// What is had of the two, in the few letters the Start Page's panel has room for.
 pub(super) fn own_names(set: &SonariSettings, t: &SonariStrings) -> [String; 2] {
     let buttons = [t.page_marbles, t.page_windows][index_of(&BUTTONS, set.window_buttons)];
@@ -698,6 +738,7 @@ pub(super) fn default_row(topic: Topic, set: &SonariSettings, t: &SonariStrings)
         Topic::Reader => choice(Key::ReaderAlways, label, &on_off, usize::from(!set.reader.always)),
         Topic::Darken => choice(Key::Darken, label, &on_off, usize::from(!set.darken)),
         Topic::Trackers => toggle(Key::BlockTrackers, t.prevent_tracking, set.block_trackers),
+        Topic::Notices => toggle(Key::CloseNotices, t.close_notices, set.close_notices),
         Topic::Translation => toggle(Key::TranslateOffer, t.translate, !set.translate.quiet),
         Topic::Zoom => {
             let steps: Vec<String> = ZOOM_STEPS.iter().map(|&zoom| zoom_label(zoom)).collect();
@@ -706,7 +747,7 @@ pub(super) fn default_row(topic: Topic, set: &SonariSettings, t: &SonariStrings)
         }
         Topic::AutoPlay => choice(Key::AutoPlay, label, &[t.allow_all_auto_play, t.stop_media_with_sound, t.never_auto_play], index_of(&AutoPlay::ALL, set.auto_play)),
         Topic::PopUps => choice(Key::PopUps, label, &[t.block_and_notify, t.block, t.allow], index_of(&PopUps::ALL, set.pop_ups)),
-        Topic::Apps | Topic::Profile => return None,
+        Topic::Hidden | Topic::Apps | Topic::Profile => return None,
         Topic::Permission(kind) => {
             let key = match kind {
                 PermissionKind::Camera => Key::Camera,
@@ -775,11 +816,13 @@ pub(super) fn groups(
                     ],
                 ),
                 Group { near: true, ..group("", vec![toggle(Key::OpenSafe, t.open_safe_files, set.open_safe_downloads).noted(t.open_safe_note)]) },
+                captures(set, t),
                 group(
                     "",
                     vec![
                         button(Key::DefaultBrowser, t.default_browser, t.make_default),
                         button(Key::Import, t.import_title, t.import_open).noted(&about.import_status),
+                        leads(info(t.keys_title, ""), Place::Keys, t.keys_customize.to_string()),
                     ],
                 ),
             ]
@@ -844,6 +887,7 @@ pub(super) fn groups(
                     vec![
                         Row::new(Key::TabLayout, t.tab_layout, Control::Pictures([t.layout_separate, t.layout_compact, t.layout_vertical, t.layout_drops].map(str::to_string).into(), index_of(&LAYOUTS, set.tab_layout))),
                         toggle(Key::ColorInTabBar, t.color_in_tab_bar, set.color_in_tab_bar),
+                        toggle(Key::PageUnderToolbar, t.page_under_toolbar, set.page_under_toolbar),
                         toggle(Key::AlwaysTitles, t.always_show_titles, set.always_show_titles),
                         toggle(Key::CloseAtEnd, t.close_at_end, set.close_at_end),
                         toggle(Key::WebsiteIcons, t.website_icons, set.website_icons_in_tabs),
@@ -925,6 +969,10 @@ pub(super) fn groups(
                     leads(toggle(Key::BlockAds, t.block_ads, set.block_ads).noted(t.block_ads_note), Place::Topic(Topic::Trackers), t.form_manage_websites.to_string()),
                 ],
             ),
+            group(
+                "",
+                vec![leads(toggle(Key::CloseNotices, t.close_notices, set.close_notices).noted(t.close_notices_note), Place::Topic(Topic::Notices), t.form_manage_websites.to_string())],
+            ),
             group("", vec![leads(info(t.form_website_data, ""), Place::Data, t.form_manage_data.to_string()), button(Key::ClearData, "", t.clear_now).joined()]),
             group(t.form_private, vec![toggle(Key::LockPrivate, t.lock_private, set.lock_private).noted(t.lock_private_note)]),
             Group { foot: true, ..group("", vec![button(Key::MorePrivacy, "", t.form_advanced), button(Key::PrivacyReport, t.privacy_report, t.privacy_show_report)]) },
@@ -932,11 +980,11 @@ pub(super) fn groups(
         Pane::Websites => {
             let rows = Topic::ALL.into_iter().filter_map(|topic| {
                 let row = default_row(topic, set, t)?;
-                // Trackers are found in the section of the privacy.
-                (topic != Topic::Trackers).then(|| of_topic(Row { label: super::prefs_lists::topic_label(t, topic).to_string(), ..row }, topic, set, t))
+                // Trackers and the notices about cookies are found in the section of the privacy.
+                (!matches!(topic, Topic::Trackers | Topic::Notices)).then(|| of_topic(Row { label: super::prefs_lists::topic_label(t, topic).to_string(), ..row }, topic, set, t))
             });
             // What every other site gets of these is not to be chosen.
-            let alone = [(t.topic_profile, Topic::Profile), (t.site_apps, Topic::Apps)].into_iter().filter(|(_, topic)| *topic != Topic::Profile || set.profiles.several());
+            let alone = [(t.topic_profile, Topic::Profile), (t.topic_hidden, Topic::Hidden), (t.site_apps, Topic::Apps)].into_iter().filter(|(_, topic)| *topic != Topic::Profile || set.profiles.several());
             vec![group("", rows.chain(alone.map(|(label, topic)| of_topic(info(label, ""), topic, set, t))).collect())]
         }
         Pane::Profiles => vec![group("", vec![button(Key::ProfileStart, t.pane_profiles, t.profiles_start)])],
@@ -1082,11 +1130,13 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
     match key {
         Key::ShowHome => set.show_home_button = on,
         Key::ColorInTabBar => set.color_in_tab_bar = on,
+        Key::PageUnderToolbar => set.page_under_toolbar = on,
         Key::FavoritesBar => set.favorites_bar = on,
         Key::FavoritesButton => set.favorites_button = on,
         Key::PrivacyButton => set.privacy_button = on,
         Key::BlockTrackers => set.block_trackers = on,
         Key::BlockAds => set.block_ads = on,
+        Key::CloseNotices => set.close_notices = on,
         Key::StartSoft => set.start_soft = on,
         Key::StartMonitor => set.show_start_monitor(on),
         Key::ReduceMotion => set.reduce_motion = on,
@@ -1113,6 +1163,7 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
         Key::DownloadsShowDone => set.downloads_show_done = on,
         Key::DownloadsInParts => set.downloads_in_parts = on,
         Key::OpenSafe => set.open_safe_downloads = on,
+        Key::CaptureCopy => set.captures.copy = on,
         Key::HardwareAcceleration => set.hardware_acceleration = on,
         Key::TabsComeBack => set.opens_with = if on { OpensWith::LastSession } else { OpensWith::NewWindow },
         Key::Develop => set.show_develop = on,
@@ -1163,6 +1214,13 @@ pub(super) fn set_choice(set: &mut SonariSettings, key: Key, index: usize) {
         }
         // The third is another folder, which is asked for.
         Key::DownloadPlace => set.downloads_ask = index == 1,
+        Key::CaptureKeys => set.captures.keys = pick(&CaptureKeys::ALL, index).unwrap_or_default(),
+        Key::CapturePlace => {
+            if let Some(place) = pick(&set.captures.places(), index) {
+                set.captures.place = place;
+            }
+        }
+        Key::CapturePaper => set.captures.paper = pick(&CapturePaper::ALL, index).unwrap_or_default(),
         Key::CloseTabs => set.close_tabs = pick(&CloseTabs::ALL, index).unwrap_or_default(),
         Key::PrivateEngine => set.private_engine = pick(&SearchEngine::ALL, index),
         Key::ReaderAlways => set.reader.always = index == 0,
@@ -1297,7 +1355,7 @@ pub(super) mod tests {
                         assert_eq!(now(&set), Control::Toggle(!on), "{:?}", row.key);
                     }
                     // Its last choice asks for a folder, a file or a picture first.
-                    Control::Choice(..) if matches!(row.key, Key::DownloadPlace | Key::StyleSheet | Key::StartBackground) => {}
+                    Control::Choice(..) if matches!(row.key, Key::DownloadPlace | Key::CapturePlace | Key::StyleSheet | Key::StartBackground) => {}
                     Control::Choice(choices, _) => {
                         let last = choices.len() - 1;
                         set_choice(&mut set, row.key, last);
@@ -1317,10 +1375,11 @@ pub(super) mod tests {
         // What Sonari had before its settings were as Safari's is all here still.
         for key in [
             Key::OpensWith, Key::TabsComeBack, Key::NewWindows, Key::NewTabs, Key::Homepage, Key::SetHomepage, Key::ShowHome, Key::HistoryKept, Key::DownloadPlace,
-            Key::DefaultBrowser, Key::Welcome, Key::Theme, Key::DeeperDark, Key::WindowButtons, Key::ColorInTabBar, Key::FavoritesBar, Key::FavoritesButton, Key::PrivacyButton, Key::StatusBar, Key::FullAddress,
+            Key::CaptureKeys, Key::CapturePlace, Key::CapturePaper, Key::CaptureCopy,
+            Key::DefaultBrowser, Key::Welcome, Key::Theme, Key::DeeperDark, Key::WindowButtons, Key::ColorInTabBar, Key::PageUnderToolbar, Key::FavoritesBar, Key::FavoritesButton, Key::PrivacyButton, Key::StatusBar, Key::FullAddress,
             Key::TabLayout, Key::AlwaysTitles, Key::CloseAtEnd, Key::PagesInTabs, Key::CtrlClick, Key::NewTabActive, Key::CtrlNumber, Key::WebsiteIcons, Key::SearchEngine,
             Key::EngineSuggestions, Key::SonariSuggestions, Key::ShowStartPage, Key::SavePasswords, Key::AutofillForms, Key::ClearData, Key::Tracking, Key::ThirdPartyCookies,
-            Key::BlockTrackers, Key::BlockAds, Key::PrivacyReport, Key::SafeBrowsing, Key::HttpsFirst, Key::JavaScript, Key::Certificates, Key::Import, Key::MemorySaver,
+            Key::BlockTrackers, Key::BlockAds, Key::CloseNotices, Key::PrivacyReport, Key::SafeBrowsing, Key::HttpsFirst, Key::JavaScript, Key::Certificates, Key::Import, Key::MemorySaver,
             Key::DownloadsShowDone, Key::DownloadsInParts, Key::DownloadsKept, Key::OpenSafe, Key::AppLanguage, Key::PageLanguage, Key::HardwareAcceleration, Key::Proxy,
             Key::Develop, Key::UserAgent, Key::Reset, Key::StartBackground, Key::StartSoft, Key::StartMonitor, Key::ReduceMotion, Key::UpdateNow, Key::AutoUpdate, Key::UpdateNotes,
         ] {

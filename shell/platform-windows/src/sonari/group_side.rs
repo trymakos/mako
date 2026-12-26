@@ -126,6 +126,8 @@ pub(super) struct SideLook<'a> {
     menu: Option<SideRow>,
     onto: Option<SideLanding>,
     held: Option<Held>,
+    /// The tab whose page is beside the one in front, seen too.
+    pub(super) beside: Option<u64>,
     /// What the sidebar's glass is over, when that is a profile's own page.
     pub(super) tone: Option<u32>,
 }
@@ -139,6 +141,7 @@ impl<'a> SideLook<'a> {
             menu: state.menu_line,
             onto: carried.or(state.onto),
             held: state.held.filter(|h| h.moved),
+            beside: None,
             tone: None,
         }
     }
@@ -178,6 +181,8 @@ impl Scene {
             canvas.fill_rounded_rect(rect, round, with_alpha(palette.primary, if dark { 0.16 } else { 0.10 }));
         } else if over {
             canvas.fill_rounded_rect(rect, round, with_alpha(palette.primary, 0.06));
+        } else if matches!(line.row, SideRow::Tab { id, .. } if look.beside == Some(id)) {
+            canvas.fill_rounded_rect(rect, round, with_alpha(palette.primary, if dark { 0.08 } else { 0.05 }));
         }
         if look.menu == Some(line.row) {
             canvas.focus_ring(mako_ui::geom::inset_rect(rect, 3.0 * s), round - 3.0 * s, palette.blue, s);

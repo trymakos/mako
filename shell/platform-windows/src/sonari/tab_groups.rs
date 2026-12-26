@@ -437,6 +437,7 @@ impl SonariApp {
         self.privacy.forget_tab(id);
         self.reader.forget_tab(id);
         self.translation.forget_tab(id);
+        self.under.forget_tab(id);
         self.icons.remove(&id);
         self.previews.remove(&id);
     }
@@ -585,7 +586,7 @@ impl SonariApp {
         for (id, name) in self.all_groups() {
             b.item_with(&name, GlassMenuIcon::None, None, show(Some(id)), front == Some(id), true);
         }
-        b.separator().item(t.group_new_empty, WebIcon::Duplicate, Some(KEY_NEW), Action::Groups(GroupAction::New));
+        b.separator().item(t.group_new_empty, WebIcon::Duplicate, super::shortcuts::of(t, super::Command::NewGroup).as_deref(), Action::Groups(GroupAction::New));
         self.add_with_tabs(&mut b);
         self.profile_foot(&mut b);
         b
@@ -593,7 +594,7 @@ impl SonariApp {
 
     fn add_group_menu(&self) -> Builder {
         let mut b = Builder::default();
-        b.item(self.strings().group_new_empty, WebIcon::Duplicate, Some(KEY_NEW), Action::Groups(GroupAction::New));
+        b.item(self.strings().group_new_empty, WebIcon::Duplicate, super::shortcuts::of(self.strings(), super::Command::NewGroup).as_deref(), Action::Groups(GroupAction::New));
         self.add_with_tabs(&mut b);
         b
     }
@@ -652,9 +653,6 @@ impl SonariApp {
         group.map(|g| g.pages().map(|t| (t.title.clone(), t.url.clone())).collect()).unwrap_or_default()
     }
 }
-
-/// The keys the menus show.
-const KEY_NEW: &str = "Alt+Shift+N";
 
 // What is done to them.
 impl SonariApp {

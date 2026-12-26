@@ -66,6 +66,23 @@ impl CallKeys {
         !taken && (letter && self.alt && held >= 1 || letter && self.ctrl && held >= 2 || function && (self.ctrl || self.alt))
     }
 
+    /// Whether they can be those of one of Sonari's own commands, which has them only while Sonari is
+    /// in front: with Ctrl or Alt, or one of the F keys, and nothing that every program types, edits
+    /// or is switched with.
+    pub fn is_fit_inside(self) -> bool {
+        let Self { ctrl, alt, shift, key } = self;
+        // What is held with others, the locks, Enter, Esc, Backspace, the picture of the screen, those
+        // of Windows and of the sound, and what is no key.
+        let none = matches!(key, 0 | 0x08 | 0x0D | 0x10..=0x14 | 0x1B | 0x2C | 0x5B..=0x5F | 0x90 | 0x91 | 0xA0..=0xB7 | 0xE5..);
+        // From word to word, to the ends of a text, and what is cut, copied, pasted, chosen and undone.
+        let edits = ctrl && !alt && (matches!(key, 0x23..=0x28 | 0x2D | 0x2E) || !shift && matches!(key, 0x41 | 0x43 | 0x56 | 0x58 | 0x5A));
+        // Alt with Tab, the space bar and F4.
+        let windows = alt && matches!(key, 0x09 | 0x20 | 0x73);
+        // F10 opens a menu, and F11 goes out of full screen.
+        let function = (0x70..=0x87).contains(&key) && !matches!(key, 0x79 | 0x7A);
+        !none && !edits && !windows && (ctrl || alt || function)
+    }
+
     /// The key's own name: the same in every language.
     pub fn key_name(self) -> String {
         match self.key {

@@ -52,6 +52,8 @@ impl SonariApp {
         let Some((id, say)) = self.page_in_front().and_then(|id| Some((id, self.translate_say(id)?))) else {
             return;
         };
+        // Both hang over the page: what was hidden so far is kept, as with Find.
+        self.end_hiding(window, true);
         self.close_popovers();
         self.translation.card = Some(Card::new(id, &say));
         self.rest_pointer();

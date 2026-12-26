@@ -129,7 +129,7 @@ fn the_lists_and_pages_of_the_settings() {
         each.into_iter().flat_map(|one| one.join().unwrap()).collect()
     });
     // What is set for a site is told in as many words as were set.
-    none_but(&all, &["https://wiki", ", +1"]);
+    none_but(&all, &["https://wiki", ", +", "125%, "]);
 }
 
 /// What is cut on the pages of the apps, and in what is asked about one, in `lang` and at two scales.
@@ -291,6 +291,9 @@ fn the_site_panel() {
             scroll: 0.0,
             said: Some(t.site_cleared),
             reads: Some(true),
+            blocks: Some(true),
+            notices: Some(true),
+            closed: Some(if secure { super::web::Closed::Refused } else { super::web::Closed::Hidden }),
             flip: Default::default(),
         };
         let geom = site_panel::geometry(&mut text, t, &panel, &SonariSettings::default(), &PermissionKind::ALL, RectF::new(300.0, 10.0, 600.0, 36.0), (1400.0, 1000.0), 1.0);

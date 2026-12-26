@@ -20,6 +20,7 @@ impl SonariApp {
         let Some(tab) = self.tabs.active_id() else {
             return;
         };
+        self.end_hiding(window, true);
         if self.find.as_ref().is_none_or(|b| b.tab != tab) {
             self.find = Some(FindBar::new(tab));
         } else if let Some(bar) = self.find.as_mut() {
@@ -146,6 +147,10 @@ impl SonariApp {
 
     /// Draws the bar in its layer, or hides the layer.
     pub(super) fn show_find(&mut self) {
+        if self.show_hiding() {
+            self.find_geom = None;
+            return;
+        }
         let front = self.tabs.active_id();
         // The report and the welcome are of the window itself, under every panel.
         let covered = self.privacy.report_open() || self.welcome.open();
@@ -154,9 +159,14 @@ impl SonariApp {
         let Some(layer) = self.find_layer.as_mut() else {
             return;
         };
-        let (true, Some(bar)) = (visible, self.find.as_ref()) else {
+        if !visible {
             layer.hide();
             self.find_geom = None;
+            self.show_listening();
+            return;
+        }
+        self.listen_geom = None;
+        let Some(bar) = self.find.as_ref() else {
             return;
         };
         let t = sonari_strings_in(self.lang);

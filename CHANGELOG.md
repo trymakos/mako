@@ -10,6 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
+- **Two pages side by side in one Sonari window:** a tab dragged to a side of the page has that half of it, and the page makes room before it is let go. A click on either has the toolbar, the field and the keys be that one's; the other goes on, with its video or its chat.
+  - The line between them is dragged, and pressed twice goes back to the middle. The page in front has a blue line around it, and the tab of the other is half as raised as its own.
+  - *Split Screen* (`Alt+Shift+S`) opens a new tab beside the page, or gives it the window back, and `Alt+Shift+A` goes to the other half. The right click has *Open Side by Side* on a tab, *Open Link Side by Side* on a link, and *Swap Sides* and *End Split Screen* on one of the two.
+  - Another tab in front has the window to itself, and the two are there again on the way back. They end with either closed or taken elsewhere, and come back with the window.
+- **The keys of Sonari's commands are yours to choose:** *Settings → General → Keyboard Shortcuts* has every one, by what it is about, with a search. One clicks it and presses the keys: `Delete` leaves it with none, `Enter` brings back its own, and keys that another command has are asked for once more. The menus and the hints say the ones chosen.
+- **The page is seen through Sonari's toolbar:** what goes out at the top of a page as it scrolls goes on under the toolbar and the tabs, blurred, as in Safari, a little more by the page than at the window's edge. What is written on the toolbar is read over anything.
+  - At a page's top the toolbar is as it was, and under a heading that hides the page too. It takes nothing while the page is still, and is not there with Windows' transparency effects off.
+  - *Settings → Tabs → Show the page through the toolbar* turns it off.
+- **Sonari reads a page out loud:** *Listen to Page* (`Ctrl+Shift+U`), in the page's menu wherever there is an article, opens it in Reader and reads it with one of Windows' own voices. The word being said is marked, and the page goes along with it unless one scrolls elsewhere.
+  - A bar over the page goes a paragraph back or on, holds it, and has the speed, from 0.5× to 2×, and the voice, kept for each language. The voice is of the language the page is in, also when it is translated.
+  - Nothing of what is read leaves the PC. It goes on with another tab in front, whose sign of sound holds it, and ends with Reader or with the page.
+- **Sonari answers the notices about cookies:** it refuses where a notice lets one, by the button of the notice itself or by what its maker has for that, and only puts out of sight the ones that can but be accepted. It never accepts. One that asks for money instead, one that asks one's age and one with something to fill in are left to the person, and so is any that was opened by them.
+  - *Settings → Privacy* has it, on from the start, with the sites it is off for. The panel of a site says what became of its notice, and turns it off there.
+- **Hide what is in the way of a page, in Sonari:** *Hide Distracting Items…*, in the page's menu, in Sonari's and in the right click's, marks what is under the pointer, and a click has it go in dust: a banner, a floating video, a notice that will not close. It stays gone on that site, in every tab and after Sonari is opened again, until *Show Hidden Items*.
+  - The arrow keys mark what is around the thing or in it, `Ctrl+Z` brings back the last one, and `Esc` all of them. The page hears no click meanwhile.
+  - A notice that kept the page from scrolling lets go of it. In a private window nothing of it is written down.
+  - *Settings → Websites → Hidden items* has every site with something hidden, and brings it back.
+- **The whole of a page in one picture or PDF, in Sonari:** *Save Full Page as Image* (`Ctrl+Shift+S`) and *Save Full Page as PDF*, in the page's menu and in the right click's, take it down to its end and not only what is seen, with the pictures that come only as one scrolls. The PDF has one sheet as tall as the page, and its text can be selected.
+  - It works in pages that scroll inside, as mail and chats do, and is as sharp as the page's zoom. With Reader open it is the article alone. The page stays still on the screen meanwhile, and the file is in *Downloads*.
+  - *Settings → General* has what `Ctrl+Shift+S` does (the picture, the PDF, or asking which), where the file goes, a PDF in sheets of paper to be printed, and whether it is copied too, to be pasted elsewhere.
+- **A right click on Sonari's icon in Windows' taskbar has its own menu:** *New Window*, *New Private Window* and *New Tab*, and a window of each other profile for who has more than one. The Start menu shows it too. It works with Sonari closed, and is in Sonari's language.
 - **A darker dark mode in Sonari:** *Darker dark mode*, in *Settings → Appearance* under the theme, makes every dark surface nearly black: the bars, the sidebar, the menus, the panels, the Start Page and private windows. It is seen at once in every window.
 - **How much memory each tab takes, in Sonari:** the card under a tab says it beside the address, and goes on saying it while it is open. What the sites framed in a page take counts too, and a process that several tabs share is split among them.
 - **The close button of Sonari's tabs can be on the right:** *Close button on the right of tabs*, in *Settings → Tabs*, for every layout of the tabs.
@@ -357,11 +378,12 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **A private window in Sonari opens on a face that knows:** a hat, round glasses and a crooked smile, in place of the Start Page. It lifts its hat to a new tab and follows the pointer with its eyes, and it says what private browsing does. No widgets and no picture behind are loaded there.
 
 ### Changed
-- **A new tab in Sonari opens after all the others**, a link's too, and not beside the one in front. A duplicate still opens beside its own.
+- **A tab's menu in Sonari is short:** pin, duplicate, copy the link, the two pages side by side and close; the rest is under *More Options*. Without the keys beside the lines, as a context menu on the Mac.
+- **The page's menu in Sonari is as short as Safari's:** five lines about the page, *Hide Distracting Items…* by itself at the top, then *Settings for This Site…*, which opens the site's panel, and *More*, a submenu with the rest. Blocking ads and trackers, closing the notices about cookies and opening in Reader are switches of that panel.
+- **A new tab in Sonari opens after all the others**, and so does a link from another program. What comes of the page in front opens beside it, in the order asked for: links with the middle button or `Ctrl`, *Open Link in New Tab*, the windows a site opens, and favorites and history opened in a new tab. A tab closed right after it opened gives back the one it covered.
 
 - **The toolbar's glass is macOS 27's when it is dark,** as measured on Safari 27: a plain dark pane with a soft light along its top and bottom, in place of a bright line round each group of buttons. In the light theme it stays as it was.
 - **The toolbar's buttons at the end of a group stand a little farther from its edge,** as Safari's do.
-- **The page's menu in Sonari has what is used every day:** zoom, find, translation, favorites, the Reading List, ads and the website's settings. Printing, saving, apps, the bars, downloads, the Privacy Report and Clear History are in *More Options*.
 - **Sonari's page menu is one of Mako's:** all that can be done to the page is in the menu of the button at the start of the address field, on the Dock's glass and with its icons and keys. *Zoom*, *Clear History* and *More Options* are submenus, and so are the Reader's themes and fonts. A right click on the button opens it too, and Sonari's own pages have it with what is for them.
 - **Sonari's panels are on the Dock's glass:** Downloads, Favorites, the site's settings, the shield, the address field's suggestions, AutoFill, sign-in, Find, alerts, what a page asks (its messages, its permissions, opening an app), tooltips and what is dragged have the glass, the rim, the shadow and the corners of Mako's menus, instead of Windows' blur under a painted panel.
 - **The address field's suggestions are laid out as Safari's:** what you typed comes with the engine that would look for it (*fala — Search with Google*), then that engine's suggestions under their own heading, then *Favorites and History*. The line that Enter opens is lit from the start.
@@ -391,6 +413,9 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 - **Island:** only the part of it that shows is drawn, and small or silent it rests (#77).
 
 ### Fixed
+- **Sonari asked twice where to save a picture or a link** saved from the right click's menu, for who has each download asked about: the place chosen the first time is the one it goes to.
+- **A grey line along the top of the glass of Sonari's toolbar, in the light appearance:** the shadow of a capsule fell on the capsule itself.
+- **Sonari's window buttons answer every click:** one was lost when the mouse moved, however little, with the button held, more often with Windows' own buttons. The Web Inspector's window had the same.
 - **Sonari showed the pointer over games that take the mouse for themselves** (Pointer Lock), in the page or in a frame of it.
 - **What the Web Inspector marks on the page no longer blinks** with the mouse over an element: Sonari told it that the mouse had left each time a page said something.
 - **Sonari's sidebar opens and closes smoothly over big pages:** it answers the click at once. The long glass of the top bar costs less to draw, the page is told where it is only once the bar stops, and Sonari goes before a page that takes the whole processor.

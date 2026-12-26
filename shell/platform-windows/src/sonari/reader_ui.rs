@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use mako_ui::geom::RectF;
 use shell_core::sonari::reader::{ReaderFont, ReaderPlace, ReaderSettings, ReaderTheme};
-use shell_core::sonari::settings::site_key;
 
 use super::menus::{self, Page, PageNow};
 use super::tells::{News, Telling, Tells};
@@ -40,9 +39,9 @@ pub(super) fn claims(reading: Reading, key: u16, mods: WinModifiers) -> bool {
     let command = command_for(key, mods);
     match reading {
         Reading::No => false,
-        Reading::Can => command == Some(Command::Reader),
+        Reading::Can => matches!(command, Some(Command::Reader | Command::Listen)),
         Reading::Open => {
-            leaves(key, mods) || matches!(command, Some(Command::Reader | Command::ZoomIn | Command::ZoomOut | Command::ActualSize))
+            leaves(key, mods) || matches!(command, Some(Command::Reader | Command::Listen | Command::ZoomIn | Command::ZoomOut | Command::ActualSize))
         }
     }
 }
@@ -124,7 +123,7 @@ impl Reader {
         self.tells.stop();
     }
 
-    fn is_open(&self, id: u64) -> bool {
+    pub(super) fn is_open(&self, id: u64) -> bool {
         self.met.get(&id).is_some_and(|m| m.open)
     }
 }
@@ -133,6 +132,11 @@ impl SonariApp {
     /// The tab whose page is in front, and not one of Sonari's own.
     pub(super) fn page_in_front(&self) -> Option<u64> {
         self.tabs.active_id().filter(|_| self.surface() == Surface::Web)
+    }
+
+    /// Whether page `id` can be read in the Reader.
+    pub(super) fn can_read(&self, id: u64) -> bool {
+        self.reader.met.get(&id).is_some_and(|m| m.can)
     }
 
     fn reading_now(&self) -> Option<u64> {
@@ -152,6 +156,9 @@ impl SonariApp {
 
     /// Page `id` gave its place to another, or to itself anew.
     pub(super) fn reader_page_began(&mut self, id: u64) {
+        if self.listens_to(id) {
+            self.stop_listening();
+        }
         let was = self.reader.met.remove(&id).filter(|m| m.open).map(|m| m.url);
         self.reader.forget_tab(id);
         if let Some(url) = was {
@@ -181,6 +188,7 @@ impl SonariApp {
         };
         let met = self.reader.met.entry(id).or_default();
         let before = std::mem::replace(met, Met { can, open, tried: met.tried, url: url.clone(), dress: met.dress.filter(|_| open) });
+        self.listening_reader(id, open, !can || before.open && !open);
         self.web.set_reading(id, if open { Reading::Open } else if can { Reading::Can } else { Reading::No });
         if before.open != open || before.can != can {
             self.mark_chrome();
@@ -219,7 +227,7 @@ impl SonariApp {
         self.settings().reader.look(self.dark(), place)
     }
 
-    fn open_reader(&mut self, id: u64, still: bool) {
+    pub(super) fn open_reader(&mut self, id: u64, still: bool) {
         let dress = self.dress(id);
         let look = self.reader_look(dress, still || dress.still);
         self.web.reader(id, &ReaderAsk::Open { look, letters: dress.font == ReaderFont::Mako });
@@ -407,7 +415,6 @@ impl SonariApp {
             Some(_) => Page::Plain,
         };
         let url = self.tabs.active().map_or("", |t| t.url.as_str());
-        let guarded = (set.block_trackers || set.block_ads) && self.privacy.guarding && site_key(url).is_some();
         PageNow {
             page,
             paper: set.reader.theme(self.dark()),
@@ -415,7 +422,7 @@ impl SonariApp {
             zoom: if page == Page::Open { i32::from(set.reader.zoom) } else { (self.zoom_of(url) * 100.0).round() as i32 },
             favorite: self.library.is_favorite(url),
             kept: self.library.in_reading_list(url),
-            block: guarded.then(|| (super::privacy_ui::here(self.strings(), set), !self.trackers_let(url))),
+            block: self.guards(url).then(|| (super::privacy_ui::here(self.strings(), set), !self.trackers_let(url))),
             sidebar: set.sidebar,
             favorites_bar: set.favorites_bar,
             status_bar: set.status_bar,
@@ -427,6 +434,9 @@ impl SonariApp {
             update: self.shared.updates.is_ready(),
             today: self.today(),
             translate: self.translate_state(),
+            hides: self.hides(),
+            capture: set.captures.keys,
+            listens: front.is_some_and(|id| self.listens_to(id)),
         }
     }
 }

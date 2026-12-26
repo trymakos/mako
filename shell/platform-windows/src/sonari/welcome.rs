@@ -1247,7 +1247,7 @@ fn draw_scene(
     {
         // The picture goes to the edges, and the corners are cut from it.
         let mut whole = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let mut pens = news::Pens { text: &mut *text, palette, glass: look.glass, lang: look.lang, plates: look.plates };
+        let mut pens = news::Pens { text: &mut *text, palette, lang: look.lang, plates: look.plates };
         news::draw(&mut whole, &mut pens, scene.art, up(scene.stage), page.played[at]);
         whole.round_corners(rect, radius, 0);
     }
@@ -1885,7 +1885,7 @@ mod tests {
         let plates = news::Plates::open();
         for s in [1.0f32, 1.5] {
             let at = |played| Page { path: Path::NEWS, played, ..page(Step::News, t) };
-            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.3, 0.6, 0.0, 0.0]), at([0.8, 1.3, news::STILL, 0.2, 0.9, 1.4, 0.0, 0.5]));
+            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.3, 0.6]), at([0.8, 1.3, news::STILL, 0.2, 0.9, 1.4]));
             let geom = geometry(&mut text, &now, t, WIDTH * s, HEIGHT * s, s).unrolled();
             let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::EnUs, app: None, icons: Vec::new(), plates: Some(&plates) };
             let (w, h) = (geom.width as usize, geom.foot as usize);

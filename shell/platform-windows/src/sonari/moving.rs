@@ -59,6 +59,7 @@ impl SonariApp {
         self.take_notes(window);
         let mut sets: Vec<_> = ids.iter().filter_map(|&id| self.tabs.group_of(id)).collect();
         sets.dedup();
+        let next = self.stays_seen(ids);
         let gone: Vec<Moving> = ids.iter().filter_map(|&id| self.lift_tab(window, id)).collect();
         if gone.is_empty() {
             return gone;
@@ -80,6 +81,7 @@ impl SonariApp {
             self.leave(window);
             return gone;
         }
+        self.bring_seen(next);
         self.animate_next = true;
         self.relayout();
         self.show_active(window);
@@ -288,6 +290,8 @@ impl SonariApp {
             self.commit_typing(window);
             self.retries_end(window);
             self.end_naming(true);
+            self.end_hiding(window, true);
+            self.drop_page();
             if !self.is_app() {
                 self.tell_last(window.hwnd());
             }

@@ -53,6 +53,8 @@ enum Spot {
     Keep,
     /// Around a page in Responsive Design Mode.
     Viewport(super::responsive::Part),
+    /// Of the bar of a page that is read out loud.
+    Listen(super::listen_bar::Part),
 }
 
 /// What the mouse is over.
@@ -418,6 +420,8 @@ impl SonariApp {
             Some(Spot::Permit(n))
         } else if self.scene.site_chip_hover {
             Some(Spot::Site)
+        } else if let Some(part) = self.listen_over() {
+            Some(Spot::Listen(part))
         } else if let Some(part) = self.responsive_over() {
             Some(Spot::Viewport(part))
         } else {
@@ -435,6 +439,7 @@ impl SonariApp {
             Spot::Keep if self.adder_shown().kept => t.sidebar_reading_list,
             Spot::Keep => t.menu_add_reading_list,
             Spot::Viewport(part) => self.responsive_words(part),
+            Spot::Listen(part) => self.listen_words(part)?,
             Spot::Control(hit) => match hit {
                 Hit::Address => return None,
                 // In the other layouts a card comes by the tab, with the page's picture and its name.

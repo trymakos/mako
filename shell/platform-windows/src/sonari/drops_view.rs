@@ -200,7 +200,9 @@ impl Scene {
             return;
         }
         // A drop: a quiet round well that lights on hover, its site's icon in it.
-        let well = if dark { 0.09 } else { 0.06 } + hover * 0.07 + press * 0.05;
+        // That of the page beside the one in front stays lit.
+        let beside = layout.cut.is_some_and(|cut| view.drop_list.get(d.index).is_some_and(|drop| drop.tabs.contains(&cut.other)));
+        let well = if dark { 0.09 } else { 0.06 } + hover * 0.07 + press * 0.05 + if beside { 0.10 } else { 0.0 };
         canvas.fill_rounded_rect(r, radius, with_alpha(palette.primary, if held { well + 0.08 } else { well }));
         let grow = r.height / (super::layout::DROP * s).max(1.0);
         // At its own size at rest (stretched it goes soft); the swell only grows it a little.

@@ -1097,6 +1097,12 @@ impl MakoAppWindow {
         self.host_backdrop.as_ref()?.add_top_layer().ok()
     }
 
+    /// What changes the colours the window drew, under its pages and layers. `None` while the window
+    /// has no compositor backdrop.
+    pub(crate) fn wash(&self) -> Option<crate::comp_backdrop::Wash> {
+        self.host_backdrop.as_ref()?.add_wash().ok()
+    }
+
     /// A layer for a sheet over the window, above everything it shows now.
     pub(crate) fn sheet_layer(&self) -> Option<crate::comp_backdrop::SheetLayer> {
         self.host_backdrop.as_ref()?.add_sheet_layer().ok()

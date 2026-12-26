@@ -365,6 +365,8 @@ pub struct Tab {
     pub key: u64,
     /// When it was last looked at, in seconds since 1970; 0 when nobody wrote it down.
     pub seen: i64,
+    /// The tab whose page it was opened from.
+    opener: Option<u64>,
 }
 
 impl Tab {
@@ -382,6 +384,7 @@ impl Tab {
             stack: drops::StackMark::Auto,
             key: 0,
             seen: 0,
+            opener: None,
         }
     }
 
@@ -427,6 +430,9 @@ pub struct Tabs {
     behind: Vec<groups::TabSet>,
     /// What was last known of the address of each tab of a group.
     heard: std::collections::HashMap<u64, groups::Address>,
+    /// A tab that came to the front as it opened, and the one it covered: closed before another is
+    /// chosen, it gives that one back.
+    covers: Option<(u64, u64)>,
 }
 
 impl Tabs {
@@ -487,10 +493,34 @@ impl Tabs {
     pub fn open(&mut self, url: &str, activate: bool) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
+        let front = self.active_id();
         self.tabs.push(Tab::new(id, url));
         if activate || self.tabs.len() == 1 {
             self.active = self.tabs.len() - 1;
+            self.covers = front.map(|front| (id, front));
         }
+        id
+    }
+
+    /// Opens a tab on `url` that the page of tab `from` leads to: beside it, and behind it after the
+    /// ones it led to before, so that they stand in the order they were asked for. After all the
+    /// others when `from` is not among those in front.
+    pub fn open_from(&mut self, from: u64, url: &str, activate: bool) -> u64 {
+        let beside = self.index_of(from).map(|at| (at + 1).max(self.pinned_count()));
+        let id = self.open(url, activate);
+        let Some(mut to) = beside else {
+            return id;
+        };
+        if !activate {
+            let mut family = vec![from];
+            while let Some(tab) = self.tabs.get(to).filter(|t| t.opener.is_some_and(|by| family.contains(&by))) {
+                family.push(tab.id);
+                to += 1;
+            }
+        }
+        let last = self.tabs.len() - 1;
+        self.tabs[last].opener = Some(from);
+        self.move_tab(last, to);
         id
     }
 
@@ -503,17 +533,21 @@ impl Tabs {
         old.map(|t| t.id).collect()
     }
 
-    /// Closes tab `id`. The one after it comes to the front, or the one before when it was the
-    /// last, as in Safari. Returns whether it was there.
+    /// Closes tab `id`. The one it covered as it opened comes back to the front; with another chosen
+    /// since, the one after it, or the one before when it was the last. Returns whether it was there.
     pub fn close(&mut self, id: u64) -> bool {
         let Some(at) = self.index_of(id) else {
             return self.close_behind(id);
         };
+        let covered = self.covers.filter(|&(over, _)| over == id && at == self.active).map(|(_, under)| under);
         let tab = self.tabs.remove(at);
         self.heard.remove(&id);
         self.remember_closed(tab, self.group, at);
         if at < self.active || (at == self.active && self.active >= self.tabs.len()) {
             self.active = self.active.saturating_sub(1);
+        }
+        if let Some(under) = covered.and_then(|under| self.index_of(under)) {
+            self.active = under;
         }
         true
     }
@@ -532,6 +566,7 @@ impl Tabs {
     pub fn take(&mut self, id: u64) -> Option<Tab> {
         let mut tab = self.get(id)?.clone();
         tab.key = 0;
+        tab.opener = None;
         let closed = std::mem::take(&mut self.closed);
         self.close(id);
         self.closed = closed;
@@ -594,6 +629,9 @@ impl Tabs {
 
     /// Brings tab `index` to the front. Returns whether that changed anything.
     pub fn select(&mut self, index: usize) -> bool {
+        if index < self.tabs.len() {
+            self.covers = None;
+        }
         if index < self.tabs.len() && index != self.active {
             self.active = index;
             true
@@ -985,6 +1023,65 @@ mod tests {
         pinned.set_pinned(one, true);
         let two = pinned.open("https://b.com", false);
         assert_eq!((pinned.index_of(one), pinned.index_of(two), pinned.active_id()), (Some(0), Some(1), Some(one)));
+    }
+
+    #[test]
+    fn what_a_page_leads_to_opens_beside_it_in_the_order_asked() {
+        let ids = |tabs: &Tabs| tabs.all().iter().map(|tab| tab.id).collect::<Vec<u64>>();
+        let mut tabs = Tabs::new();
+        let [a, b, c] = ["https://a.com", "https://b.com", "https://c.com"].map(|url| tabs.open(url, true));
+        tabs.select(0);
+        // Behind: one after the other, and the page stays in front.
+        let one = tabs.open_from(a, "https://a.com/1", false);
+        let two = tabs.open_from(a, "https://a.com/2", false);
+        assert_eq!((ids(&tabs), tabs.active_id()), (vec![a, one, two, b, c], Some(a)));
+        // What one of those leads to goes with it, and the next of the first page after them all.
+        let inner = tabs.open_from(one, "https://a.com/1/1", false);
+        let three = tabs.open_from(a, "https://a.com/3", false);
+        assert_eq!(ids(&tabs), [a, one, inner, two, three, b, c]);
+        // In front: right beside. A new tab goes on being the last.
+        let window = tabs.open_from(a, "https://a.com/window", true);
+        let new = tabs.open(START_URL, false);
+        assert_eq!((ids(&tabs), tabs.active_id()), (vec![a, window, one, inner, two, three, b, c, new], Some(window)));
+        // One that is not in front any more: from a page that is not here.
+        let lost = tabs.open_from(999, "https://lost.com", false);
+        assert_eq!(tabs.index_of(lost), Some(9));
+        // Never among the pinned ones.
+        let mut pinned = Tabs::new();
+        let [p, q, r] = ["https://p.com", "https://q.com", "https://r.com"].map(|url| pinned.open(url, true));
+        pinned.set_pinned(p, true);
+        pinned.set_pinned(q, true);
+        let from_p = pinned.open_from(p, "https://p.com/1", false);
+        let after = pinned.open_from(p, "https://p.com/2", false);
+        assert_eq!(ids(&pinned), [p, q, from_p, after, r]);
+    }
+
+    #[test]
+    fn a_tab_closed_right_away_gives_back_the_one_it_covered() {
+        let mut tabs = Tabs::new();
+        let [a, b, c] = ["https://a.com", "https://b.com", "https://c.com"].map(|url| tabs.open(url, true));
+        tabs.select(0);
+        // What the page opened in front, and a new tab from the first.
+        let window = tabs.open_from(a, "https://a.com/window", true);
+        assert!(tabs.close(window));
+        assert_eq!(tabs.active_id(), Some(a));
+        let new = tabs.open(START_URL, true);
+        assert!(tabs.close(new));
+        assert_eq!(tabs.active_id(), Some(a));
+        // With another chosen since, the one after it.
+        let window = tabs.open_from(a, "https://a.com/window", true);
+        tabs.select(3);
+        assert_eq!(tabs.active_id(), Some(c));
+        tabs.select(1);
+        assert!(tabs.close(window));
+        assert_eq!(tabs.active_id(), Some(b));
+        // And when the one it covered is gone.
+        tabs.select(0);
+        let window = tabs.open_from(a, "https://a.com/window", true);
+        assert!(tabs.close(a));
+        assert_eq!(tabs.active_id(), Some(window));
+        assert!(tabs.close(window));
+        assert_eq!(tabs.active_id(), Some(b));
     }
 
     #[test]

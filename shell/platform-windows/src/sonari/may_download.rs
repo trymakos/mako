@@ -34,6 +34,51 @@ impl Sender {
     }
 }
 
+/// A file the person chose to save from a page: its site is not asked about. For most of them the
+/// engine asks where they go, in a window that holds this one meanwhile.
+pub(super) struct Saving {
+    tab: u64,
+    url: String,
+    question: Question,
+}
+
+/// The engine's question of where a file goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    /// Not on the screen yet, or none comes.
+    Awaited,
+    There,
+    /// Answered, or given up.
+    Gone,
+}
+
+impl Saving {
+    pub(super) fn new(tab: u64, url: String) -> Self {
+        Self { tab, url, question: Question::Awaited }
+    }
+
+    /// Sees a message of the window. False once the person goes on in it after the engine's
+    /// question: a file they said yes to had come by then.
+    fn goes_on(&mut self, msg: u32, wparam: usize, lparam: isize) -> bool {
+        match msg {
+            // `WM_ENABLE`: held, and let go.
+            0x000A if wparam == 0 => self.question = Question::There,
+            0x000A if self.question == Question::There => self.question = Question::Gone,
+            0x0201 | 0x0204 | 0x0207 => return self.question == Question::Awaited,
+            // The Enter that answered may still be down.
+            0x0100 | 0x0104 => return self.question == Question::Awaited || lparam & (1 << 30) != 0,
+            _ => {}
+        }
+        true
+    }
+
+    /// Whether `file`, about to come to `tab`, is this one: a site may have sent the engine on to
+    /// another address.
+    fn is(&self, tab: u64, file: &str) -> bool {
+        self.tab == tab && (self.url == file || self.question == Question::Gone)
+    }
+}
+
 /// A file about to come: the engine's question, the tab it is for, the page there and its address.
 pub(super) struct Coming {
     pub request: u64,
@@ -66,12 +111,21 @@ pub(super) fn savable(items: &[PageMenuItem], target: &MenuTarget) -> Vec<(i32, 
 }
 
 impl SonariApp {
+    /// What the window hears, for the file being saved from a page.
+    pub(super) fn saving_message(&mut self, msg: u32, wparam: usize, lparam: isize) {
+        self.saving.take_if(|saving| !saving.goes_on(msg, wparam, lparam));
+    }
+
     /// A file is about to come to a tab, and waits to be let.
     pub(super) fn may_download(&mut self, window: &mut MakoAppWindow, coming: Coming) {
         let Coming { request, tab, page, file } = coming;
         // One tried again from the list, or saved from the page's menu: asked for by the person.
-        let chosen = self.saving.take_if(|(id, url)| *id == tab && *url == file).is_some();
-        if chosen || self.retries.contains_key(&tab) {
+        let chosen = self.saving.take_if(|saving| saving.is(tab, &file));
+        if chosen.as_ref().is_some_and(|saving| saving.question != Question::Awaited) {
+            self.web.has_its_place(request);
+        }
+        // From another address it may be a file the page starts by itself: its site is asked about.
+        if chosen.is_some_and(|saving| saving.url == file) || self.retries.contains_key(&tab) {
             return self.web.answer(request, Answer::Allow);
         }
         let sender = self.senders.get(&tab);
@@ -192,6 +246,18 @@ mod tests {
         assert_eq!(who_asks(None, "about:blank", file), Some(file), "nobody known: where it comes from");
         assert_eq!(who_asks(None, page, "blob:https://github.com/1"), Some(page), "made by the page itself");
         assert_eq!(who_asks(None, "file:///C:/a.html", "data:text/plain,a"), None, "a page of this PC's");
+    }
+
+    #[test]
+    fn a_file_saved_from_a_page_has_its_place_once_the_engine_asked() {
+        let (enable, press, key) = (0x000A, 0x0201, 0x0100);
+        let mut saving = Saving::new(1, "https://a.com/b.png".into());
+        assert!(saving.goes_on(press, 0, 0) && saving.goes_on(enable, 1, 0), "nothing was asked yet: a slow site");
+        assert!(saving.question == Question::Awaited && saving.is(1, "https://a.com/b.png") && !saving.is(2, "https://a.com/b.png"));
+        assert!(saving.goes_on(enable, 0, 0) && !saving.is(1, "https://cdn.com/b.png"), "another file, with the question there");
+        assert!(saving.goes_on(enable, 1, 0) && saving.is(1, "https://cdn.com/b.png"), "answered, and the file comes now");
+        assert!(saving.goes_on(key, 13, 1 << 30), "the Enter that answered is still down");
+        assert!(!saving.goes_on(key, 13, 0) && !saving.goes_on(press, 0, 0), "given up: the next one is asked about");
     }
 
     #[test]

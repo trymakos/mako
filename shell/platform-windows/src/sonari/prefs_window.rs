@@ -96,8 +96,14 @@ pub(super) fn without_settings(window: &mut ReopenWindow, pinned: usize) {
         if n < window.stacks.len() {
             window.stacks.remove(n);
         }
-        if window.front > pinned + n {
+        let gone = pinned + n;
+        if window.front > gone {
             window.front -= 1;
+        }
+        window.halves.retain(|&(left, right, _)| left != gone && right != gone);
+        for (left, right, _) in &mut window.halves {
+            *left -= usize::from(*left > gone);
+            *right -= usize::from(*right > gone);
         }
     }
 }
@@ -467,8 +473,10 @@ mod tests {
         use shell_core::sonari::drops::StackMark;
         let tabs = ["https://a.test/", "mako://settings", "https://b.test/", "mako://settings/tabs"];
         let kept = |front| {
-            let mut window = ReopenWindow { tabs: tabs.map(String::from).to_vec(), stacks: vec![StackMark::Auto; 4], front, ..ReopenWindow::default() };
+            let halves = vec![(1, 3, 0.4), (0, 2, 0.5)];
+            let mut window = ReopenWindow { tabs: tabs.map(String::from).to_vec(), stacks: vec![StackMark::Auto; 4], front, halves, ..ReopenWindow::default() };
             without_settings(&mut window, 1);
+            assert_eq!(window.halves, [(1, 2, 0.4)], "the two pages side by side, and not one with the settings");
             assert_eq!(window.tabs, ["https://a.test/", "https://b.test/"]);
             assert_eq!(window.stacks.len(), 2);
             window.front

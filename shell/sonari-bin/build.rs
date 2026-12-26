@@ -1,5 +1,6 @@
 //! Embeds `assets/mako-sonari.ico` as the executable's application icon (resource id 1),
-//! so Explorer, the taskbar, the Launcher, Alt+Tab, and the Dock all show it, and the program's
+//! so Explorer, the taskbar, the Launcher, Alt+Tab, and the Dock all show it, the icons of its menu
+//! in the taskbar after it (`sonari/taskbar_tasks.rs`), and the program's
 //! name, which Task Manager and Windows' lists show instead of the file's. The `.res`
 //! file is written here directly and handed to the MSVC linker, so no resource compiler is
 //! needed.
@@ -10,17 +11,20 @@ const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
 const NAME: &str = "Sonari";
-const ICON_PATH: &str = "assets/mako-sonari.ico";
+/// The program's own is the first.
+const ICON_PATHS: [&str; 3] = ["assets/mako-sonari.ico", "assets/private.ico", "assets/new-tab.ico"];
 
 fn main() {
-    println!("cargo:rerun-if-changed={ICON_PATH}");
+    for path in ICON_PATHS {
+        println!("cargo:rerun-if-changed={path}");
+    }
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os != "windows" || target_env != "msvc" {
         return;
     }
-    let ico = std::fs::read(ICON_PATH).expect("reading the Mako Sonari icon");
-    let mut res = icon_resource(&ico);
+    let icons = ICON_PATHS.map(|path| std::fs::read(path).expect("reading an icon of Mako Sonari"));
+    let mut res = icon_resources(&icons);
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     push_entry(&mut res, RT_VERSION, 1, 0x0030, &version_info(&version));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("app-icon.res");
@@ -55,25 +59,35 @@ fn push_entry(res: &mut Vec<u8>, kind: u16, name: u16, flags: u16, data: &[u8]) 
     }
 }
 
-fn icon_resource(ico: &[u8]) -> Vec<u8> {
+/// `icons`, each a group with the number of its place, from 1.
+fn icon_resources(icons: &[Vec<u8>]) -> Vec<u8> {
+    // The empty entry every `.res` file starts with.
+    let mut res = Vec::new();
+    push_entry(&mut res, 0, 0, 0, &[]);
+    let mut pictures = 0;
+    for (ico, group) in icons.iter().zip(1..) {
+        push_icon(&mut res, ico, group, &mut pictures);
+    }
+    res
+}
+
+/// One icon, whose pictures are numbered after the `pictures` there are.
+fn push_icon(res: &mut Vec<u8>, ico: &[u8], name: u16, pictures: &mut u16) {
     assert!(
         u16_at(ico, 0) == 0 && u16_at(ico, 2) == 1,
         "not an .ico file"
     );
     let count = u16_at(ico, 4);
-    // The empty entry every `.res` file starts with.
-    let mut res = Vec::new();
-    push_entry(&mut res, 0, 0, 0, &[]);
-
     let mut group = Vec::with_capacity(6 + usize::from(count) * 14);
     group.extend_from_slice(&ico[..6]);
     for index in 0..count {
         let dir = 6 + usize::from(index) * 16;
         let bytes_len = u32_at(ico, dir + 8) as usize;
         let offset = u32_at(ico, dir + 12) as usize;
-        let id = index + 1;
+        *pictures += 1;
+        let id = *pictures;
         push_entry(
-            &mut res,
+            res,
             RT_ICON,
             id,
             0x1010,
@@ -82,8 +96,7 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
         group.extend_from_slice(&ico[dir..dir + 12]);
         group.extend_from_slice(&id.to_le_bytes());
     }
-    push_entry(&mut res, RT_GROUP_ICON, 1, 0x1030, &group);
-    res
+    push_entry(res, RT_GROUP_ICON, name, 0x1030, &group);
 }
 
 /// A block of the version resource: its length, its value's, whether that is text, its key, the

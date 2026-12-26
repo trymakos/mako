@@ -424,7 +424,8 @@ fn topic_color(topic: Topic, dark: bool) -> u32 {
     use shell_core::sonari::settings::PermissionKind as P;
     let [light, darker] = match topic {
         Topic::Reader | Topic::Darken => [0xFF_262629; 2],
-        Topic::Permission(P::Screen) => [0xFF_32ADE6; 2],
+        Topic::Hidden | Topic::Permission(P::Screen) => [0xFF_32ADE6; 2],
+        Topic::Notices => [0xFF_A2845E, 0xFF_AC8E68],
         Topic::Trackers | Topic::Permission(P::Sensors) => [0xFF_28A745, 0xFF_30D158],
         Topic::AutoPlay | Topic::Zoom | Topic::Apps | Topic::Permission(P::FileEditing) => [0xFF_FF9500, 0xFF_FF9F0A],
         Topic::Permission(P::Midi) => [0xFF_FF2D55, 0xFF_FF375F],
@@ -673,8 +674,11 @@ impl Scene {
                 Topic::AutoPlay => cup::PLAY_FILL,
                 Topic::Zoom => cup::SEARCH,
                 Topic::Darken => cup::CIRCLE_LEFTHALF_FILL,
+                Topic::Notices => return self.symbols.draw(canvas, WebIcon::Cookie, (rect.center_x(), rect.center_y()), 0xFF_FFFFFF, s),
                 Topic::Translation => return self.symbols.draw(canvas, WebIcon::Translate, (rect.center_x(), rect.center_y()), 0xFF_FFFFFF, s),
                 Topic::PopUps => cup::RECTANGLE_ON_RECTANGLE,
+                // The struck out eye is the trackers'.
+                Topic::Hidden => cup::MINUS_CIRCLE,
                 Topic::Apps => cup::SQUARE_GRID_2X2_FILL,
                 Topic::Profile => return self.profile_marks.draw(canvas, Symbol::Person, (rect.center_x(), rect.center_y()), rect.width * 0.54, 0xFF_FFFFFF),
                 Topic::Permission(P::Screen) => cup::TV,

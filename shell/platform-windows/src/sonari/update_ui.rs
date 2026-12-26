@@ -104,6 +104,7 @@ impl SonariApp {
             // The one in front is looked at until now, but that is no news to write down.
             seen: loose().map(|t| t.seen).collect(),
             front: tabs.iter().position(|t| Some(t.id) == front).unwrap_or(0),
+            halves: self.pairs_among(&tabs.iter().map(|t| t.id).collect::<Vec<_>>()),
             group: self.tabs.group(),
             profile: self.profile.clone(),
         }

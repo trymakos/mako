@@ -10,7 +10,7 @@ use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::sonari_strings_in;
 use shell_core::sonari::autofill::Entry as Typed;
 use shell_core::sonari::profiles::{Symbol, Tint};
-use shell_core::sonari::settings::{CustomEngine, Permission, PermissionKind, QuickSite};
+use shell_core::sonari::settings::{CustomEngine, HiddenItem, Permission, PermissionKind, QuickSite};
 use shell_core::sonari::site_list::Topic;
 use shell_core::sonari::translate::pack;
 use shell_core::{IconBitmap, Language, SonariStrings};
@@ -168,7 +168,7 @@ impl<'a> Shot<'a> {
 pub(super) fn places() -> Vec<Place> {
     let mut all = vec![Place::Sites, Place::Site("loja.example".into()), Place::Site("novo.example".into()), Place::Offers, Place::Extension("ext0".into())];
     all.extend(["a1", "a2"].map(|id| Place::App(id.into())));
-    all.extend([Place::Engines, Place::Quick, Place::Data, Place::Translation, Place::Profile(String::new()), Place::Profile("p2".into())]);
+    all.extend([Place::Engines, Place::Quick, Place::Data, Place::Translation, Place::Keys, Place::Profile(String::new()), Place::Profile("p2".into())]);
     all.extend(["", "p1"].map(|id| Place::ProfileExtensions(id.into())));
     all.extend(Kept::ALL.map(Place::Kept));
     all.extend(Pane::ALL.map(Place::Pane));
@@ -241,7 +241,11 @@ fn with(change: impl FnOnce(&mut ListState)) -> ListState {
 fn sonari_prefs_snapshot() {
     let dir = std::env::var_os("MAKO_SETTINGS_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
-    let (full, many, none) = (sample(10, 6), sample(400, 30), Sample::default());
+    let (mut full, many, none) = (sample(10, 6), sample(400, 30), Sample::default());
+    for (site, items) in [("loja.example", 2), ("site02.example", 1), ("banco.example", 14)] {
+        let hidden = (0..items).map(|n| HiddenItem { css: format!("#item{n}"), ..Default::default() }).collect();
+        full.set.hide_at(&format!("https://{site}/"), hidden);
+    }
     let mut alone = Sample::default();
     alone.set.profiles.add("Escola", Symbol::Study, Tint::Green, false);
     let camera = Place::Topic(Topic::Permission(PermissionKind::Camera));
@@ -276,8 +280,12 @@ fn sonari_prefs_snapshot() {
         ("camera", Shot::of(&full, camera.clone())),
         ("camera-none", Shot::of(&none, camera)),
         ("trackers", Shot::of(&full, Place::Topic(Topic::Trackers))),
+        ("hidden", Shot { hovered: line(1), ..Shot::of(&full, Place::Topic(Topic::Hidden)) }),
+        ("hidden-none", Shot::of(&none, Place::Topic(Topic::Hidden))),
+        ("site-hidden", Shot { scroll: 900.0, ..Shot::of(&full, Place::Site("loja.example".into())) }),
         ("translation", Shot::of(&full, Place::Translation)),
         ("translation-none", Shot::of(&none, Place::Translation)),
+        ("keys", Shot::of(&full, Place::Keys)),
         ("sites-translation", Shot::of(&full, Place::Topic(Topic::Translation))),
         ("passwords", Shot::of(&many, Place::Kept(Kept::Passwords))),
         ("passwords-none", Shot::of(&none, Place::Kept(Kept::Passwords))),

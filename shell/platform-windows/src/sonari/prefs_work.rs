@@ -3,7 +3,7 @@
 //! What each place has is in `prefs_lists.rs`; how a page looks is in `prefs_form.rs`, a list in
 //! `prefs_list.rs`; what a click on a control does is in `prefs_press.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use mako_ui::widgets::text_field::TextField;
@@ -15,6 +15,7 @@ use shell_core::sonari::autofill::{Entry as Typed, Login};
 use shell_core::sonari::library::Library;
 use shell_core::sonari::settings::{CustomEngine, QuickSite, SiteSettings};
 use shell_core::sonari::site_list::{Topic, typed_site, visits_by_site};
+use shell_core::sonari::web_apps::CallKeys;
 use tidal_glass::math::{Spring1D, SpringParams};
 
 use super::dialog::{Answer, Ask, AskKind};
@@ -43,6 +44,8 @@ enum Undo {
     Engines(Vec<CustomEngine>, Option<usize>),
     Quick(Vec<QuickSite>),
     Kept { logins: Vec<Login>, entries: Vec<Typed>, never: Vec<String> },
+    /// The keys chosen for Sonari's commands.
+    Keys(BTreeMap<String, Option<CallKeys>>),
 }
 
 /// Where the settings are and what is being done there.
@@ -746,6 +749,7 @@ impl SonariApp {
             Key::Line(n) => match self.prefs_nav.place {
                 Place::Offers => self.add_from_elsewhere(n),
                 Place::Translation => self.press_language(n),
+                Place::Keys => self.press_shortcut(n),
                 Place::Engines => {
                     self.prefs_nav.settle();
                     self.prefs.settings.custom_engine = (n < self.prefs.settings.custom_engines.len()).then_some(n);
@@ -753,7 +757,15 @@ impl SonariApp {
                 }
                 _ => {}
             },
-            Key::AppRemove(_) | Key::SiteClear | Key::SiteOpen | Key::SiteRestore | Key::SiteUndo => {
+            Key::KeysBack => {
+                self.stop_calls();
+                let before = std::mem::take(&mut self.prefs.settings.keys);
+                self.prefs_nav.said = Some(self.strings().keys_restored.to_string());
+                self.prefs_nav.undo = Some(Undo::Keys(before));
+                self.settings_changed(window);
+                self.prefs_changed();
+            }
+            Key::AppRemove(_) | Key::Own(Topic::Hidden) | Key::SiteClear | Key::SiteOpen | Key::SiteRestore | Key::SiteUndo => {
                 let Place::Site(site) = self.prefs_nav.place.clone() else {
                     return true;
                 };
@@ -764,6 +776,10 @@ impl SonariApp {
                                 own.apps.remove(n);
                             }
                         });
+                        self.settings_changed(window);
+                    }
+                    Key::Own(_) => {
+                        self.change_site(&site, |own| own.hidden.clear());
                         self.settings_changed(window);
                     }
                     Key::SiteClear => {
@@ -995,6 +1011,7 @@ impl SonariApp {
                 self.prefs.settings.custom_engine = chosen;
             }
             Some(Undo::Quick(sites)) => self.prefs.settings.quick_sites = sites,
+            Some(Undo::Keys(keys)) => self.prefs.settings.keys = keys,
             Some(Undo::Kept { logins, entries, never }) => {
                 self.forms.refresh();
                 let store = &mut self.forms.store;
@@ -1095,7 +1112,9 @@ impl SonariApp {
     /// the same.
     pub(super) fn press_pref(&mut self, hit: Option<PrefHit>) {
         self.prefs_search_focused = hit == Some(PrefHit::Search);
-        if hit != Some(PrefHit::Control(Key::App(AppKey::Calls))) {
+        // The button of the one whose keys are being chosen ends it by itself.
+        let calls = matches!(hit, Some(PrefHit::Control(Key::Line(_)))) && self.prefs_nav.place == Place::Keys;
+        if !calls && hit != Some(PrefHit::Control(Key::App(AppKey::Calls))) {
             self.stop_calls();
         }
         let nav = &mut self.prefs_nav;

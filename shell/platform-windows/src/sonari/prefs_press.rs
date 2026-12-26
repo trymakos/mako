@@ -3,6 +3,7 @@
 
 use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::fill;
+use shell_core::sonari::settings::CapturePlace;
 use shell_core::sonari::{profiles, web_apps};
 use shell_ui::{AnchorPlacement, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS, WebIcon};
 
@@ -72,6 +73,7 @@ impl SonariApp {
                 Key::ProfileFavorites if n < whole => WebIcon::Star.into(),
                 Key::ProfileFavorites => WebIcon::Folder.into(),
                 Key::DownloadPlace if n < 2 && row.glyph.is_some() => WebIcon::Folder.into(),
+                Key::CapturePlace if self.prefs.settings.captures.places().get(n) == Some(&CapturePlace::Folder) => WebIcon::Folder.into(),
                 _ => GlassMenuIcon::None,
             };
             menu.item_with(choice, icon, None, Action::Pref(key, n), n == *now, true);
@@ -88,7 +90,8 @@ impl SonariApp {
         match key {
             Key::Import => return self.import_from(n),
             // The last one is another, which Windows is asked for.
-            Key::DownloadPlace if n == 2 => return self.pending_folder = true,
+            Key::DownloadPlace if n == 2 => return self.pending_folder = Some(key),
+            Key::CapturePlace if n == self.prefs.settings.captures.places().len() => return self.pending_folder = Some(key),
             Key::StyleSheet if n > usize::from(!self.prefs.settings.style_sheet.is_empty()) => {
                 return self.pending_pick = Some(Pick::StyleSheet);
             }

@@ -42,7 +42,7 @@ impl Subject {
 }
 
 /// A speed as it is read: `1.5×`.
-fn speed(rate: u16, decimal: &str) -> String {
+pub(super) fn speed(rate: u16, decimal: &str) -> String {
     let (whole, part) = (rate / 100, rate % 100);
     match part {
         0 => format!("{whole}×"),
@@ -363,6 +363,13 @@ impl SonariApp {
             self.asleep.insert(id);
         }
     }
+}
+
+/// A film, for the tests of the menus it is in.
+#[cfg(test)]
+pub(super) fn sample_film() -> Subject {
+    let media = super::media::Media { film: true, playing: true, span: 600, pip: Way::Can, full: Way::Can, ..Default::default() };
+    Subject { tab: 7, front: true, found: Found::there(media) }
 }
 
 #[cfg(test)]

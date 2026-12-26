@@ -11,16 +11,16 @@ use shell_core::sonari::web_apps::{WebApp, windows_id};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
-use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    DestinationList, EnumerableObjectCollection, FOLDERID_RoamingAppData, ICustomDestinationList, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
+    DestinationList, FOLDERID_RoamingAppData, ICustomDestinationList, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
 };
 use windows::core::{GUID, HSTRING, Interface};
 
+use super::taskbar_tasks::{self, task, tell};
 use super::{app_icon, data_dir, image};
 use crate::default_apps::{delete_hkcu_tree, delete_hkcu_value, hkcu_str, set_hkcu_str};
 use crate::site_apps;
@@ -34,8 +34,6 @@ const ID: PROPERTYKEY = of_program(5);
 const STARTS_AGAIN: PROPERTYKEY = of_program(2);
 const ICON: PROPERTYKEY = of_program(3);
 const NAME: PROPERTYKEY = of_program(4);
-/// What a line of the menu of an icon in the taskbar says (`PKEY_Title`).
-const TITLE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xF29F_85E0_4FF9_1068_AB91_0800_2B27_B3D9), pid: 2 };
 
 /// What starts Sonari with an app, and without its window.
 pub(super) const APP_ARG: &str = "--app=";
@@ -147,7 +145,7 @@ pub(super) fn read_icon(id: &str) -> Option<IconBitmap> {
     image::decode_bytes(&std::fs::read(picture_path(id)).ok()?, app_icon::SIDE)
 }
 
-fn exe() -> PathBuf {
+pub(super) fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mako-sonari.exe"))
 }
 
@@ -266,34 +264,15 @@ fn set_hkcu_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
 
 /// The site's own shortcuts, in the menu of the app's icon in Windows' taskbar and Start Menu.
 fn list_shortcuts(app: &WebApp, exe: &Path) -> windows::core::Result<()> {
-    let id = HSTRING::from(own_id(&app.id));
-    // SAFETY: The shell's own objects, used on this COM thread; the strings outlive the calls.
-    unsafe {
-        let list: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
-        if app.shortcuts.is_empty() {
-            // Most apps never had one, and then there is nothing to delete.
-            let _ = list.DeleteList(&id);
-            return Ok(());
-        }
-        list.SetAppID(&id)?;
-        let mut room = 0;
-        let _: IObjectArray = list.BeginList(&raw mut room)?;
-        let lines: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
-        for one in app.shortcuts.iter().filter(|one| goes_in_a_command(&one.url)) {
-            let line: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            line.SetPath(&HSTRING::from(exe.as_os_str()))?;
-            line.SetArguments(&HSTRING::from(format!("{APP_ARG}{} {AT_ARG}{}", app.id, one.url)))?;
-            if let Some(icon) = icon_path(&app.id) {
-                line.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
-            }
-            let says: IPropertyStore = line.cast()?;
-            says.SetValue(&TITLE, &text(&one.name))?;
-            says.Commit()?;
-            lines.AddObject(&line)?;
-        }
-        list.AddUserTasks(&lines.cast::<IObjectArray>()?)?;
-        list.CommitList()
+    if app.shortcuts.is_empty() {
+        // Most apps never had one, and then there is nothing to delete.
+        unlist_shortcuts(&app.id);
+        return Ok(());
     }
+    let icon = icon_path(&app.id);
+    let shortcuts = app.shortcuts.iter().filter(|one| goes_in_a_command(&one.url));
+    let links = shortcuts.map(|one| task(exe, &format!("{APP_ARG}{} {AT_ARG}{}", app.id, one.url), &one.name, icon.as_deref().map(|icon| (icon, 0))));
+    tell(Some(&HSTRING::from(own_id(&app.id))), links)
 }
 
 /// Whether `url` is one argument of a command line as it is.
@@ -335,8 +314,9 @@ fn forget(id: &str, name: &str) {
     remove_files(&folder(), id);
 }
 
-/// Takes every app out of Windows, for when Sonari itself goes. What each is stays with what else the
-/// user keeps in Sonari, and Windows knows them again if it comes back.
+/// Takes every app out of Windows, and Sonari's own tasks, for when Sonari itself goes. What each
+/// app is stays with what else the user keeps in Sonari, and Windows knows them again if it comes
+/// back.
 pub(super) fn unregister_all() {
     let _com = ComStaGuard::init();
     let kept = super::web_apps::Store::default();
@@ -346,6 +326,7 @@ pub(super) fn unregister_all() {
         remove_keys("", &app.id);
         unlist_shortcuts(&app.id);
     }
+    taskbar_tasks::forget();
     tell_dock_now();
 }
 

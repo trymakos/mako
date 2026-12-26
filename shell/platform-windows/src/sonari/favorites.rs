@@ -16,7 +16,8 @@ use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, WebIcon};
 use super::dialog::{Answer, Ask, AskKind};
 use super::menus::{Action, Builder};
 use super::pages::{Entry, SideRow};
-use super::{Damage, SonariApp, Surface, glass};
+use super::shortcuts::of as keys;
+use super::{Command, Damage, SonariApp, Surface, glass};
 use crate::app_window::MakoAppWindow;
 
 /// Past this many pages at once, opening them all is asked about.
@@ -261,7 +262,7 @@ pub(super) fn favorite_menu(t: &SonariStrings, library: &Library, id: u64, aroun
     if around.undo {
         b.item(t.fav_undo, WebIcon::Undo, None, act(FavAction::Undo));
     }
-    b.separator().item(t.fav_show_all, WebIcon::Book, Some("Ctrl+Shift+O"), Action::ShowFavorites);
+    b.separator().item(t.fav_show_all, WebIcon::Book, keys(t, Command::ShowFavorites).as_deref(), Action::ShowFavorites);
     Some(b)
 }
 
@@ -280,10 +281,10 @@ pub(super) fn folder_menu(t: &SonariStrings, library: &Library, folder: u64, aro
     if around.undo {
         b.separator().item(t.fav_undo, WebIcon::Undo, None, act(FavAction::Undo));
     }
-    b.separator().item(t.fav_show_all, WebIcon::Book, Some("Ctrl+Shift+O"), Action::ShowFavorites).item(
+    b.separator().item(t.fav_show_all, WebIcon::Book, keys(t, Command::ShowFavorites).as_deref(), Action::ShowFavorites).item(
         if around.bar { t.menu_hide_favorites_bar } else { t.menu_show_favorites_bar },
         WebIcon::TopBar,
-        Some("Ctrl+Shift+B"),
+        keys(t, Command::ToggleFavoritesBar).as_deref(),
         Action::ToggleFavoritesBar,
     );
     b
@@ -297,7 +298,7 @@ pub(super) fn star_menu(t: &SonariStrings, library: &Library, id: u64, added: bo
     b.entries.push(GlassMenuEntry::section(if added { t.fav_added } else { t.fav_is_one }.to_string()));
     b.item(t.fav_edit, WebIcon::Pencil, None, act(FavAction::Edit(id)));
     move_menu(&mut b, t, library, item);
-    b.item(t.fav_show_all, WebIcon::Book, Some("Ctrl+Shift+O"), Action::ShowFavorites)
+    b.item(t.fav_show_all, WebIcon::Book, keys(t, Command::ShowFavorites).as_deref(), Action::ShowFavorites)
         .separator()
         .item(t.menu_remove_favorite, WebIcon::Trash, None, act(FavAction::Delete(id)));
     Some(b)
@@ -477,7 +478,7 @@ impl SonariApp {
 
     fn open_pages(&mut self, window: &mut MakoAppWindow, pages: &[String], front: bool) {
         for (n, url) in pages.iter().enumerate() {
-            self.open_tab(window, url, front && n == 0);
+            self.open_linked(window, url, front && n == 0);
         }
         if front && !pages.is_empty() {
             self.focus_page(window);

@@ -192,6 +192,10 @@ pub struct ReopenWindow {
     pub seen: Vec<i64>,
     /// Which of its tabs was in front, the pinned ones counted.
     pub front: usize,
+    /// The tabs side by side, counted as `front` is: the left one, the right one, and how much of the
+    /// width the left one has.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub halves: Vec<(usize, usize, f32)>,
     /// The Tab Group in front of them.
     pub group: Option<GroupId>,
     /// The profile its pages are of; the first has no name.
@@ -293,6 +297,7 @@ mod tests {
                     tabs: vec!["https://a.com/".into(), "mako://settings/updates".into()],
                     stacks: vec![StackMark::Auto, StackMark::Auto],
                     front: 1,
+                    halves: vec![(0, 1, 0.5)],
                     group: Some(7),
                     seen: vec![100, 200],
                     profile: "p2".into(),

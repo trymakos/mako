@@ -13,6 +13,7 @@ use super::menus::{self, Action};
 use super::prefs::Pane;
 use super::prefs_places::Place;
 use super::site_panel::{self, CHOICES, Part, Pens, SitePanel};
+use super::web::Closed;
 use super::{Command, Damage, SonariApp, Surface, command_for};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 
@@ -27,6 +28,7 @@ impl SonariApp {
             return;
         };
         let (id, url) = (tab.id, tab.url.clone());
+        self.end_hiding(window, true);
         self.downloads_open = false;
         self.close_translate_card();
         self.site_panel = Some(SitePanel {
@@ -41,8 +43,12 @@ impl SonariApp {
             scroll: 0.0,
             said: None,
             reads: (!self.private).then(|| self.settings().reader_for(&url)),
+            blocks: self.guards(&url).then(|| !self.trackers_let(&url)),
+            notices: (!self.private && self.settings().close_notices).then(|| self.settings().closes_notices(&url)),
+            closed: None,
             flip: Default::default(),
         });
+        self.web.ask_notice(id);
         self.rest_pointer();
         self.web.count_cookies(id, &url);
         // Its keys are the panel's while it is open, and not the page's.
@@ -108,15 +114,29 @@ impl SonariApp {
         let (url, tab) = (panel.url.clone(), panel.tab);
         match part {
             Part::Choice(kind) => self.open_choices(kind),
-            Part::Reader => {
-                let (now, still) = (self.settings().reader_for(&url), self.reduced_motion());
-                self.prefs.settings.read_site(&url, !now);
-                if let Some(panel) = self.site_panel.as_mut() {
-                    panel.reads = Some(!now);
-                    panel.flip.set_reduced_motion(still);
-                    panel.flip.begin((), now);
+            Part::Reader | Part::Block | Part::Notices => {
+                let still = self.reduced_motion();
+                let Some(panel) = self.site_panel.as_mut() else {
+                    return;
+                };
+                let Some(now) = panel.switch(part) else {
+                    return;
+                };
+                panel.turn(part, !now);
+                panel.flip.set_reduced_motion(still);
+                panel.flip.begin(part, now);
+                match part {
+                    Part::Reader => self.prefs.settings.read_site(&url, !now),
+                    Part::Notices => {
+                        panel.closed = None;
+                        self.prefs.settings.edit_site(&url, |site| site.keep_notices = now);
+                    }
+                    // The page loads again without them, or with them.
+                    _ => self.toggle_trackers_here(window),
                 }
-                self.settings_changed(window);
+                if part != Part::Block {
+                    self.settings_changed(window);
+                }
             }
             Part::ShowAll => {
                 if let Some(panel) = self.site_panel.as_mut() {
@@ -240,6 +260,15 @@ impl SonariApp {
     pub(super) fn site_counted(&mut self, id: u64, count: usize) {
         if let Some(panel) = self.site_panel.as_mut().filter(|p| p.tab == id) {
             panel.cookies = Some(count);
+            self.list_dirty = true;
+            self.mark_chrome();
+        }
+    }
+
+    /// What became of the notice about cookies of page `id`.
+    pub(super) fn notice_closed(&mut self, id: u64, closed: Closed) {
+        if let Some(panel) = self.site_panel.as_mut().filter(|p| p.tab == id && p.notices == Some(true)) {
+            panel.closed = Some(closed);
             self.list_dirty = true;
             self.mark_chrome();
         }

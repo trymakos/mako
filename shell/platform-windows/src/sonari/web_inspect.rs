@@ -58,11 +58,12 @@ impl Web {
 
     /// Puts the inspectors of this window by their pages, seen with them.
     pub(super) fn place_inspectors(&self) {
-        let front = self.inspector_bounds().filter(|_| self.visible());
         for (&id, inspector) in self.inspectors.iter().filter(|(_, inspector)| inspector.window.is_none()) {
-            let seen = front.is_some_and(|(ui, _)| ui == page_of(id));
+            let seen = self.visible() && self.shows(id) && self.inspector_of(id).is_some();
             if let Some(page) = &inspector.page {
-                page.put(self.part_of(page_of(id)), seen, seen && self.covered.is_none(), self.sliding);
+                let b = self.part_of(page_of(id));
+                page.put(b, seen, seen && self.covered.is_none(), self.sliding);
+                page.round_as(b, self.half_of(id), super::super::halves::CORNER * self.scale);
             }
         }
     }
@@ -92,7 +93,7 @@ impl Web {
             }
             return self.focus(page_of(id));
         }
-        let (width, height) = self.page_size();
+        let (width, height) = self.page_size(id);
         let side = self.policy.borrow().inspector.opens(width, height);
         self.inspectors.insert(id, Inspector::new(side, then));
         self.begin(page_of(id), Start::Url(PAGE.to_string()));
@@ -116,10 +117,11 @@ impl Web {
         self.inspectors.get(&id).is_some_and(|inspector| inspector.recording)
     }
 
-    /// The size of a page with nothing beside it, in CSS pixels.
-    fn page_size(&self) -> (i32, i32) {
+    /// The size page `id` has without its inspector, in CSS pixels.
+    fn page_size(&self, id: u64) -> (i32, i32) {
         let css = |px: i32| (px as f32 / self.scale.max(0.5)).round() as i32;
-        (css(self.bounds.width), css(self.bounds.height))
+        let room = self.room_of(id);
+        (css(room.width), css(room.height))
     }
 
     /// Closes the Web Inspector of page `id`. False when it had none.
@@ -137,10 +139,10 @@ impl Web {
         if let Some(page) = self.pages.get(&id) {
             inspector.let_go(&page.view);
         }
-        if self.front == Some(id) {
-            self.on_inspector = false;
+        if self.shows(id) {
+            self.on_inspector &= self.mouse_tab() != Some(id);
             self.place();
-            if had_keyboard {
+            if had_keyboard && self.front == Some(id) {
                 self.focus(id);
             }
         }
@@ -179,6 +181,7 @@ impl Web {
             view,
             visual,
             placed: Cell::new(None),
+            rounded: Cell::new(None),
             cursor: PageCursor::System(32512), // IDC_ARROW
             cursor_hidden: false,
             cursor_ask,
@@ -440,7 +443,7 @@ impl Web {
 
     /// Puts the inspector of page `id` on `side` of it, or in a window of its own, and tells it so.
     fn dock(&mut self, id: u64, side: InspectorSide) {
-        let (width, height) = self.page_size();
+        let (width, height) = self.page_size(id);
         let mut side = if side.fits(width, height) { side } else { InspectorSide::Window };
         if side == InspectorSide::Window && !self.part_inspector(id) {
             // Windows draws no page in a window of ours here.
@@ -551,21 +554,20 @@ impl Web {
         }
     }
 
-    /// The part of the window the inspector of the page in front has, and its page's number.
-    pub(super) fn inspector_bounds(&self) -> Option<(u64, Bounds)> {
-        let id = self.front?;
+    /// The part of the window the inspector of page `id` has, and its page's number.
+    pub(super) fn inspector_of(&self, id: u64) -> Option<(u64, Bounds)> {
         self.inspectors.get(&id).filter(|inspector| inspector.ready && inspector.is_docked())?;
         Some((page_of(id), self.split(id).1))
     }
 
     /// Cuts where the pages go in the part of page `id` and that of its inspector.
     pub(super) fn split(&self, id: u64) -> (Bounds, Bounds) {
-        let all = self.bounds;
+        let all = self.room_of(id);
         let none = Bounds { y: all.y + all.height, height: 0, ..all };
         let Some(inspector) = self.inspectors.get(&id).filter(|inspector| inspector.ready) else {
             return (all, none);
         };
-        let (width, height) = self.page_size();
+        let (width, height) = self.page_size(id);
         let takes = self.policy.borrow().inspector.takes(inspector.side, width, height);
         let own = (takes as f32 * self.scale).round() as i32;
         match inspector.side {
@@ -674,7 +676,7 @@ impl Web {
             self.close_inspector(id);
             return None;
         }
-        self.on_inspector &= self.front != Some(id);
+        self.on_inspector &= self.mouse_tab() != Some(id);
         let inspector = self.inspectors.remove(&id)?;
         if inspector.window.is_none()
             && let Some(visual) = inspector.page.as_ref().and_then(|page| page.visual.as_ref())

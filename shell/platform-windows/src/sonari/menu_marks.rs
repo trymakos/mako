@@ -168,6 +168,13 @@ impl Drawing {
         self.ring(middle, 5.4, HALF).lay(Shape::Oval(middle, 2.35, 5.4), 0.48).path(&[(6.6, 12.2), (17.4, 12.2)], 0.48)
     }
 
+    /// An eye.
+    fn eye(&mut self) -> &mut Self {
+        self.lay(Shape::Arc((12.0, 15.11), 6.31, 0.8264, 1.1736), HALF)
+            .lay(Shape::Arc((12.0, 9.29), 6.31, 0.3264, 0.6736), HALF)
+            .dot((12.0, 12.2), 1.55)
+    }
+
     /// What is under it is not to be: a stroke right across.
     fn struck(&mut self) -> &mut Self {
         self.clear(Shape::Line((6.2, 6.9), (17.8, 17.7)), 1.45).path(&[(6.5, 7.1), (17.5, 17.4)], HALF)
@@ -338,6 +345,15 @@ fn drawing(icon: WebIcon) -> Drawing {
                 .path(&[(right - fold + 0.55, top), (right, top + fold - 0.55), (right, top + fold), (right - fold, top + fold)], 0.56)
         }
         WebIcon::Close => d.cross((12.14, 12.80), 3.18, 0.68),
+        // The other tabs, a pile with the cross in it; those after this one, the cross and where.
+        WebIcon::CloseOthers => d.pair(FRONT, (-2.54, -2.48), 0.25, 0.61).cross((13.35, 13.35), 1.55, 0.58),
+        WebIcon::CloseRight => d.cross((9.6, 12.6), 2.6, 0.64).path(&[(13.6, 12.6), (18.0, 12.6)], HALF).path(&[(16.2, 10.8), (18.0, 12.6), (16.2, 14.4)], HALF),
+        WebIcon::SwapSides => d
+            .path(&[(7.2, 10.3), (16.8, 10.3)], HALF)
+            .path(&[(14.5, 8.1), (16.8, 10.3), (14.5, 12.5)], HALF)
+            .path(&[(16.8, 14.7), (7.2, 14.7)], HALF)
+            .path(&[(9.5, 12.5), (7.2, 14.7), (9.5, 16.9)], HALF),
+        WebIcon::Unsplit => d.frame(WINDOW, HALF).path(&[(11.95, 8.1), (11.95, 16.4)], 0.50).struck(),
         WebIcon::Trash => {
             let (x, lid, foot, r) = (12.0, 9.11, 17.44, 0.73);
             d.frame(Frame { x: x - 1.84, y: 7.08, w: 3.68, h: 6.0, r: 1.1 }, 0.54)
@@ -379,6 +395,8 @@ fn drawing(icon: WebIcon) -> Drawing {
         WebIcon::Pencil => d.path(&[(8.61, 15.24), (14.87, 9.27)], 0.69).path(&[(7.84, 15.99), (8.61, 15.24)], 0.45),
         WebIcon::TabsAdd => d.frame(Frame { x: 8.38, y: 7.51, w: 8.25, h: 8.25, r: CORNER }, 0.61).badge((8.38, 14.62)),
         WebIcon::ToWindow => d.frame(Frame { x: 7.39, y: 7.51, w: 10.63, h: 8.24, r: 1.03 }, 0.61).badge((7.38, 14.62)),
+        // Two pages, with what is between them.
+        WebIcon::Halves => d.frame(WINDOW, HALF).path(&[(11.95, 8.1), (11.95, 16.4)], 0.50),
         WebIcon::Folder => d.folder(),
         WebIcon::FolderAdd => d.folder().badge((15.90, 11.02)),
         WebIcon::Glasses => {
@@ -697,6 +715,8 @@ fn drawing(icon: WebIcon) -> Drawing {
         WebIcon::LeaveTongue => d.bubble(Frame { x: 6.3, y: 7.0, w: 11.4, h: 8.4, r: 2.4 }, 8.8, HALF).struck(),
         WebIcon::Globe => d.globe(),
         WebIcon::LeaveSite => d.globe().struck(),
+        WebIcon::Hide => d.eye().struck(),
+        WebIcon::Show => d.eye(),
         WebIcon::PageTongue => d
             .frame(Frame { x: 7.56, y: 6.60, w: 8.88, h: 11.2, r: 1.4 }, 0.56)
             .path(&[(9.85, 14.3), (12.0, 9.9), (14.15, 14.3)], 0.48)
@@ -745,6 +765,7 @@ fn edges(icon: WebIcon) -> (Option<f32>, Option<f32>) {
         | WebIcon::SideBar
         | WebIcon::TopBar
         | WebIcon::FootBar
+        | WebIcon::Halves
         | WebIcon::Keys => (6.0, 17.0),
         WebIcon::NewTab | WebIcon::Open => (7.0, 17.0),
         WebIcon::Duplicate | WebIcon::Overview | WebIcon::Print | WebIcon::Desktop | WebIcon::Devices | WebIcon::SelectAll => (6.0, 18.0),

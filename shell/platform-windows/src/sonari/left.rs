@@ -185,8 +185,10 @@ impl SonariApp {
         // The Start Page is there until they are, after the pinned ones.
         let front = again.front + usize::from(start.is_some() && again.front >= self.tabs.pinned_count());
         let wanted = as_wanted(again.tabs, again.stacks, &again.seen);
+        let pinned = self.tabs.pinned_count();
         if !wanted.is_empty() {
             self.open_wanted(window, &wanted, Some(front), grouped);
+            self.pairs_back(&again.halves, pinned, usize::from(start.is_some()));
         }
         if let Some(start) = start {
             self.forget_tab(start);

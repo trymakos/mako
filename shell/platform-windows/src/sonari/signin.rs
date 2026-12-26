@@ -727,7 +727,7 @@ impl super::SonariApp {
                 SignHit::Privacy | SignHit::Terms => {
                     let link = self.identity.chooser.as_ref().and_then(|c| if pressed == SignHit::Privacy { c.privacy.clone() } else { c.terms.clone() });
                     if let Some(url) = link {
-                        self.open_tab(window, &url, true);
+                        self.open_linked(window, &url, true);
                     }
                 }
             }

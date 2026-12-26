@@ -579,7 +579,7 @@ impl AppWindowHandler for Frame {
                 self.lights_changed(changed);
             }
             AppWindowEvent::MouseLeave => {
-                let changed = self.state.on_pointer_leave();
+                let changed = self.state.on_pointer_away();
                 self.lights_changed(changed);
             }
             AppWindowEvent::MouseDown { x, y, button: 0, .. } => {

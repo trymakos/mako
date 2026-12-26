@@ -170,7 +170,7 @@ impl Page {
             Key::SiteRestore => Key::SiteUndo,
             Key::SiteUndo => Key::SiteRestore,
             Key::AppRemove(n) => Key::AppRemove(n.saturating_sub(1)),
-            Key::SiteClear => Key::SiteOpen,
+            Key::SiteClear | Key::Own(Topic::Hidden) => Key::SiteOpen,
             _ => return None,
         };
         [first, Key::SiteOpen].into_iter().find(|&key| has(key))
@@ -185,7 +185,9 @@ pub(super) fn topic_label(t: &SonariStrings, topic: Topic) -> &'static str {
         Topic::AutoPlay => t.site_auto_play,
         Topic::PopUps => t.site_pop_ups,
         Topic::Trackers => t.privacy_trackers,
+        Topic::Notices => t.topic_notices,
         Topic::Translation => t.translation,
+        Topic::Hidden => t.topic_hidden,
         Topic::Apps => t.site_apps,
         Topic::Profile => t.topic_profile,
         Topic::Permission(kind) => kind_label(t, kind),
@@ -202,7 +204,7 @@ fn choices(t: &SonariStrings, topic: Topic, all: &Profiles) -> Vec<String> {
         Topic::Permission(_) => Permission::ALL.map(|p| choice_label(t, p).to_string()).into(),
         Topic::Profile => std::iter::once(t.profile_recent).chain(all.all().map(|profile| profile_name(profile, t))).map(str::to_string).collect(),
         Topic::Translation => [t.tr_site_offer, t.tr_site_never].map(str::to_string).into(),
-        Topic::Trackers | Topic::Apps => Vec::new(),
+        Topic::Trackers | Topic::Notices | Topic::Hidden | Topic::Apps => Vec::new(),
     }
 }
 
@@ -222,7 +224,7 @@ fn chosen(own: &SiteSettings, topic: Topic, all: &Profiles) -> Option<usize> {
         Topic::Permission(kind) => own.permission(kind).map(|v| index_of(&Permission::ALL, v)),
         Topic::Profile => own.opens_in.as_ref().and_then(|id| all.all().position(|profile| profile.id == *id)).map(|n| n + 1),
         Topic::Translation => own.keep_language.then_some(1),
-        Topic::Trackers | Topic::Apps => None,
+        Topic::Trackers | Topic::Notices | Topic::Hidden | Topic::Apps => None,
     }
 }
 
@@ -235,7 +237,7 @@ fn default_choice(set: &SonariSettings, topic: Topic) -> usize {
         Topic::AutoPlay => index_of(&AutoPlay::ALL, set.auto_play),
         Topic::PopUps => index_of(&PopUps::ALL, set.pop_ups),
         Topic::Permission(kind) => index_of(&Permission::ALL, set.default_permission(kind)),
-        Topic::Trackers | Topic::Apps | Topic::Profile | Topic::Translation => 0,
+        Topic::Trackers | Topic::Notices | Topic::Hidden | Topic::Apps | Topic::Profile | Topic::Translation => 0,
     }
 }
 
@@ -252,9 +254,10 @@ pub(super) fn choose(site: &mut SiteSettings, topic: Topic, index: Option<usize>
         Topic::PopUps => site.pop_ups = PopUps::ALL.get(index).copied(),
         Topic::Permission(kind) => site.set_permission(kind, Permission::ALL.get(index).copied()),
         Topic::Trackers => site.allow_trackers = index == 0,
+        Topic::Notices => site.keep_notices = index == 0,
         Topic::Translation => site.keep_language = index == 1,
         Topic::Profile => site.opens_in = index.checked_sub(1).and_then(|n| all.all().nth(n)).map(|profile| profile.id.clone()),
-        Topic::Apps => {}
+        Topic::Hidden | Topic::Apps => {}
     }
 }
 
@@ -271,7 +274,7 @@ pub(super) fn first_choice(set: &SonariSettings, topic: Topic) -> usize {
         Topic::PopUps => other(2, 1),
         Topic::Permission(_) => other(index_of(&Permission::ALL, Permission::Allow), index_of(&Permission::ALL, Permission::Deny)),
         Topic::Profile | Topic::Translation => 1,
-        Topic::Trackers | Topic::Apps => 0,
+        Topic::Trackers | Topic::Notices | Topic::Hidden | Topic::Apps => 0,
     }
 }
 
@@ -370,7 +373,7 @@ fn sites_with(topic: Topic, facts: &Facts<'_>) -> List {
     let (t, set) = (facts.t, facts.set);
     let answers = choices(t, topic, &set.profiles);
     let listed = |site: &&String| {
-        let can = !matches!(topic, Topic::Trackers | Topic::Apps);
+        let can = !matches!(topic, Topic::Trackers | Topic::Notices | Topic::Hidden | Topic::Apps);
         set.sites.get(*site).is_some_and(|own| own.has(topic)) || (can && facts.open.contains(*site))
     };
     let sites: BTreeSet<&String> = set.sites.keys().chain(facts.open).filter(listed).collect();
@@ -386,19 +389,25 @@ fn sites_with(topic: Topic, facts: &Facts<'_>) -> List {
             if !answers.is_empty() {
                 entry.control = Some(Control::Choice(answers.clone(), at.unwrap_or_else(|| default_choice(set, topic))));
             }
-            if has && topic == Topic::Apps {
-                entry.detail = own.map(|own| own.apps.join(", ")).unwrap_or_default();
+            if let Some(own) = own.filter(|_| has) {
+                match topic {
+                    Topic::Apps => entry.detail = own.apps.join(", "),
+                    Topic::Hidden => entry.detail = super::hide_items::counted(t, own.hidden.len()),
+                    _ => {}
+                }
             }
             entry.part = usize::from(!entry.open_now || answers.is_empty());
             entry
         })
         .collect();
-    let names = Names { empty: t.topic_none, empty_detail: t.topic_none_detail, ..site_names(t) };
+    let (empty, empty_detail) = if topic == Topic::Hidden { (t.topic_hidden_none, t.topic_hidden_none_detail) } else { (t.topic_none, t.topic_none_detail) };
+    let names = Names { empty, empty_detail, ..site_names(t) };
     List {
         parts: [t.list_open_now, t.configured_websites].map(str::to_string).into(),
         boxed: true,
         orders: vec![Order::Name, Order::Uses, Order::Recent],
-        add: (topic != Topic::Apps).then_some(t.list_add_site),
+        // These come of what is done in the pages.
+        add: (!matches!(topic, Topic::Apps | Topic::Hidden)).then_some(t.list_add_site),
         ..List::new(names, entries)
     }
 }
@@ -428,7 +437,9 @@ fn topic_words(t: &SonariStrings, topic: Topic) -> String {
         Topic::AutoPlay => t.sites_auto_play,
         Topic::PopUps => t.sites_pop_ups,
         Topic::Trackers => t.topic_trackers_note,
+        Topic::Notices => t.topic_notices_note,
         Topic::Translation => t.sites_translation,
+        Topic::Hidden => t.topic_hidden_note,
         Topic::Apps => t.topic_apps_note,
         Topic::Profile => t.sites_profile,
         Topic::Permission(kind) => return fill(t.sites_may, &[&permission_words(t, kind)]),
@@ -490,11 +501,15 @@ fn site_page(site: &str, facts: &Facts<'_>) -> Page {
     }
     let kinds = Topic::ALL.into_iter().filter(|topic| matches!(topic, Topic::Permission(_)));
     let permissions = group(t.permissions_title, kinds.map(pick).collect());
-    let mut trackers = group(t.pane_privacy, vec![toggle(Key::Own(Topic::Trackers), t.site_let_trackers, own.allow_trackers)]);
+    let mut trackers = group(t.pane_privacy, vec![toggle(Key::Own(Topic::Trackers), t.site_let_trackers, own.allow_trackers), toggle(Key::Own(Topic::Notices), t.site_keep_notices, own.keep_notices)]);
     if !set.block_trackers {
         trackers.note = t.site_trackers_all.to_string();
     }
     let mut groups = vec![look, permissions, trackers];
+    if !own.hidden.is_empty() {
+        let said = super::hide_items::counted(t, own.hidden.len());
+        groups.push(group(t.topic_hidden, vec![button(Key::Own(Topic::Hidden), &said, t.hide_show_now)]));
+    }
     if !own.apps.is_empty() {
         let rows = own.apps.iter().enumerate().map(|(n, app)| button(Key::AppRemove(n), app, t.menu_remove)).collect();
         groups.push(group(t.site_apps, rows));
@@ -900,6 +915,7 @@ pub(super) fn page(place: &Place, facts: &Facts<'_>) -> Page {
         Place::Data => every_data(facts),
         Place::Offers => offers(facts),
         Place::Translation => super::prefs_translate::page(facts),
+        Place::Keys => super::shortcuts::page(facts),
         Place::Extension(id) => extension_page(id, facts),
         Place::Profile(id) => profile_page(id, false, facts),
         Place::ProfileExtensions(id) => profile_page(id, true, facts),
@@ -960,6 +976,7 @@ pub(super) fn found(query: &str, facts: &Facts<'_>) -> Page {
     let sites = facts.set.sites.iter().map(|(site, own)| (Place::Site(site.clone()), site.clone(), summary(t, own, &facts.set.profiles)));
     add(t.configured_websites, Some(Place::Sites), &mut sites.into_iter());
     add(t.translation, Some(Place::Translation), &mut super::prefs_translate::found(facts));
+    add(t.keys_title, Some(Place::Keys), &mut super::shortcuts::found(facts));
     let engines = facts.set.custom_engines.iter().map(|e| (Place::Engines, e.name.clone(), e.address.clone()));
     add(t.engines_custom_title, Some(Place::Engines), &mut engines.into_iter());
     for kept in Kept::ALL {
@@ -1074,6 +1091,9 @@ pub(super) mod tests {
     fn a_site_has_a_page_with_every_setting_it_can_have() {
         let mut sample = Sample::with_sites(3);
         sample.set.allow_app("https://loja.example/", "mailto");
+        let nothing = super::page(&Place::Site("loja.example".into()), &sample.facts(t()));
+        assert_eq!(nothing.row(Key::Own(Topic::Hidden), t()), None, "nothing is hidden there");
+        sample.set.hide_at("https://loja.example/", vec![shell_core::sonari::settings::HiddenItem { css: "#promo".into(), ..Default::default() }]);
         let page = page(&Place::Site("loja.example".into()), &sample.facts(t()));
         let keys: Vec<Key> = page.groups.iter().flat_map(|g| &g.rows).map(|row| row.key).collect();
         for topic in Topic::ALL.into_iter().filter(|topic| *topic != Topic::Apps) {

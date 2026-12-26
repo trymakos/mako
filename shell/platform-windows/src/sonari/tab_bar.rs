@@ -772,6 +772,8 @@ impl Scene {
         let tabs = view.tabs.all();
         let front = view.tabs.active_index();
         let held = view.drag.map(|(n, _)| n);
+        // The page beside the one in front is seen too: its tab is half as raised.
+        let other = layout.cut.map(|cut| cut.other);
         let over = layout.tab_of(view.hovered).filter(|_| held.is_none());
         // Pinned tabs have a circle each before the bar; in Compact they are on it.
         let pinned = if compact { 0 } else { layout.pinned.min(layout.tabs.len()) };
@@ -784,7 +786,7 @@ impl Scene {
         // A line between two tabs that are both plain.
         let mut last: Option<usize> = None;
         for (n, r) in layout.tabs.iter().enumerate().skip(pinned).filter(|(_, r)| r.width > 0.0) {
-            let plain = |k: usize| k != front && Some(k) != over && Some(k) != held;
+            let plain = |k: usize| k != front && Some(k) != other && Some(k) != over && Some(k) != held;
             let x = r.x - line;
             if last.replace(n).is_some_and(plain) && plain(n) && layout.track.is_some_and(|t| x > t.x && x < t.right()) {
                 let h = (line_h * s).round();
@@ -807,8 +809,11 @@ impl Scene {
             if !inner.is_visible(rect) {
                 continue;
             }
+            if other == Some(n) {
+                pill(&mut inner, capsule(rect, true, inset, s), opaque_mix(look.track, look.front, 0.5));
+            }
             if over == Some(n) {
-                let clear = n < pinned || compact && rect.width < TITLE_LEAST * s;
+                let clear = other == Some(n) || n < pinned || compact && rect.width < TITLE_LEAST * s;
                 pill(&mut inner, capsule(rect, clear, inset, s), look.over);
             }
             self.bar_tab(&mut inner, layout, view, palette, &look, n, tab, rect);

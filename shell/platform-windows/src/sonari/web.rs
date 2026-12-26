@@ -46,12 +46,12 @@ use shell_core::sonari::downloads::Stopped;
 use shell_core::sonari::extensions::base64;
 use shell_core::sonari::reader::ReaderFont;
 use shell_core::sonari::settings::{
-    AutoPlay, MemorySaver, Permission, PermissionKind, PopUps, SonariSettings, ThemeChoice,
+    AutoPlay, CaptureKeys, MemorySaver, Permission, PermissionKind, PopUps, SonariSettings, ThemeChoice,
     ThirdPartyCookies, TrackingLevel, site_key,
 };
 use shell_core::sonari::web_apps::{Going, WebApp, leaves};
 use shell_ports::FontFaceSlot;
-use windows::UI::Composition::ContainerVisual;
+use windows::UI::Composition::{CompositionClip, ContainerVisual};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_NONE};
 use windows_core_wv::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
@@ -59,7 +59,12 @@ use windows_wv::Win32::Foundation::{HWND as WvHwnd, POINT as WvPoint, RECT as Wv
 
 use self::files::Place;
 pub(super) use self::files::Again;
+pub(super) use self::aloud::{Aloud, Read, Text};
+pub(super) use self::consent::{Closed, Consent};
+pub(super) use self::hide::{Chooser, Hidden, Hiding};
 pub(super) use self::translate::Told;
+pub(super) use self::whole::Run;
+pub(super) use self::under::Taken;
 use super::cloak::CloakWatch;
 use super::inspector::{self, Inspector, page_of, tab_of};
 use super::cursor::{self, CursorAsk, Said};
@@ -126,6 +131,10 @@ pub(super) enum Note {
     /// Page `id`, or a frame of it (`by`), says something of the mouse's pointer.
     CursorSaid { id: u64, by: u32, said: Said },
     Favicon { id: u64, icon: Option<IconBitmap> },
+    /// Page `id` scrolls, or stopped.
+    Scrolled { id: u64, said: super::under_bar::Scrolled },
+    /// A small picture of page `id` as it scrolls ([`Web::cast`]).
+    Shot { id: u64, shot: Taken },
     Audio { id: u64, playing: bool },
     /// Page `id`, asked ([`Web::ask_work`]), is in a call, records or shares the screen, or not.
     Works { id: u64, works: bool },
@@ -235,6 +244,12 @@ pub(super) enum Note {
     Reader { id: u64, can: bool, open: bool },
     /// What the page says about being translated.
     Translation { id: u64, told: Told },
+    /// Of what is chosen to go from the page.
+    Hiding { id: u64, what: Hiding },
+    /// What became of the notice about cookies of the page.
+    Consent { id: u64, closed: Closed },
+    /// What there is to read out loud in the page.
+    Aloud { id: u64, what: Aloud },
     /// The engine keeps out what it was asked to, or does not (`on` false).
     Guarding { on: bool, wanted: Wanted },
     /// A file started coming; Sonari's list shows it instead of the engine's.
@@ -343,7 +358,8 @@ enum Pending {
     Menu(ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Deferral),
     /// Whether a file may come is being asked, then where it goes: see [`Web::answer`] and
     /// [`Web::start_chosen`].
-    Download(ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Deferral),
+    /// True when the engine has asked the person where it goes.
+    Download(ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Deferral, bool),
 }
 
 #[derive(Default)]
@@ -409,7 +425,7 @@ impl Pending {
                     }
                     let _ = deferral.Complete();
                 }
-                Self::Download(args, deferral) => {
+                Self::Download(args, deferral, _) => {
                     let _ = args.SetCancel(true);
                     let _ = deferral.Complete();
                 }
@@ -458,6 +474,12 @@ pub(super) struct MenuTarget {
     pub film: Option<Subject>,
     /// How the page stands with being read in another language, as the window knows.
     pub translate: Option<super::translate_ui::TranslateNow>,
+    /// How many things are hidden in its site; none where nothing can be.
+    pub hides: Option<usize>,
+    /// What the keys for the whole page do.
+    pub capture: CaptureKeys,
+    /// Its window can have two pages side by side.
+    pub halves: bool,
 }
 
 /// Reads where a right click landed.
@@ -491,6 +513,9 @@ unsafe fn menu_target(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> Menu
             at: (at.x, at.y),
             film: None,
             translate: None,
+            hides: None,
+            capture: CaptureKeys::default(),
+            halves: false,
         }
     }
 }
@@ -903,10 +928,16 @@ fn popup_size(json: &str) -> Option<(i32, i32)> {
 
 /// Clips `visual` to a rounded rectangle `width` by `height`, its corners `radius` round.
 fn round_corners(visual: &ContainerVisual, width: f32, height: f32, radius: f32) {
+    clip_round(visual, (0.0, 0.0), (width, height), radius);
+}
+
+/// Clips `visual` to a rounded rectangle of `size` whose corner is at `at` of it.
+fn clip_round(visual: &ContainerVisual, at: (f32, f32), size: (f32, f32), radius: f32) {
     let clip = (|| {
         let compositor = visual.Compositor().ok()?;
         let shape = compositor.CreateRoundedRectangleGeometry().ok()?;
-        shape.SetSize(windows_numerics::Vector2::new(width, height)).ok()?;
+        shape.SetOffset(windows_numerics::Vector2::new(at.0, at.1)).ok()?;
+        shape.SetSize(windows_numerics::Vector2::new(size.0, size.1)).ok()?;
         shape.SetCornerRadius(windows_numerics::Vector2::new(radius, radius)).ok()?;
         compositor.CreateGeometricClipWithGeometry(&shape).ok()
     })();
@@ -932,6 +963,8 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::Focused { id }
         | Note::FullScreen { id, .. }
         | Note::Favicon { id, .. }
+        | Note::Scrolled { id, .. }
+        | Note::Shot { id, .. }
         | Note::Audio { id, .. }
         | Note::Works { id, .. }
         | Note::Zoom { id, .. }
@@ -957,6 +990,9 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::Built { id }
         | Note::Reader { id, .. }
         | Note::Translation { id, .. }
+        | Note::Hiding { id, .. }
+        | Note::Consent { id, .. }
+        | Note::Aloud { id, .. }
         | Note::Tint { id, .. } => Some(*id),
         Note::Ask(ask) => Some(ask.tab),
         Note::ContextMenu { tab, .. } => Some(*tab),
@@ -1250,6 +1286,16 @@ struct Early {
 mod files;
 #[path = "web_translate.rs"]
 mod translate;
+#[path = "web_hide.rs"]
+mod hide;
+#[path = "web_consent.rs"]
+mod consent;
+#[path = "web_aloud.rs"]
+mod aloud;
+#[path = "web_whole.rs"]
+mod whole;
+#[path = "web_under.rs"]
+mod under;
 #[path = "web_inspect.rs"]
 mod inspect;
 #[path = "web_viewport.rs"]
@@ -1458,6 +1504,8 @@ pub(super) struct Page {
     /// Where the engine was last told it is, and whether it is seen: telling it again costs a
     /// call into its process.
     placed: Cell<Option<(WvRect, bool)>>,
+    /// Where it was given the round corners of its half, and that half.
+    rounded: Cell<Option<(Bounds, Bounds)>>,
     /// The last cursor it showed.
     cursor: PageCursor,
     /// Whether it hides the cursor now (`cursor: none`).
@@ -1483,6 +1531,22 @@ pub(super) struct Page {
 }
 
 impl Page {
+    /// Has the round corners of the half it is in, `cut`, itself being at `b`; none when it is alone.
+    fn round_as(&self, b: Bounds, cut: Option<Bounds>, radius: f32) {
+        let Some(visual) = &self.visual else {
+            return;
+        };
+        if self.rounded.replace(cut.map(|cut| (b, cut))) == cut.map(|cut| (b, cut)) {
+            return;
+        }
+        match cut {
+            Some(cut) => clip_round(visual, ((cut.x - b.x) as f32, (cut.y - b.y) as f32), (cut.width as f32, cut.height as f32), radius),
+            None => {
+                let _ = visual.SetClip(None::<&CompositionClip>);
+            }
+        }
+    }
+
     /// Tells the engine and the window's picture where it is, `front` when it is to be seen, and
     /// drawn only when it is to `show`. While a bar slides (`sliding`) the picture alone moves.
     fn put(&self, b: Bounds, front: bool, show: bool, sliding: bool) {
@@ -1608,7 +1672,7 @@ fn close_unseen(controller: Option<ICoreWebView2Controller>) -> windows_core_wv:
 fn ask_where(id: u64, args: ICoreWebView2DownloadStartingEventArgs, deferral: ICoreWebView2Deferral, line: &Line, common: &Common) {
     // SAFETY: Reads the event's own arguments, on this thread.
     let suggested = read(|out| unsafe { args.ResultFilePath(out) });
-    let request = common.asks.borrow_mut().keep(id, Pending::Download(args, deferral));
+    let request = common.asks.borrow_mut().keep(id, Pending::Download(args, deferral, false));
     let Owner { hwnd, wake, chosen, .. } = line.owner();
     super::dialogs::ask(hwnd, wake, move |owner| {
         let path = super::dialogs::save_file(owner, &suggested);
@@ -1765,10 +1829,20 @@ pub(super) struct Web {
     late: Cell<Option<Instant>>,
     /// Pages asked for before the engine or their controller was there.
     waiting: HashMap<u64, Start>,
+    /// What has the page in front give pictures of itself as it scrolls.
+    cast: Option<under::Cast>,
+    /// How many times it was asked, and what reads them.
+    casts: u64,
+    reader: Option<under::Reader>,
     notes: Rc<RefCell<VecDeque<Note>>>,
     wake: AppWakeHandle,
     claims: fn(u16, WinModifiers) -> bool,
     front: Option<u64>,
+    /// The page seen beside it, when the window is divided; there may be one with none in front, one
+    /// of Sonari's own being there.
+    beside: Option<u64>,
+    /// Where the pages of the window's pairs go; any other has `bounds` to itself.
+    halves: Vec<(u64, Bounds)>,
     bounds: Bounds,
     scale: f32,
     shown: bool,
@@ -1808,10 +1882,12 @@ pub(super) struct Web {
     overlay_ready: bool,
     /// The mouse went down on it, and stays with it until let go.
     on_overlay: bool,
-    /// The Web Inspectors, by the page each is about, and whether the mouse is on the one of the page
-    /// in front or was pressed there.
+    /// The Web Inspectors, by the page each is about, and whether the mouse is on one or was pressed
+    /// there.
     inspectors: HashMap<u64, Inspector>,
     on_inspector: bool,
+    /// The mouse is on the page beside the one in front, or was pressed there.
+    on_beside: bool,
     /// The viewports of the pages in Responsive Design Mode, and the page that fills the display.
     viewports: HashMap<u64, viewport::Fitted>,
     whole: Option<u64>,
@@ -2000,6 +2076,8 @@ impl Web {
             wake,
             claims,
             front: None,
+            beside: None,
+            halves: Vec::new(),
             bounds: Bounds::default(),
             scale: 1.0,
             shown: true,
@@ -2013,6 +2091,9 @@ impl Web {
             gone: Rc::default(),
             language: language.to_string(),
             early: None,
+            cast: None,
+            casts: 0,
+            reader: None,
             sheet: page_style::read(&settings.style_sheet).map(|css| page_style::script(Some(&css))),
             profile,
             profiles_gone: Vec::new(),
@@ -2036,6 +2117,7 @@ impl Web {
             on_overlay: false,
             inspectors: HashMap::new(),
             on_inspector: false,
+            on_beside: false,
             viewports: HashMap::new(),
             whole: None,
             look: None,
@@ -2663,6 +2745,10 @@ impl Web {
                         let url = read(|out| args.Uri(out));
                         gives.darken(&view, way.policy(|set| darkens(set, &url)));
                         gives.sets_off(&view, &url);
+                        way.policy(|set| {
+                            gives.hidden.follow(&view, set, &url);
+                            gives.consent.follow(&view, set, &url);
+                        });
                     }
                     Ok(())
                 })),
@@ -2906,6 +2992,8 @@ impl Web {
     fn give(&self, giver: Option<&Giver>, view: &ICoreWebView2, url: &str) {
         if let Some(giver) = giver {
             giver.sets_off(view, url);
+            giver.hidden.follow(view, &self.policy.borrow(), url);
+            giver.consent.follow(view, &self.policy.borrow(), url);
         }
     }
 
@@ -3310,6 +3398,7 @@ impl Web {
         if let Ok(mut previews) = self.previews.lock() {
             out.extend(previews.drain(..).map(|(id, image)| Note::Preview { id, image: Some(image) }));
         }
+        self.take_shots(&mut out);
         loop {
             let Some(note) = self.notes.borrow_mut().pop_front() else {
                 break;
@@ -3554,6 +3643,7 @@ impl Web {
                 view,
                 visual,
                 placed: Cell::new(None),
+            rounded: Cell::new(None),
                 cursor: PageCursor::System(32512), // IDC_ARROW
                 cursor_hidden: false,
                 cursor_ask,
@@ -3976,6 +4066,9 @@ impl Web {
                 &HSTRING::from(cursor::POINTER_SCRIPT),
                 &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
             );
+            if id != OVERLAY {
+                under::give(view);
+            }
             if !self.private && id != OVERLAY {
                 let _ = view.AddScriptToExecuteOnDocumentCreated(
                     &HSTRING::from(QUICK_SCRIPT),
@@ -4010,6 +4103,10 @@ impl Web {
                     }
                     if let Some(said) = cursor::said(&message) {
                         tell(Note::CursorSaid { id, by: cursor::PAGE_ITSELF, said });
+                        return Ok(());
+                    }
+                    if let Some(note) = under::note(id, &message) {
+                        tell(note);
                         return Ok(());
                     }
                     // AutoFill's and sign-in's script, from any web page.
@@ -4176,7 +4273,7 @@ impl Web {
                             let _ = args.SetHandled(true);
                             let url = op.map(|op| read(|out| op.Uri(out))).unwrap_or_default();
                             let page = sender.map(|view| read(|out| view.Source(out))).unwrap_or_default();
-                            let request = common.asks.borrow_mut().keep(id, Pending::Download(args, deferral));
+                            let request = common.asks.borrow_mut().keep(id, Pending::Download(args, deferral, false));
                             way.tell(Note::Coming { id, request, page, url });
                             return Ok(());
                         }
@@ -4261,6 +4358,11 @@ impl Web {
                     if down && (claims(vk, mods) || super::reader_ui::claims(reading.get(), vk, mods)) {
                         let _ = args.SetHandled(true);
                         tell(Note::Key { vk, mods });
+                    } else if down && super::shortcuts::is_freed(vk, mods) {
+                        // The page's alone: the engine is not to do what the user took from them.
+                        if let Ok(args) = args.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>() {
+                            let _ = args.SetIsBrowserAcceleratorKeyEnabled(false);
+                        }
                     }
                     Ok(())
                 })),
@@ -4312,23 +4414,45 @@ impl Web {
 
     /// The cursor the page in front asks for, while the mouse is over it.
     pub(super) fn cursor(&self) -> Option<crate::app_window::WinCursor> {
-        let front = self.front?;
-        let page = self.page(if self.on_inspector { page_of(front) } else { front })?;
+        let page = self.page(self.under_pointer()?)?;
         (self.pointer.inside && page.composition.is_some()).then(|| page.cursor_shape())
     }
 
-    /// Whether a page is in the window's picture, one just closed included.
-    pub(super) fn shows_page(&self) -> bool {
-        self.front.is_some() || self.closing.is_some()
+    /// The tab whose page, or the inspector of whose page, the mouse is on, or was last.
+    pub(super) fn mouse_tab(&self) -> Option<u64> {
+        if self.on_beside { self.beside } else { self.front }
     }
 
-    /// Shows page `id` (the tab in front) and hides the others.
-    pub(super) fn bring_to_front(&mut self, id: Option<u64>) {
+    /// The page the mouse is on, or was last: that tab's, or its inspector's.
+    fn under_pointer(&self) -> Option<u64> {
+        self.mouse_tab().map(|id| if self.on_inspector { page_of(id) } else { id })
+    }
+
+    /// Whether page `id` is in the window's picture: in front, or beside it.
+    pub(super) fn shows(&self, id: u64) -> bool {
+        self.front == Some(id) || self.beside == Some(id)
+    }
+
+    /// Whether a page leaves the window's picture, one just closed included, with none in front and
+    /// only `beside` seen from now on.
+    pub(super) fn loses_a_page(&self, beside: Option<u64>) -> bool {
+        self.closing.is_some() || [self.front, self.beside].into_iter().flatten().any(|id| Some(id) != beside)
+    }
+
+    /// Shows page `id` (the tab in front), and `beside` when the window is divided, and hides the
+    /// others.
+    pub(super) fn bring_to_front(&mut self, id: Option<u64>, beside: Option<u64>) {
         let covered = self.covered.take().is_some();
-        if self.front != id || covered {
-            self.front = id;
-            self.pointer = Pointer::default();
-            self.on_inspector = false;
+        let beside = beside.filter(|_| beside != id);
+        if self.front != id || self.beside != beside || covered {
+            // The mouse stays on its page when that one is still there, in front or no longer.
+            let on = self.mouse_tab().filter(|&on| !covered && (Some(on) == id || Some(on) == beside));
+            (self.front, self.beside) = (id, beside);
+            self.on_beside = on.is_some() && on == beside;
+            if on.is_none() {
+                self.pointer = Pointer::default();
+                self.on_inspector = false;
+            }
             self.place();
         }
         if let Some(page) = self.closing.take() {
@@ -4340,15 +4464,18 @@ impl Web {
     /// under it: hidden by the engine, which answers to nobody's frame, it would leave the window
     /// empty for a moment. The window is woken once that is on screen ([`Self::is_covered`]);
     /// false when there is nothing to wait for.
-    pub(super) fn cover(&mut self) -> bool {
-        let page = self.closing.as_ref().or_else(|| self.pages.get(&self.front?));
-        let Some(visual) = page.and_then(|page| page.visual.as_ref()) else {
+    pub(super) fn cover(&mut self, stays: Option<u64>) -> bool {
+        let seen = [self.front, self.beside].into_iter().flatten().filter(|&id| Some(id) != stays);
+        let going = self.closing.iter().chain(seen.filter_map(|id| self.pages.get(&id)));
+        let visuals: Vec<&ContainerVisual> = going.filter_map(|page| page.visual.as_ref()).collect();
+        let Some(visual) = visuals.first() else {
             return false;
         };
         let shown = Arc::new(AtomicBool::new(false));
         let (tell, wake) = (shown.clone(), self.wake);
-        let asked = visual
-            .SetIsVisible(false)
+        let asked = visuals
+            .iter()
+            .try_for_each(|visual| visual.SetIsVisible(false))
             .and_then(|()| visual.Compositor())
             .and_then(|compositor| compositor.RequestCommitAsync())
             .and_then(|commit| {
@@ -4369,13 +4496,14 @@ impl Web {
     /// Puts the pages in `bounds` at `scale`; `shown` is false while the window is minimized.
     /// While a bar slides (`sliding`) the pages not in front wait for the end of it, and the engine
     /// hears of the one in front there.
-    pub(super) fn set_bounds(&mut self, bounds: Bounds, scale: f32, shown: bool, sliding: bool) {
+    pub(super) fn set_bounds(&mut self, bounds: Bounds, halves: Vec<(u64, Bounds)>, scale: f32, shown: bool, sliding: bool) {
         let rescale = (scale - self.scale).abs() > f32::EPSILON;
-        if bounds == self.bounds && !rescale && shown == self.shown && sliding == self.sliding {
+        if bounds == self.bounds && halves == self.halves && !rescale && shown == self.shown && sliding == self.sliding {
             return;
         }
         self.sliding = sliding;
         self.bounds = bounds;
+        self.halves = halves;
         self.scale = scale;
         self.shown = shown;
         if rescale {
@@ -4399,7 +4527,7 @@ impl Web {
         let mut lean = self.lean.borrow_mut();
         lean.retain(|id| self.pages.contains_key(id));
         for (&id, page) in &self.pages {
-            let want = (Some(id) != self.front || !self.visible()) && id != OVERLAY;
+            let want = (!self.shows(id) || !self.visible()) && id != OVERLAY;
             if want == lean.contains(&id) || !all && self.leaves_later(id, page) {
                 continue;
             }
@@ -4423,8 +4551,8 @@ impl Web {
 
     /// Whether page `id` went to the back so lately that the engine is told later.
     fn leaves_later(&self, id: u64, page: &Page) -> bool {
-        let instead = page.visual.is_some() && self.front.is_some() && self.visible();
-        id != OVERLAY && told_later(page.placed.get().map(|(_, seen)| seen), Some(id) == self.front, instead)
+        let instead = page.visual.is_some() && (self.front.is_some() || self.beside.is_some()) && self.visible();
+        id != OVERLAY && told_later(page.placed.get().map(|(_, seen)| seen), self.shows(id), instead)
     }
 
     /// Whether a page that went to the back has not been told so yet.
@@ -4450,7 +4578,7 @@ impl Web {
         for (&id, page) in &self.pages {
             let (front, b) = match self.overlay.filter(|_| id == OVERLAY) {
                 Some(o) => (self.visible() && self.overlay_ready, o),
-                None => (Some(id) == self.front && self.visible(), self.part_of(id)),
+                None => (self.shows(id) && self.visible(), self.part_of(id)),
             };
             // The popup is measured before it is shown: it never waits.
             if id != OVERLAY && waits(page.placed.get().map(|(_, seen)| seen), front, self.sliding) {
@@ -4467,6 +4595,9 @@ impl Web {
             page.put(b, front, front && (id == OVERLAY || self.covered.is_none()), self.sliding);
             if front {
                 self.tell_viewport(id);
+            }
+            if id != OVERLAY {
+                page.round_as(b, self.half_of(id), super::halves::CORNER * self.scale);
             }
             if let Some(visual) = page.visual.as_ref().filter(|_| id == OVERLAY) {
                 round_corners(visual, b.width as f32, b.height as f32, OVERLAY_RADIUS * AS_DEEP * self.scale);
@@ -4680,7 +4811,7 @@ impl Web {
         self.ask_at = None;
         self.held.clear();
         self.lean.borrow_mut().clear();
-        self.front = None;
+        (self.front, self.beside, self.on_beside) = (None, None, false);
         self.pointer = Pointer::default();
         self.environment = None;
         // The new one is told anew where files go, and what is kept out.
@@ -4744,6 +4875,8 @@ impl Web {
                 // SAFETY: Reads this thread's page.
                 let url = read(|out| unsafe { page.view.Source(out) });
                 giver.darken(&page.view, darkens(settings, &url));
+                giver.hidden.changed(&page.view, settings, &url);
+                giver.consent.changed(&page.view, settings, &url);
             }
         }
         for page in self.pages.values() {
@@ -5118,17 +5251,29 @@ impl Web {
     pub(super) fn answer(&self, request: u64, answer: Answer) {
         let pending = self.common.asks.borrow_mut().pending.remove(&request);
         match pending {
-            Some((id, Pending::Download(args, deferral))) if answer == Answer::Allow => {
+            Some((id, Pending::Download(args, deferral, placed))) if answer == Answer::Allow => {
                 let line = self.pages.get(&id).map_or_else(|| Line::new(self.owner()), |page| page.line.clone());
                 let again = self.common.again.borrow_mut().remove(&id);
                 match again {
                     Some(again) => self.bring(id, args, deferral, Place::Before(again), &line),
+                    None if placed => {
+                        // SAFETY: Reads the event's own arguments, on this thread.
+                        let path = read(|out| unsafe { args.ResultFilePath(out) });
+                        self.bring(id, args, deferral, Place::Chosen(path), &line);
+                    }
                     None if line.policy(|set| set.downloads_ask) => ask_where(id, args, deferral, &line, &self.common),
                     None => self.bring(id, args, deferral, Place::Suggested, &line),
                 }
             }
             Some((_, pending)) => pending.answer(answer),
             None => {}
+        }
+    }
+
+    /// The engine asked where the file `request` is about goes: allowed, it goes there.
+    pub(super) fn has_its_place(&self, request: u64) {
+        if let Some((_, Pending::Download(.., placed))) = self.common.asks.borrow_mut().pending.get_mut(&request) {
+            *placed = true;
         }
     }
 
@@ -5173,6 +5318,7 @@ impl Web {
 
     /// Closes page `id` for good.
     pub(super) fn close(&mut self, id: u64) {
+        self.cast.take_if(|cast| cast.is_of(id));
         self.close_inspector(id);
         self.viewports.remove(&id);
         self.early.take_if(|early| early.id == id);
@@ -5186,7 +5332,7 @@ impl Web {
                 // SAFETY: Hides this thread's page; it stays until its files are in.
                 let _ = unsafe { page.controller.SetIsVisible(false) };
                 self.parked.borrow_mut().insert(id, page);
-            } else if self.front == Some(id) && page.visual.is_some() {
+            } else if self.shows(id) && page.visual.is_some() {
                 if let Some(before) = self.closing.replace(page) {
                     Self::release(before);
                 }
@@ -5194,10 +5340,20 @@ impl Web {
                 Self::release(page);
             }
         }
-        if self.front == Some(id) {
-            self.front = None;
-            self.pointer = Pointer::default();
+        self.is_seen_no_more(id);
+    }
+
+    /// Page `id` is no longer this window's to show.
+    fn is_seen_no_more(&mut self, id: u64) {
+        if !self.shows(id) {
+            return;
         }
+        if self.mouse_tab() == Some(id) {
+            self.pointer = Pointer::default();
+            self.on_beside = false;
+        }
+        self.front = self.front.filter(|&front| front != id);
+        self.beside = self.beside.filter(|&beside| beside != id);
     }
 
     fn release(page: Page) {
@@ -5211,6 +5367,7 @@ impl Web {
     /// Takes page `id` out of this window alive, for another's [`Web::take_in`]: its scripts, its
     /// film and what was typed in it go on. `None` when it has no page made.
     pub(super) fn hand_over(&mut self, id: u64) -> Option<Parcel> {
+        self.cast.take_if(|cast| cast.is_of(id));
         let inspector = self.pack_inspector(id);
         let viewport = self.viewports.remove(&id);
         let parked = !self.pages.contains_key(&id);
@@ -5220,10 +5377,7 @@ impl Web {
             let _ = self.go(&page.view, page.giver.as_ref(), start);
         }
         let lean = self.lean.borrow_mut().remove(&id);
-        if self.front == Some(id) {
-            self.front = None;
-            self.pointer = Pointer::default();
-        }
+        self.is_seen_no_more(id);
         if self.dragged_over == Some(id) {
             self.dragged_over = None;
         }
@@ -5287,7 +5441,7 @@ impl Web {
         self.run_extension_queue(&view);
         // It is never hidden on its way: a film would stop, a call would go black.
         if front {
-            self.front = Some(id);
+            (self.front, self.beside, self.on_beside) = (Some(id), None, false);
             // One on its way out does not take this one with it.
             self.covered = None;
             self.pointer = Pointer::default();
@@ -5319,7 +5473,7 @@ impl Web {
         for (request, path) in chosen {
             let asked = self.common.asks.borrow_mut().pending.remove(&request);
             // Gone with its tab meanwhile.
-            let Some((id, Pending::Download(args, deferral))) = asked else {
+            let Some((id, Pending::Download(args, deferral, _))) = asked else {
                 continue;
             };
             // SAFETY: The event's own arguments and deferral, on this thread.
@@ -5361,7 +5515,7 @@ impl Web {
         self.waiting.clear();
         self.held.clear();
         self.lose_inspectors();
-        self.front = None;
+        (self.front, self.beside) = (None, None);
     }
 
     /// Whether the page in front is at `(x, y)` and hears of drags (visual hosting only: a page in
@@ -5373,11 +5527,43 @@ impl Web {
             && self.at_point(x, y).and_then(|id| self.page(id)).is_some_and(|page| page.composition.is_some())
     }
 
-    /// The page at this point of the window, of the one in front and the inspector by it.
+    /// The page at this point of the window: the one in front, the one beside it, or the inspector by
+    /// either.
     fn at_point(&self, x: i32, y: i32) -> Option<u64> {
-        let front = self.front?;
-        let inspector = self.inspector_bounds().filter(|(_, b)| b.contains(x, y)).map(|(id, _)| id);
-        inspector.or_else(|| self.part_of(front).contains(x, y).then_some(front))
+        [self.front, self.beside].into_iter().flatten().find_map(|id| {
+            let inspector = self.inspector_of(id).filter(|(_, b)| b.contains(x, y)).map(|(ui, _)| ui);
+            inspector.or_else(|| self.part_of(id).contains(x, y).then_some(id))
+        })
+    }
+
+    /// The mouse is on page `id` from now on (a tab's, or an inspector): the one before hears that it
+    /// left.
+    fn mouse_goes_to(&mut self, id: u64) {
+        let before = self.under_pointer();
+        if before == Some(id) {
+            return;
+        }
+        if self.pointer.inside
+            && let Some(left) = before.and_then(|id| self.page(id)).and_then(|page| page.composition.as_ref())
+        {
+            // SAFETY: Hands this thread's page a mouse event.
+            let _ = unsafe {
+                left.SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND(0x02A3), COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0), 0, WvPoint { x: 0, y: 0 })
+            };
+        }
+        let tab = tab_of(id);
+        self.on_inspector = tab.is_some();
+        self.on_beside = self.front != Some(tab.unwrap_or(id));
+    }
+
+    /// Where a pair puts page `id`, when it is of one.
+    fn half_of(&self, id: u64) -> Option<Bounds> {
+        self.halves.iter().find(|(of, _)| *of == id).map(|&(_, half)| half)
+    }
+
+    /// Where page `id` goes with all that is beside it in there: its half, or all there is.
+    pub(super) fn room_of(&self, id: u64) -> Bounds {
+        self.half_of(id).unwrap_or(self.bounds)
     }
 
     /// Hands the page in front a step of a drag. Returns what letting go there would do, which the
@@ -5462,45 +5648,23 @@ impl Web {
             i32::from(((lparam >> 16) & 0xFFFF) as u16 as i16),
         );
         let wheel_msg = matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
-        let over = |o: Bounds| {
-            let (x, y) = if wheel_msg {
-                let mut pt = windows::Win32::Foundation::POINT { x: mx, y: my };
-                // SAFETY: Maps a screen point into this thread's window.
-                let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt) };
-                (pt.x, pt.y)
-            } else {
-                (mx, my)
-            };
-            o.contains(x, y)
-        };
-        let on_popup = self.overlay.is_some_and(over) || (self.on_overlay && self.pointer.captured);
-        // The Web Inspector's part is its own. The one a button is held on keeps the mouse.
-        let on_inspector = match self.inspector_bounds() {
-            Some(_) if self.pointer.captured => self.on_inspector,
-            Some((_, b)) if msg != WM_MOUSELEAVE && msg != WM_CAPTURECHANGED => over(b),
-            Some(_) => self.on_inspector,
-            None => false,
-        };
-        if on_inspector != self.on_inspector {
-            // The mouse went from one to the other: the one before hears that it left.
-            let before = if self.on_inspector { self.front.map(page_of) } else { self.front };
-            if self.pointer.inside
-                && let Some(left) = before.and_then(|id| self.page(id)).and_then(|page| page.composition.as_ref())
-            {
-                // SAFETY: Hands this thread's page a mouse event.
-                let _ = unsafe {
-                    left.SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND(WM_MOUSELEAVE as i32), COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0), 0, WvPoint { x: 0, y: 0 })
-                };
-            }
-            self.on_inspector = on_inspector;
-        }
-        let target = if on_popup && self.pages.contains_key(&OVERLAY) {
-            OVERLAY
-        } else if on_inspector {
-            page_of(self.front?)
+        let at = if wheel_msg {
+            let mut pt = windows::Win32::Foundation::POINT { x: mx, y: my };
+            // SAFETY: Maps a screen point into this thread's window.
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt) };
+            (pt.x, pt.y)
         } else {
-            self.front?
+            (mx, my)
         };
+        let on_popup = self.overlay.is_some_and(|o| o.contains(at.0, at.1)) || (self.on_overlay && self.pointer.captured);
+        // Each page's part is its own, and an inspector's. The one a button is held on keeps the mouse.
+        if !self.pointer.captured
+            && !matches!(msg, WM_MOUSELEAVE | WM_CAPTURECHANGED)
+            && let Some(now) = self.at_point(at.0, at.1)
+        {
+            self.mouse_goes_to(now);
+        }
+        let target = if on_popup && self.pages.contains_key(&OVERLAY) { OVERLAY } else { self.under_pointer()? };
         if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
             self.on_overlay = target == OVERLAY;
         }

@@ -1,10 +1,13 @@
 //! The site panel, opened from the lock in the Smart Search field: how the connection is, whether
-//! its pages open in the Reader, what the site may use (each permission's choice for this site, the
+//! its pages open in the Reader, ads are kept off them and their notices about cookies are closed,
+//! what the site may use (each permission's choice for this site, the
 //! ones the page asked for said so), its cookies and data, and a way to clear them.
 //!
 //! What goes together is on one card. A permission's symbol says at a glance how it stands: lit when
 //! the site may, red when it may not, plain while Sonari asks. Its choices are in a menu, as the
 //! page panel's zooms are.
+
+use std::time::Instant;
 
 use mako_ui::canvas::{Canvas, ClipRect};
 use mako_ui::color::with_alpha;
@@ -19,6 +22,7 @@ use shell_core::{GlassProfile, SonariStrings};
 use shell_ui::WebIcon;
 
 use super::menu_marks::PanelMarks;
+use super::web::Closed;
 
 /// The permissions always shown; the others when the page asked for them or on "show all".
 const MAIN: [PermissionKind; 4] = [
@@ -80,14 +84,52 @@ pub(super) struct SitePanel {
     /// Whether this site's pages open in the Reader by themselves; none in a private window, which
     /// leaves nothing said of a site.
     pub reads: Option<bool>,
-    /// That switch on its way from one side to the other.
-    pub flip: SwitchPhysics<()>,
+    /// Whether ads and trackers are kept off it; none where they are kept off no site.
+    pub blocks: Option<bool>,
+    /// Whether its notices about cookies are closed; none in a private window, and where none are.
+    pub notices: Option<bool>,
+    /// What became of the notice of the page there is.
+    pub closed: Option<Closed>,
+    /// The switch on its way from one side to the other.
+    pub flip: SwitchPhysics<Part>,
+}
+
+impl SitePanel {
+    /// How the switch `part` is; none when it is not there.
+    pub(super) fn switch(&self, part: Part) -> Option<bool> {
+        match part {
+            Part::Reader => self.reads,
+            Part::Block => self.blocks,
+            Part::Notices => self.notices,
+            _ => None,
+        }
+    }
+
+    pub(super) fn turn(&mut self, part: Part, on: bool) {
+        let now = match part {
+            Part::Reader => &mut self.reads,
+            Part::Block => &mut self.blocks,
+            Part::Notices => &mut self.notices,
+            _ => return,
+        };
+        *now = Some(on);
+    }
+
+    /// The switch that moves goes on, `now`. True when it is to be drawn again.
+    pub(super) fn step(&mut self, now: Instant) -> bool {
+        let on = self.flip.control.and_then(|part| self.switch(part));
+        self.flip.step(now, on)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     /// Whether its pages open in the Reader by themselves.
     Reader,
+    /// Whether ads and trackers are kept off it.
+    Block,
+    /// Whether its notices about cookies are closed.
+    Notices,
     /// What the site may do of one kind: its choices are in a menu.
     Choice(PermissionKind),
     /// All the permissions there are, or only the main ones again.
@@ -173,6 +215,29 @@ fn can_reset(settings: &SonariSettings, url: &str) -> bool {
     settings.site(url).is_some_and(|site| !site.apps.is_empty() || PermissionKind::ALL.iter().any(|kind| site.permission(*kind).is_some()))
 }
 
+/// The switches there are, in the order shown.
+const SWITCHES: [Part; 3] = [Part::Reader, Part::Block, Part::Notices];
+
+/// What a switch is called.
+fn switch_words(t: &SonariStrings, part: Part, set: &SonariSettings) -> &'static str {
+    match part {
+        Part::Reader => t.reader_auto,
+        Part::Notices => t.close_notices,
+        _ => match (set.block_trackers, set.block_ads) {
+            (true, true) => t.block_both,
+            (false, true) => t.block_ads,
+            _ => t.prevent_tracking,
+        },
+    }
+}
+
+fn closed_words(t: &SonariStrings, closed: Closed) -> &'static str {
+    match closed {
+        Closed::Refused => t.notice_refused,
+        Closed::Hidden => t.notice_hidden,
+    }
+}
+
 /// What the line of the cookies says under its name.
 fn data_words(t: &SonariStrings, panel: &SitePanel) -> String {
     match (panel.said, panel.cookies) {
@@ -247,13 +312,15 @@ pub(super) fn geometry(
     let choice = CHOICES.map(|c| wide(choice_label(t, c), FontFace::Regular, FONT)).into_iter().fold(0.0f32, f32::max) + (BEFORE + AFTER) * s;
     let names = PermissionKind::ALL.map(|kind| wide(kind_label(t, kind), FontFace::Regular, FONT)).into_iter().fold(0.0f32, f32::max);
     let name = names.max(wide(t.site_asked, FontFace::Regular, SMALL));
-    let reader = wide(t.reader_auto, FontFace::Regular, FONT) + (TRACK_WIDTH * SWITCH) * s;
+    let names_of = SWITCHES.map(|part| wide(switch_words(t, part, settings), FontFace::Regular, FONT)).into_iter().fold(0.0f32, f32::max);
+    let told_of = [Closed::Refused, Closed::Hidden].map(|closed| wide(closed_words(t, closed), FontFace::Regular, SMALL)).into_iter().fold(0.0f32, f32::max);
+    let switch = names_of.max(told_of) + (TRACK_WIDTH * SWITCH + 7.0) * s;
     let clear_w = wide(t.site_clear, FontFace::Regular, BUTTON_FONT) + 24.0 * s;
     let told = [t.site_cleared.to_string(), t.site_counting.to_string(), data_words(t, panel)].map(|words| wide(&words, FontFace::Regular, SMALL));
     let data = told.into_iter().fold(wide(t.site_data, FontFace::Regular, FONT), f32::max) + clear_w;
     let buttons = [t.site_reset, t.site_all_settings].map(|words| wide(words, FontFace::Regular, BUTTON_FONT) + 24.0 * s);
     let between = r(8.0);
-    let lines = (name + choice).max(reader).max(data) + (TEXT_X + 10.0 + INSIDE) * s;
+    let lines = (name + choice).max(switch).max(data) + (TEXT_X + 10.0 + INSIDE) * s;
     let w = (WIDTH * s).max(lines + pad * 2.0).max(buttons[0] + buttons[1] + between + pad * 2.0).ceil();
 
     let (left, top) = (r(SHADOW), (r(SHADOW) * 0.5).round());
@@ -267,11 +334,14 @@ pub(super) fn geometry(
     geom.title = at(words_x, y + r(0.0), w - pad - words_x, r(21.0));
     geom.connection = at(words_x, y + r(20.0), w - pad - words_x, r(17.0));
     y += icon + r(14.0);
-    if panel.reads.is_some() {
-        let line = at(pad, y, inner, r(ROW));
-        geom.cards.push(line);
-        geom.parts.push((Part::Reader, line));
-        y += line.height + r(12.0);
+    let switches: Vec<Part> = SWITCHES.into_iter().filter(|part| panel.switch(*part).is_some()).collect();
+    if !switches.is_empty() {
+        geom.cards.push(at(pad, y, inner, r(ROW) * switches.len() as f32));
+        for part in switches {
+            geom.parts.push((part, at(pad, y, inner, r(ROW))));
+            y += r(ROW);
+        }
+        y += r(12.0);
     }
     geom.section = at(pad + r(INSIDE), y, inner - r(INSIDE), r(16.0));
     y += r(16.0) + r(5.0);
@@ -392,19 +462,26 @@ pub(super) fn draw(
     };
 
     let last = geom.parts.iter().rposition(|(part, _)| matches!(part, Part::Choice(_) | Part::ShowAll));
+    let last_switch = geom.parts.iter().rposition(|(part, _)| SWITCHES.contains(part));
     for (n, &(part, rect)) in geom.parts.iter().enumerate() {
         let rect = up(rect);
         let (over, focused) = (panel.hover == Some(part), panel.focus == Some(part));
         match part {
-            Part::Reader => {
-                let on = panel.reads == Some(true);
-                tile(&mut list, symbols, rect, WebIcon::Reader, if on { Lit::On } else { Lit::Plain });
+            Part::Reader | Part::Block | Part::Notices => {
+                let on = panel.switch(part) == Some(true);
+                let icon = match part {
+                    Part::Reader => WebIcon::Reader,
+                    Part::Block => WebIcon::Shield,
+                    _ => WebIcon::Cookie,
+                };
+                tile(&mut list, symbols, rect, icon, if on { Lit::On } else { Lit::Plain });
                 let z = SWITCH * s;
                 let (wide, tall) = ((TRACK_WIDTH * z).round(), (TRACK_HEIGHT * z).round());
                 let track = RectF::new(rect.right() - r(INSIDE + 1.0) - wide, (rect.center_y() - tall * 0.5).round(), wide, tall);
-                name(&mut list, text, rect, track.x - 6.0 * s, t.reader_auto, None);
+                let closed = panel.closed.filter(|_| part == Part::Notices && on).map(|closed| (closed_words(t, closed), quiet));
+                name(&mut list, text, rect, track.x - 6.0 * s, switch_words(t, part, settings), closed);
                 let still = SwitchLook { position: if on { 1.0 } else { 0.0 }, hovered: over, ..Default::default() };
-                let look = panel.flip.motion().map_or(still, |m| SwitchLook { position: m.position, morph: m.morph, stretch: m.stretch, ..still });
+                let look = panel.flip.motion().filter(|_| panel.flip.control == Some(part)).map_or(still, |m| SwitchLook { position: m.position, morph: m.morph, stretch: m.stretch, ..still });
                 draw_switch(&mut list, track, look, *glass, palette, z);
                 if focused {
                     list.focus_ring(track, track.height * 0.5, ring, s);
@@ -453,7 +530,8 @@ pub(super) fn draw(
             }
             Part::Reset | Part::AllSettings => {}
         }
-        if matches!(part, Part::Choice(_)) && last != Some(n) {
+        let line_under = matches!(part, Part::Choice(_)) && last != Some(n) || SWITCHES.contains(&part) && last_switch != Some(n);
+        if line_under {
             let x = rect.x + r(TEXT_X);
             list.fill_rect(RectF::new(x, rect.bottom() - rule, rect.right() - x - r(INSIDE), rule), with_alpha(palette.primary, 0.08));
         }
@@ -503,6 +581,9 @@ mod tests {
             scroll: 0.0,
             said: None,
             reads: Some(false),
+            blocks: Some(true),
+            notices: Some(true),
+            closed: None,
             flip: Default::default(),
         }
     }
@@ -535,8 +616,11 @@ mod tests {
         // The shadow of the panel is not the panel.
         assert_eq!(g.part_at(g.layer.x + 2.0, g.layer.y + g.panel.center_y(), 0.0), None);
         // In a private window nothing is said of a site.
-        let private = lay(&SitePanel { reads: None, ..sample(false) }, &Default::default(), &[], ROOM, 1.0);
+        let private = lay(&SitePanel { reads: None, notices: None, ..sample(false) }, &Default::default(), &[], ROOM, 1.0);
         assert!(g.place(Part::Reader).is_some() && private.place(Part::Reader).is_none());
+        assert!(g.place(Part::Notices).is_some() && private.place(Part::Notices).is_none() && private.place(Part::Block).is_some());
+        let none = lay(&SitePanel { reads: None, blocks: None, notices: None, ..sample(false) }, &Default::default(), &[], ROOM, 1.0);
+        assert_eq!(none.cards.len(), g.cards.len() - 1, "a card with no switches is not there");
         assert!(private.panel.height < g.panel.height);
     }
 
@@ -562,6 +646,7 @@ mod tests {
             sample(true),
             SitePanel { said: Some(sonari_strings_in(Language::EnUs).site_cleared), cookies: Some(0), ..sample(false) },
             SitePanel { cookies: Some(31), ..sample(false) },
+            SitePanel { closed: Some(Closed::Hidden), ..sample(false) },
         ]
         .map(|panel| lay(&panel, &Default::default(), &[PermissionKind::Camera], ROOM, 1.0).panel.width);
         assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
@@ -577,6 +662,22 @@ mod tests {
         // With all of them asked for there is nothing more to show.
         let asked = lay(&sample(false), &Default::default(), &PermissionKind::ALL, ROOM, 1.0);
         assert!(asked.place(Part::ShowAll).is_none());
+    }
+
+    #[test]
+    fn one_switch_moves_at_a_time_and_comes_to_rest() {
+        let mut panel = sample(false);
+        panel.flip.begin(Part::Block, true);
+        panel.turn(Part::Block, false);
+        assert_eq!((panel.switch(Part::Block), panel.switch(Part::Notices)), (Some(false), Some(true)));
+        let start = Instant::now();
+        let mut steps = 0;
+        while panel.flip.is_moving() && steps < 400 {
+            steps += 1;
+            panel.step(start + std::time::Duration::from_millis(steps * 8));
+        }
+        assert!(steps > 2 && steps < 400, "it moved for {steps} frames");
+        assert_eq!(panel.switch(Part::Clear), None);
     }
 
     #[test]
@@ -636,7 +737,7 @@ mod tests {
         for (dark, s) in [(false, 1.0), (true, 1.0), (false, 2.0), (true, 2.0), (false, 1.5)] {
             let palette = super::super::glass_layer::inks(super::super::tokens(&shell_core::Appearance::default(), dark));
             let here = |expanded| SitePanel { url: "https://roblox.com/".into(), site: "roblox.com".into(), ..sample(expanded) };
-            let own = SitePanel { cookies: Some(31), reads: Some(true), hover: Some(Part::Choice(PermissionKind::Location)), ..here(false) };
+            let own = SitePanel { cookies: Some(31), reads: Some(true), closed: Some(Closed::Refused), hover: Some(Part::Choice(PermissionKind::Location)), ..here(false) };
             let all = SitePanel { secure: false, cookies: Some(1), focus: Some(Part::Choice(PermissionKind::Microphone)), ..here(true) };
             for (name, panel, set, asked, tall) in [
                 ("plain", &SitePanel { cookies: Some(31), ..here(false) }, &SonariSettings::default(), &[][..], 760.0),

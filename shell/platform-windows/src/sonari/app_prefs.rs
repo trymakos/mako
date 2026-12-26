@@ -208,9 +208,9 @@ impl SonariApp {
         }
     }
 
-    /// No keys are being chosen any longer.
+    /// No keys are being chosen any longer, of an app's nor of Sonari's.
     pub(super) fn stop_calls(&mut self) {
-        if self.about.app_keys != KeysAsk::No {
+        if self.about.keys_asked.take().is_some() || self.about.app_keys != KeysAsk::No {
             self.about.app_keys = KeysAsk::No;
             self.shared.common.apps.look_after();
             self.prefs_changed();
@@ -260,15 +260,15 @@ impl SonariApp {
         true
     }
 
-    /// The keys chosen for an app may be held with Alt alone, which Windows takes for a menu's: the
+    /// The keys being chosen may be held with Alt alone, which Windows takes for a menu's: the
     /// key, while they are being chosen, and `None` for the letter that comes after it, which would
     /// sound as a menu that is not there. Alt with F4, Space or Tab stays Windows'.
     pub(super) fn alt_call(&self, msg: u32, wparam: usize) -> Option<Option<u16>> {
         const F4: u16 = 0x73;
         let key = (wparam & 0xFFFF) as u16;
         match msg {
-            WM_SYSKEYDOWN if self.about.app_keys != KeysAsk::No && !matches!(key, F4 | vk::SPACE | vk::TAB) => Some(Some(key)),
-            WM_SYSCHAR if self.pane() == Pane::Apps && self.is_settings() && wparam != usize::from(b' ') => Some(None),
+            WM_SYSKEYDOWN if (self.about.app_keys != KeysAsk::No || self.about.keys_asked.is_some()) && !matches!(key, F4 | vk::SPACE | vk::TAB) => Some(Some(key)),
+            WM_SYSCHAR if (self.pane() == Pane::Apps || self.prefs_nav.place == Place::Keys) && self.is_settings() && wparam != usize::from(b' ') => Some(None),
             _ => None,
         }
     }

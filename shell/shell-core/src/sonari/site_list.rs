@@ -20,21 +20,27 @@ pub enum Topic {
     Profile,
     /// It may load ads and trackers.
     Trackers,
+    /// Its notices about cookies stay.
+    Notices,
     /// Its pages are never translated.
     Translation,
+    /// What was hidden in its pages.
+    Hidden,
     /// The apps it opens without asking.
     Apps,
     Permission(PermissionKind),
 }
 
 impl Topic {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::Reader,
         Self::Trackers,
+        Self::Notices,
         Self::AutoPlay,
         Self::Zoom,
         Self::Darken,
         Self::Translation,
+        Self::Hidden,
         Self::Permission(PermissionKind::Camera),
         Self::Permission(PermissionKind::Microphone),
         Self::Permission(PermissionKind::Screen),
@@ -62,7 +68,9 @@ impl Topic {
             Self::AutoPlay => "autoplay",
             Self::PopUps => "popups",
             Self::Trackers => "trackers",
+            Self::Notices => "cookienotices",
             Self::Translation => "translation",
+            Self::Hidden => "hiddenitems",
             Self::Profile => "openinprofile",
             Self::Apps => "handlers",
             Self::Permission(kind) => match kind {
@@ -97,7 +105,9 @@ impl SiteSettings {
             Topic::AutoPlay => self.auto_play.is_some(),
             Topic::PopUps => self.pop_ups.is_some(),
             Topic::Trackers => self.allow_trackers,
+            Topic::Notices => self.keep_notices,
             Topic::Translation => self.keep_language,
+            Topic::Hidden => !self.hidden.is_empty(),
             Topic::Profile => self.opens_in.is_some(),
             Topic::Apps => !self.apps.is_empty(),
             Topic::Permission(kind) => self.permission(kind).is_some(),
@@ -113,7 +123,9 @@ impl SiteSettings {
             Topic::AutoPlay => self.auto_play = None,
             Topic::PopUps => self.pop_ups = None,
             Topic::Trackers => self.allow_trackers = false,
+            Topic::Notices => self.keep_notices = false,
             Topic::Translation => self.keep_language = false,
+            Topic::Hidden => self.hidden.clear(),
             Topic::Profile => self.opens_in = None,
             Topic::Apps => self.apps.clear(),
             Topic::Permission(kind) => self.set_permission(kind, None),
@@ -172,7 +184,7 @@ pub fn visits_by_site(history: &[Visit]) -> HashMap<String, (u32, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sonari::settings::{AutoPlay, Permission, PopUps, SonariSettings};
+    use crate::sonari::settings::{AutoPlay, HiddenItem, Permission, PopUps, SonariSettings};
 
     /// A site with every kind of setting there is.
     fn full() -> SiteSettings {
@@ -183,9 +195,11 @@ mod tests {
             auto_play: Some(AutoPlay::AllowAll),
             pop_ups: Some(PopUps::Allow),
             allow_trackers: true,
+            keep_notices: true,
             keep_language: true,
             apps: vec!["mailto".into()],
             opens_in: Some("p1".into()),
+            hidden: vec![HiddenItem { css: "#ad".into(), ..HiddenItem::default() }],
             ..SiteSettings::default()
         };
         for kind in PermissionKind::ALL {

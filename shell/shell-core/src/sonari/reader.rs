@@ -1,6 +1,8 @@
 //! Sonari's Reader: its papers, its letters and its own zoom, with the values Safari 26 has them
 //! at. The page's side is `reader.js`, which dresses the article as [`ReaderSettings::look`] says.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// The paper an article is read on.
@@ -152,6 +154,32 @@ impl Default for ReaderSettings {
     }
 }
 
+/// How fast a page can be read out loud, in hundredths of the voice's own.
+pub const LISTEN_SPEEDS: [u16; 7] = [50, 75, 100, 125, 150, 175, 200];
+
+/// How pages are read out loud.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Listen {
+    /// One of [`LISTEN_SPEEDS`].
+    pub speed: u16,
+    /// The voice chosen for each language, by the first part of its name.
+    pub voices: BTreeMap<String, String>,
+}
+
+impl Default for Listen {
+    fn default() -> Self {
+        Self { speed: 100, voices: BTreeMap::new() }
+    }
+}
+
+impl Listen {
+    pub fn sanitize(&mut self) {
+        self.speed = LISTEN_SPEEDS.into_iter().min_by_key(|speed| speed.abs_diff(self.speed)).unwrap_or(100);
+        self.voices.retain(|tongue, voice| !tongue.is_empty() && !voice.is_empty());
+    }
+}
+
 /// Where the Reader shows: what it needs to know besides how the person reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReaderPlace {
@@ -216,6 +244,16 @@ mod tests {
     use super::*;
 
     const PLACE: ReaderPlace = ReaderPlace { window: 768.0, page_zoom: 1.0, still: false };
+
+    #[test]
+    fn a_speed_that_is_none_goes_to_the_nearest() {
+        let mut listen: Listen = serde_json::from_str(r#"{"speed":140,"voices":{"pt":"daniel","en":""}}"#).unwrap();
+        listen.sanitize();
+        assert_eq!((listen.speed, listen.voices.len()), (150, 1));
+        let back: Listen = serde_json::from_str(&serde_json::to_string(&listen).unwrap()).unwrap();
+        assert_eq!(back, listen);
+        assert_eq!(serde_json::from_str::<Listen>("{}").unwrap(), Listen::default());
+    }
 
     #[test]
     fn the_zoom_walks_its_steps_and_stops_at_the_ends() {

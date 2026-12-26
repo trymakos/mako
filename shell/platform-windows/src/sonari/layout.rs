@@ -222,6 +222,8 @@ pub(super) struct Layout {
     pub chrome: RectF,
     /// Where the page goes.
     pub page: RectF,
+    /// The window has two pages side by side, `page` being the one in front.
+    pub cut: Option<super::halves::Cut>,
     /// The window is of an app: this is over its page, and nothing of the toolbar but what it shares.
     pub app: Option<super::app_bar::AppBar>,
 }
@@ -487,6 +489,7 @@ impl Layout {
             sidebar,
             chrome,
             page,
+            cut: None,
             app: None,
         };
         if layout.compact_row.is_some() {
@@ -663,16 +666,6 @@ impl Layout {
         }
         let before = self.drops.iter().find(|d| x < d.rect.center_x()).map_or(usize::MAX, |d| d.index);
         Some(DropTarget::Before(before))
-    }
-
-    /// The physical pixels the page covers.
-    pub(super) fn page_bounds(&self) -> super::web::Bounds {
-        super::web::Bounds {
-            x: self.page.x as i32,
-            y: self.page.y as i32,
-            width: self.page.width as i32,
-            height: self.page.height as i32,
-        }
     }
 }
 

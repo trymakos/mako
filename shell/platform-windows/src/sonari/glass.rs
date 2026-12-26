@@ -131,9 +131,7 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, glass: Gla
     body.rim_light_intensity = 0.0;
     glass_panel(canvas, rect, radius, s, body, look.tint);
     // After the body, which would otherwise blur it in along its edge.
-    if look.shadow >> 24 != 0 {
-        canvas.draw_rounded_shadow(rect, radius, SHADOW_SPREAD * s, SHADOW_DROP * s, look.shadow);
-    }
+    shadow(canvas, rect, radius, look.shadow, s);
     edges(canvas, rect, radius, &look, s);
 }
 
@@ -157,6 +155,35 @@ pub(super) fn capsule(canvas: &mut Canvas<'_>, rect: RectF, glass: GlassProfile,
         let row = y as usize * canvas.width;
         let own = canvas.pixels[row + from as usize];
         canvas.pixels[row + from as usize + 1..row + to as usize].fill(own);
+    }
+}
+
+/// The shadow of the glass over `rect`, which is there already: only around it, as what falls lower
+/// than the glass would else lie on it, in a strip along its top.
+fn shadow(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, colour: u32, s: f32) {
+    let much = (colour >> 24) as f32 / 255.0;
+    if much <= 0.0 {
+        return;
+    }
+    let (spread, drop) = (SHADOW_SPREAD * s, SHADOW_DROP * s);
+    let low = RectF::new(rect.x, rect.y + drop, rect.width, rect.height);
+    let reach = RectF::new(low.x - spread, low.y - spread, low.width + spread * 2.0, low.height + spread * 2.0);
+    let bounds = ClipRect::from_rect_f(reach).intersect(canvas.clip);
+    for y in bounds.y0..bounds.y1 {
+        let row = y as usize * canvas.width;
+        for x in bounds.x0..bounds.x1 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let outside = (rounded_rect_sdf(px, py, rect, radius).0 + 0.5).clamp(0.0, 1.0);
+            if outside <= 0.0 {
+                continue;
+            }
+            let away = rounded_rect_sdf(px, py, low, radius).0.max(0.0) / spread;
+            let a = (1.0 - away).max(0.0).powi(2) * much * outside;
+            if a > 1e-3 {
+                let index = row + x as usize;
+                canvas.pixels[index] = blend_premul_over(canvas.pixels[index], straight_to_premul(with_alpha(colour | 0xFF00_0000, a)));
+            }
+        }
     }
 }
 
@@ -420,6 +447,22 @@ impl Fitted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It falls lower than the glass is: on the glass itself it would be a strip along the top.
+    #[test]
+    fn the_shadow_of_a_capsule_lies_around_it_and_never_on_it() {
+        for s in [1.0f32, 1.5, 2.0] {
+            let (w, h) = ((160.0 * s) as usize, (64.0 * s) as usize);
+            let rect = RectF::new(20.0 * s, 12.0 * s, 120.0 * s, ITEM * s);
+            let mut pixels = vec![0xFFFF_FFFFu32; w * h];
+            shadow(&mut Canvas::new(&mut pixels, w, h), rect, rect.height * 0.5, 0x4000_0000, s);
+            let at = |y: f32| pixels[y as usize * w + w / 2] & 0xFF;
+            for y in rect.y as usize + 1..rect.bottom() as usize - 1 {
+                assert_eq!(at(y as f32), 0xFF, "row {y} at {s}");
+            }
+            assert!(at(rect.bottom() + 1.0) < at(rect.y - 2.0), "it is darker under it, at {s}");
+        }
+    }
 
     /// What a capsule's glass costs with its middle drawn once is only worth it if nobody can tell.
     #[test]

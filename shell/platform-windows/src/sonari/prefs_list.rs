@@ -54,6 +54,8 @@ pub(super) enum Mark {
     /// An extension's, by its key, faded when it is off.
     Extension(String, bool),
     Glyph(char),
+    /// None: the words begin at the line's edge.
+    Nothing,
 }
 
 /// What Return, and a click on its words, do with a line.
@@ -72,6 +74,8 @@ pub(super) struct Entry {
     pub mark: Mark,
     pub title: String,
     pub detail: String,
+    /// What it is found by besides them.
+    pub words: String,
     /// Its control, when it has one that is used in place.
     pub control: Option<Control>,
     pub opens: Opens,
@@ -95,6 +99,7 @@ impl Entry {
             mark,
             title: title.into(),
             detail: String::new(),
+            words: String::new(),
             control: None,
             opens: Opens::Nothing,
             part: 0,
@@ -238,7 +243,7 @@ impl List {
             .enumerate()
             .filter(|(_, entry)| self.show.takes(entry))
             .filter(|(_, entry)| {
-                let hay = format!("{} {}", entry.title, entry.detail).to_lowercase();
+                let hay = format!("{} {} {}", entry.title, entry.detail, entry.words).to_lowercase();
                 words.iter().all(|word| hay.contains(word.as_str()))
             })
             .map(|(n, entry)| (n, entry.title.to_lowercase()))
@@ -935,8 +940,9 @@ impl Scene {
         let hovered = on(view.hovered);
         let chosen = state.chosen.contains(&entry.id);
         let icon = g.icon(rect);
+        let start = if entry.mark == Mark::Nothing { icon.x } else { icon.right() + 12.0 * s };
         if joined {
-            let x = icon.right() + 12.0 * s;
+            let x = start;
             canvas.fill_rect(RectF::new(x, rect.y, rect.right() - 14.0 * s - x, s.round().max(1.0)), palette.separator);
         }
         let inset = RectF::new(rect.x + 4.0 * s, rect.y + 3.0 * s, rect.width - 8.0 * s, rect.height - 6.0 * s);
@@ -964,7 +970,7 @@ impl Scene {
         self.draw_mark(canvas, &entry.mark, icon, view, palette, s);
         let control = g.controls.iter().find(|(key, _, _)| *key == Key::Line(n)).map(|(_, _, control)| *control);
         let end = control.map_or(rect.right() - 14.0 * s - after_control(entry, view.list.crosses(), s), |c| c.x);
-        let x = icon.right() + 12.0 * s;
+        let x = start;
         let words = |y: f32, h: f32| RectF::new(x, rect.y + y * s, (end - 12.0 * s - x).max(4.0), h * s);
         let (size, small) = ((Typography::BODY * s).round(), (Typography::FOOTNOTE * s).round());
         let ink = with_alpha(palette.primary, faded);
@@ -994,6 +1000,7 @@ impl Scene {
 
     pub(super) fn draw_mark(&mut self, canvas: &mut Canvas<'_>, mark: &Mark, rect: RectF, view: &ListView<'_>, palette: &Palette, s: f32) {
         match mark {
+            Mark::Nothing => {}
             Mark::Site(site) => self.draw_site_mark(canvas, site, rect, view.sites),
             Mark::Extension(key, on) => self.draw_extension_mark(canvas, key, *on, rect, view.extensions, palette, s),
             Mark::Glyph(glyph) => {

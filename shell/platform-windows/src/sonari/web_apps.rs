@@ -572,6 +572,12 @@ impl SonariApp {
             | Command::FindPrevious
             | Command::Print
             | Command::SaveAs
+            | Command::PageImage
+            | Command::PagePdf
+            | Command::TakePage
+            | Command::Listen
+            | Command::Translate
+            | Command::HideItems
             | Command::Settings
             | Command::WebInspector
             | Command::Responsive => return false,

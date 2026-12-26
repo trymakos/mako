@@ -57,6 +57,11 @@ pub(crate) mod glass_layer;
 mod group_marks;
 mod group_side;
 mod guard;
+mod halves;
+mod hide_items;
+mod hide_ui;
+mod listen_bar;
+mod listen_ui;
 mod history_page;
 mod mako_look;
 mod marks;
@@ -123,9 +128,11 @@ mod privacy_ui;
 mod put_away;
 pub(crate) mod reader_marks;
 mod reader_ui;
+mod voice;
 mod responsive;
 mod scene;
 mod sheets;
+mod shortcuts;
 mod site_data;
 mod signin;
 mod space;
@@ -146,6 +153,7 @@ mod tab_card;
 mod tab_compact;
 mod tab_groups;
 mod tab_weight;
+mod taskbar_tasks;
 mod tells;
 mod together;
 mod toolbar_marks;
@@ -153,6 +161,8 @@ mod toolbar_marks;
 mod toolbar_tests;
 mod tooltip;
 mod transitions;
+mod under_bar;
+mod under_ui;
 mod translate_card;
 mod translate_card_ui;
 mod translate_packs;
@@ -164,6 +174,7 @@ mod web;
 mod web_apps;
 mod welcome;
 mod welcome_ui;
+mod whole_page;
 mod widgets;
 mod win_buttons;
 mod work;
@@ -225,6 +236,7 @@ use self::prefs::{Pane, PrefHit};
 use self::prefs_form::PrefsGeom;
 use self::profile_work::own_file;
 use self::scene::{Scene, View};
+use self::shortcuts::command_for;
 use self::downloads_view::DownloadHit;
 use self::glass_layer::{GlassLayer, Rank};
 use self::suggestions::{Fetcher, Line, ListGeom};
@@ -507,6 +519,8 @@ enum Command {
     ReloadAnew,
     /// Shows the page in the Reader, or goes back to it.
     Reader,
+    /// The page read out loud, held, or read on.
+    Listen,
     Stop,
     Back,
     Forward,
@@ -516,6 +530,11 @@ enum Command {
     ActualSize,
     Print,
     SaveAs,
+    /// The whole of the page in a file, down to its end.
+    PageImage,
+    PagePdf,
+    /// Whichever of the two its keys are for.
+    TakePage,
     Settings,
     AddFavorite,
     AddReadingList,
@@ -536,6 +555,12 @@ enum Command {
     /// A recording of its Timelines, begun or ended.
     RecordTimeline,
     PageSource,
+    /// The page in the language read in, or as it was; and hiding what is in the way in it.
+    Translate,
+    HideItems,
+    /// Two pages side by side, or one again; and the other of the two.
+    Split,
+    OtherHalf,
     /// The page as on another screen, or as on this one again.
     Responsive,
     ShowDownloads,
@@ -550,6 +575,7 @@ const VK_D: u16 = b'D' as u16;
 const VK_F: u16 = b'F' as u16;
 const VK_G: u16 = b'G' as u16;
 const VK_H: u16 = b'H' as u16;
+const VK_A: u16 = b'A' as u16;
 const VK_I: u16 = b'I' as u16;
 const VK_J: u16 = b'J' as u16;
 const VK_L: u16 = b'L' as u16;
@@ -575,8 +601,9 @@ const VK_OEM_2: u16 = 0xBF;
 /// `\` on US layouts.
 const VK_OEM_5: u16 = 0xDC;
 
-/// Safari's keys, with Ctrl for Command, as Windows browsers have them.
-fn command_for(key: u16, mods: WinModifiers) -> Option<Command> {
+/// Safari's keys, with Ctrl for Command, as Windows browsers have them. The user may have chosen
+/// others: [`command_for`] knows.
+fn usual_command(key: u16, mods: WinModifiers) -> Option<Command> {
     let ctrl = mods.ctrl && !mods.alt;
     let alt = mods.alt && !mods.ctrl;
     let shift = mods.shift;
@@ -586,6 +613,8 @@ fn command_for(key: u16, mods: WinModifiers) -> Option<Command> {
         VK_F6 if !mods.ctrl && !mods.alt => Command::FocusAddress,
         // Chrome's own on Windows, Safari's being Command and Control's.
         VK_N if alt && shift => Command::NewGroup,
+        VK_S if alt && shift => Command::Split,
+        VK_A if alt && shift => Command::OtherHalf,
         VK_W if alt && shift => Command::DeleteGroup,
         VK_X if alt && shift => Command::NextGroup,
         VK_Z if alt && shift => Command::PreviousGroup,
@@ -606,6 +635,8 @@ fn command_for(key: u16, mods: WinModifiers) -> Option<Command> {
         vk::F5 if !mods.alt => Command::Reload,
         VK_R if ctrl && !shift => Command::Reload,
         VK_R if ctrl && shift => Command::Reader,
+        // Edge's own.
+        VK_U if ctrl && shift => Command::Listen,
         VK_OEM_PERIOD if ctrl => Command::Stop,
         vk::LEFT if alt => Command::Back,
         vk::RIGHT if alt => Command::Forward,
@@ -625,6 +656,7 @@ fn command_for(key: u16, mods: WinModifiers) -> Option<Command> {
         VK_G if ctrl && !shift => Command::FindNext,
         VK_G if ctrl && shift => Command::FindPrevious,
         VK_S if ctrl && !shift => Command::SaveAs,
+        VK_S if ctrl => Command::TakePage,
         VK_OEM_COMMA if ctrl => Command::Settings,
         VK_D if ctrl && shift => Command::AddReadingList,
         VK_D if ctrl => Command::AddFavorite,
@@ -662,18 +694,22 @@ fn claims(key: u16, mods: WinModifiers) -> bool {
     if matches!(command, Some(Command::DeleteGroup | Command::NextGroup | Command::PreviousGroup)) {
         return tab_groups::any();
     }
-    leaves_full_screen(key, mods) || !matches!(
-        command,
-        None | Some(
-            Command::ZoomIn
-                | Command::ZoomOut
-                | Command::ActualSize
-                | Command::Print
-                | Command::Reader
-                | Command::Stop
-                | Command::PageSource
-        )
-    )
+    // With keys the user chose for it, the engine knows nothing of any of them.
+    let engines = !shortcuts::is_chosen(key, mods)
+        && matches!(
+            command,
+            Some(
+                Command::ZoomIn
+                    | Command::ZoomOut
+                    | Command::ActualSize
+                    | Command::Print
+                    | Command::Reader
+                    | Command::Listen
+                    | Command::Stop
+                    | Command::PageSource
+            )
+        );
+    leaves_full_screen(key, mods) || command.is_some() && !engines
 }
 
 /// The keys Sonari keeps while the Web Inspector has the keyboard: those about tabs and windows. The
@@ -681,7 +717,7 @@ fn claims(key: u16, mods: WinModifiers) -> bool {
 /// tabs to the next.
 fn inspector_claims(key: u16, mods: WinModifiers) -> bool {
     match command_for(key, mods) {
-        Some(Command::NextTab | Command::PreviousTab) => matches!(key, vk::PAGE_DOWN | vk::PAGE_UP),
+        Some(Command::NextTab | Command::PreviousTab) => matches!(key, vk::PAGE_DOWN | vk::PAGE_UP) || shortcuts::is_chosen(key, mods),
         Some(
             Command::NewTab
             | Command::NewWindow
@@ -1104,6 +1140,10 @@ struct SonariApp {
     card_dirty: bool,
     /// The tab whose page was in front last (its picture is taken as it goes to the back).
     last_shown: Option<u64>,
+    /// The tabs side by side, and the tab with a page of Sonari's own that was drawn in front last, and
+    /// where.
+    halves: halves::Halves,
+    front_drawn: Option<(u64, RectF)>,
     /// Tabs with no page in the engine: restored and not looked at yet, or put to sleep by
     /// Memory Saver. Each gets its page again when it comes to the front.
     asleep: std::collections::HashSet<u64>,
@@ -1143,6 +1183,19 @@ struct SonariApp {
     find_geom: Option<find::Geom>,
     find_layer: Option<GlassLayer>,
     find_pixels: Vec<u32>,
+    /// What is being hidden in the page in front, and where the bar's parts are.
+    hiding: Option<hide_items::HideBar>,
+    hide_geom: Option<hide_items::Geom>,
+    /// The page being read out loud, and where the bar's parts are.
+    listening: Option<listen_ui::Listening>,
+    /// What is seen of the page under the toolbar.
+    under: under_ui::Under,
+    listen_geom: Option<listen_bar::Geom>,
+    /// The page being saved whole, and the picture that is over it meanwhile.
+    taking: Option<whole_page::Taking>,
+    /// Whether the last one taken is on the clipboard, once it is known.
+    copied: dialogs::Reply<bool>,
+    cover: whole_page::Cover,
     /// The keyboard is in the search field.
     find_focused: bool,
     responsive: responsive::Responsive,
@@ -1189,8 +1242,9 @@ struct SonariApp {
     sheets: VecDeque<dialog::Sheet>,
     /// Where the parts of the sheet on screen are.
     sheet_geom: Option<dialog::Geom>,
-    pending_folder: bool,
-    folder_chosen: dialogs::Reply<Option<String>>,
+    /// A folder is to be asked for, for this setting; and the one chosen.
+    pending_folder: Option<prefs::Key>,
+    folder_chosen: dialogs::Reply<(prefs::Key, Option<String>)>,
     /// The other browsers found on this PC, in the order Settings lists them.
     browsers: Vec<import::Found>,
     importer: import::Importer,
@@ -1271,8 +1325,8 @@ struct SonariApp {
     senders: HashMap<u64, may_download::Sender>,
     /// What the page's menu on screen saves, by the engine's number for the command.
     savable: Vec<(i32, String)>,
-    /// The file chosen to be saved from a page, by its tab: it is not asked about.
-    saving: Option<(u64, String)>,
+    /// The file chosen to be saved from a page: it is not asked about.
+    saving: Option<may_download::Saving>,
     /// The tabs a page opened for a file alone.
     empty_tabs: HashSet<u64>,
     /// The sites let download in this private window, which leaves nothing said of them.
@@ -1318,7 +1372,12 @@ impl SonariApp {
         if self.overview {
             return Surface::Overview;
         }
-        match self.tabs.active().and_then(|t| own_page(&t.url)) {
+        self.tabs.active_id().map_or(Surface::Web, |id| self.surface_of(id))
+    }
+
+    /// What tab `id` shows where its page goes.
+    fn surface_of(&self, id: u64) -> Surface {
+        match self.tabs.get(id).and_then(|t| own_page(&t.url)) {
             Some(OwnPage::NewTab) if self.private => Surface::Private,
             Some(OwnPage::NewTab) => Surface::Start,
             // A tab kept from when the settings had one: a Start Page as soon as it is shown.
@@ -1327,7 +1386,7 @@ impl SonariApp {
             Some(OwnPage::Downloads) => Surface::Downloads,
             Some(OwnPage::History) => Surface::History,
             Some(OwnPage::Favorites(_)) => Surface::Favorites,
-            None if self.tabs.active_id().is_some_and(|id| self.errors.contains_key(&id)) => Surface::Error,
+            None if self.errors.contains_key(&id) => Surface::Error,
             None => Surface::Web,
         }
     }
@@ -1343,7 +1402,7 @@ impl SonariApp {
             Some(failed) => self.errors.insert(id, failed.clone()) != Some(failed),
             None => self.errors.remove(&id).is_some(),
         };
-        if changed && self.tabs.active_id() == Some(id) {
+        if changed && (self.tabs.active_id() == Some(id) || self.beside_tab() == Some(id)) {
             self.sync_front();
             self.damage.mark(Damage::Full);
         }
@@ -1400,6 +1459,7 @@ impl SonariApp {
     }
 
     fn relayout(&mut self) {
+        self.keep_pairs();
         self.measure_start_name();
         self.drop_list = shell_core::sonari::drops::drops(self.tabs.all());
         let size = (Typography::FOOTNOTE * self.scale).round();
@@ -1413,10 +1473,10 @@ impl SonariApp {
             })
             .collect();
         let animate = std::mem::take(&mut self.animate_next) && !self.reduced_motion() && self.layout.scale > 0.0;
-        let before = self.layout.page;
+        let before = self.layout.whole();
         let target = self.layout_input(None).settled();
         self.transitions.aim(target, animate);
-        let end = self.computed(None).page;
+        let end = self.computed(None).whole();
         self.lay_out(animate);
         self.hold = self.transitions.moving().then(|| {
             let (w, h) = self.hold.unwrap_or((0, 0));
@@ -1470,10 +1530,15 @@ impl SonariApp {
 
     /// Where everything is, for this kind of window.
     fn computed(&self, slide: Option<transitions::Slide>) -> Layout {
-        match &self.web_app {
+        let mut layout = match &self.web_app {
             Some(here) => Layout::of_app(self.layout_input(None), here.app.hides_bar),
             None => Layout::compute_with(self.layout_input(slide), self.beside()),
+        };
+        if let Some((pair, right)) = self.pair_shown() {
+            let other = self.beside_tab().and_then(|id| self.tabs.index_of(id)).unwrap_or_default();
+            layout.divide(pair.share, right, other, self.hold);
         }
+        layout
     }
 
     /// Lays the chrome out where the sliding parts are now, the tabs gliding there.
@@ -1522,12 +1587,18 @@ impl SonariApp {
 
     /// Puts the engine's pages where the page goes now.
     fn place_page(&mut self) {
-        let mut bounds = self.layout.page_bounds();
+        // Held at another size from now on, or no longer: each half goes by it.
+        if let (Some(cut), Some((pair, _))) = (self.layout.cut, self.pair_shown()) {
+            self.layout.page = cut.whole;
+            self.layout.divide(pair.share, cut.front_right, cut.other, self.hold);
+        }
+        let mut bounds = halves::as_bounds(self.layout.whole());
         if let Some((width, height)) = self.hold {
             bounds.width = width;
             bounds.height = height;
         }
-        self.web.set_bounds(bounds, self.scale, !self.minimized && !self.is_unseen(), self.hold.is_some());
+        let halves = self.half_bounds(bounds);
+        self.web.set_bounds(bounds, halves, self.scale, !self.minimized && !self.is_unseen(), self.hold.is_some());
         self.forms.dirty = true;
         self.identity.dirty = true;
     }
@@ -1558,21 +1629,22 @@ impl SonariApp {
         let front = (self.surface() == Surface::Web)
             .then(|| self.tabs.active_id())
             .flatten();
-        if let Some(id) = front {
+        let beside = self.beside_page();
+        for id in [front, beside].into_iter().flatten() {
             self.wake_tab(id);
         }
         // The page going to the back leaves its picture, for its drop's card.
         if self.last_shown != front {
-            if let Some(gone) = self.last_shown {
+            if let Some(gone) = self.last_shown.filter(|&gone| beside != Some(gone)) {
                 self.card_picture(gone);
             }
             self.last_shown = front;
         }
         // One of Sonari's own pages is drawn first: `leave_page` takes the engine's away after it.
-        if front.is_some() || !self.web.shows_page() {
+        if front.is_some() || !self.web.loses_a_page(beside) {
             self.leaving = Leaving::No;
             self.keyboard_due = false;
-            self.web.bring_to_front(front);
+            self.web.bring_to_front(front, beside);
         } else if self.leaving == Leaving::No {
             self.leaving = Leaving::Asked;
         }
@@ -1861,6 +1933,7 @@ impl SonariApp {
             stacked: self.stacked(id),
             can_leave: grouped || self.is_behind(id) || self.tabs.len() > 1,
             can_merge: self.shared.several(&self.kin()),
+            halves: self.halves_for(id),
             places: self.places_for(id),
             film: None,
         }
@@ -2304,7 +2377,18 @@ impl SonariApp {
         self.take_sheet_focus(window);
     }
 
+    /// Opens `url` in a new tab, after all the others.
     fn open_tab(&mut self, window: &mut MakoAppWindow, url: &str, activate: bool) -> u64 {
+        self.open_tab_from(window, None, url, activate)
+    }
+
+    /// Opens `url`, which came of the page in front (a link of it, the middle button), in a new tab
+    /// beside its own.
+    fn open_linked(&mut self, window: &mut MakoAppWindow, url: &str, activate: bool) -> u64 {
+        self.open_tab_from(window, self.tabs.active_id(), url, activate)
+    }
+
+    fn open_tab_from(&mut self, window: &mut MakoAppWindow, from: Option<u64>, url: &str, activate: bool) -> u64 {
         let url = match self.opens_elsewhere(window, url) || self.app_sends_away(url) {
             false => url,
             true => match self.tabs.active_id() {
@@ -2313,7 +2397,10 @@ impl SonariApp {
             },
         };
         self.animate_next = true;
-        let id = self.tabs.open(url, activate);
+        let id = match from {
+            Some(from) => self.tabs.open_from(from, url, activate),
+            None => self.tabs.open(url, activate),
+        };
         self.name_own_page(id, None);
         if !is_own_page(url) {
             self.senders.insert(id, may_download::Sender::Person(url.to_string()));
@@ -2372,10 +2459,12 @@ impl SonariApp {
             // Its picture is over it before the page goes.
             crate::win_anim::opening::request_close_cover(window.hwnd());
         }
+        let next = self.stays_seen(&[id]);
         self.forget_tab(id);
         if !self.tabs.close(id) {
             return;
         }
+        self.bring_seen(next);
         if self.tabs.is_empty() {
             // The last tab takes the window with it, as in Safari.
             self.leave(window);
@@ -2398,10 +2487,12 @@ impl SonariApp {
             self.persist(window);
             return;
         }
+        let next = self.stays_seen(&ids);
         for id in ids {
             self.forget_tab(id);
             self.tabs.close(id);
         }
+        self.bring_seen(next);
         self.animate_next = true;
         self.relayout();
         self.show_active(window);
@@ -2873,7 +2964,7 @@ impl SonariApp {
         self.library_dirty = true;
         if new_tab {
             let forward = self.settings().new_tab_comes_forward;
-            self.open_tab(window, url, forward);
+            self.open_linked(window, url, forward);
         } else if let Some(id) = self.tabs.active_id() {
             self.navigate(window, id, url);
             self.focus_page(window);
@@ -2951,7 +3042,7 @@ impl SonariApp {
         let set = self.settings();
         let engine = set.chosen_custom().map_or_else(|| set.search_engine.name().to_string(), |c| c.name.clone());
         let history = self.tabs.get(tab).map_or((false, false), |t| (t.can_back, t.can_forward));
-        let target = &web::MenuTarget { translate: self.translate_state(), ..target.clone() };
+        let target = &web::MenuTarget { translate: self.translate_state(), hides: self.hides(), capture: self.settings().captures.keys, halves: !self.is_app(), ..target.clone() };
         let builder = menus::page_context_menu(self.strings(), target, items, &engine, set.show_develop, history);
         if builder.entries.is_empty() {
             return self.web.answer(request, dialog::Answer::Cancel);
@@ -3003,9 +3094,12 @@ impl SonariApp {
         for layer in self.layers() {
             layer.renew(ctx.clone());
         }
+        self.under.draw_again();
         self.privacy.draw_again();
         self.welcome.draw_again();
         self.draw_layers_again();
+        // It was of the device that is gone.
+        self.cover = None;
         self.damage.mark(Damage::Full);
     }
 
@@ -3121,6 +3215,7 @@ impl SonariApp {
     fn take_up_settings(&mut self) {
         self.animate_next = true;
         night::set(self.prefs.settings.deeper_dark);
+        shortcuts::set(&self.prefs.settings.keys);
         if self.editing.is_some() {
             // Its panel tells two of them.
             self.mark_editing();
@@ -3236,6 +3331,7 @@ impl SonariApp {
         self.look_below(window, x, y);
         self.pull(drag.index);
         self.look_at_side(x, y);
+        self.look_at_halves();
         if let (Some(held), Some(rect)) = (self.held_x(), self.tab_rest.get(drag.index).copied()) {
             let slot = if self.on_bar() {
                 tab_bar::slot_under(&self.tab_rest, drag.index, self.tabs.pinned_count(), x)
@@ -3272,6 +3368,7 @@ impl SonariApp {
         };
         let over = self.over;
         let onto = self.groups.onto;
+        let half = self.side_held(drag);
         self.hide_ghost();
         let ids = self.held_tabs(drag);
         let Some(&id) = ids.first() else {
@@ -3279,6 +3376,10 @@ impl SonariApp {
         };
         if let Some(onto) = onto {
             self.land_on_side(window, &ids, onto);
+            return;
+        }
+        if let Some(right) = half {
+            self.land_in_half(window, id, right);
             return;
         }
         if torn.0 {
@@ -3311,6 +3412,7 @@ impl SonariApp {
         let Some(drag) = self.drag.take() else {
             return false;
         };
+        self.forget_half();
         if drag.index != drag.home {
             self.tabs.move_tab(drag.index, drag.home);
         }
@@ -3362,9 +3464,9 @@ impl SonariApp {
         together::under_pointer(at, size, area, scale)
     }
 
-    /// What a page opens (the page at `from`) is a tab here.
+    /// What a page opens (the page at `from`) is a tab here, beside its own.
     fn take_popup(&mut self, popup: web::Popup, from: String, front: bool) {
-        let id = self.tabs.open(&popup.url, front);
+        let id = self.tabs.open_from(popup.tab, &popup.url, front);
         self.start_popup(id, popup, from);
     }
 
@@ -3686,6 +3788,7 @@ impl SonariApp {
                     self.run(window, Command::Reload);
                 }
             }
+            Command::Listen => self.listen(),
             Command::Reader => {
                 if !self.toggle_reader() {
                     self.run(window, Command::ReloadAnew);
@@ -3741,10 +3844,13 @@ impl SonariApp {
             }
             Command::SaveAs => {
                 if let Some(id) = active {
-                    self.saving = self.tabs.get(id).map(|tab| (id, tab.url.clone()));
+                    self.saving = self.tabs.get(id).map(|tab| may_download::Saving::new(id, tab.url.clone()));
                     self.web.save_as(id);
                 }
             }
+            Command::PageImage => self.take_page(window, whole_page::Kind::Image),
+            Command::PagePdf => self.take_page(window, whole_page::Kind::Pdf),
+            Command::TakePage => self.take_page_by_keys(window),
             Command::Settings => self.open_settings_at(window, None),
             Command::AddFavorite => self.star(true),
             Command::ShowFavorites => self.show_favorites(window, shell_core::sonari::library::TOP),
@@ -3778,6 +3884,18 @@ impl SonariApp {
                 self.open_own(window, DOWNLOADS_URL, |p| p == OwnPage::Downloads);
             }
             Command::OpenHistory => self.open_own(window, HISTORY_URL, |p| p == OwnPage::History),
+            Command::Translate => {
+                if let Some(act) = self.translate_state().and_then(|now| now.first_act(true)) {
+                    self.translate_act(window, act);
+                }
+            }
+            Command::Split => self.divide_or_join(window),
+            Command::OtherHalf => self.turn_to_beside(window),
+            Command::HideItems => {
+                if self.hides().is_some() {
+                    self.start_hiding(window);
+                }
+            }
         }
     }
 
@@ -3799,6 +3917,7 @@ impl SonariApp {
                 let tabs = self.lift_tabs(window, &[id]);
                 self.open_with(window, tabs, None);
             }
+            Action::Halves(asked) => self.halve(window, asked),
             Action::MergeWindows => self.shared.order(together::Order::Merge { window: window.hwnd() }),
             Action::ReopenTab => self.run(window, Command::ReopenTab),
             Action::Reload(id) => self.reload_tab(id),
@@ -3832,6 +3951,9 @@ impl SonariApp {
                 if let Some(tab) = self.tabs.get_mut(id) {
                     tab.muted = on;
                 }
+                if self.listens_to(id) {
+                    self.hold_listening(on);
+                }
             }
             Action::Media(id, spot, act) => self.web.media_act(id, &spot, act),
             Action::App(act) => self.app_act(window, act),
@@ -3864,6 +3986,9 @@ impl SonariApp {
             Action::ToggleFavoritesBar => self.run(window, Command::ToggleFavoritesBar),
             Action::ToggleStatusBar => self.run(window, Command::ToggleStatusBar),
             Action::TrackersHere => self.toggle_trackers_here(window),
+            Action::HideItems => self.start_hiding(window),
+            Action::Listen(act) => self.listen_act(window, act),
+            Action::ShowHidden => self.show_hidden(window),
             Action::Translate(act) => self.translate_act(window, act),
             Action::ClearHistory => {
                 self.library.clear_history();
@@ -3905,7 +4030,7 @@ impl SonariApp {
             Action::OpenLinkInTab(url) => {
                 // In the back, as Safari's, unless new tabs are set to come forward.
                 let forward = self.settings().new_tab_comes_forward;
-                self.open_tab(window, &url, forward);
+                self.open_linked(window, &url, forward);
             }
             Action::OpenLinkInWindow(url) => self.open_window_at(self.private, Some(&url)),
             Action::ReadLater { url, title } => self.read_later(&url, &title),
@@ -3915,11 +4040,11 @@ impl SonariApp {
             }
             Action::SearchFor(words) => {
                 let url = self.search_for(&words);
-                self.open_tab(window, &url, true);
+                self.open_linked(window, &url, true);
                 self.after_switch(window);
             }
             Action::ViewSource(page) => {
-                self.open_tab(window, &format!("view-source:{page}"), true);
+                self.open_linked(window, &format!("view-source:{page}"), true);
                 self.after_switch(window);
             }
             Action::Inspect(x, y) => self.inspect(Some(inspector::Show::Element(x, y))),
@@ -4112,6 +4237,7 @@ impl SonariApp {
                         tab.url.clone_from(&url);
                         if !loads {
                             self.reader_page_moved(id, &url);
+                            self.under_moved(id);
                             self.translation_page_moved(id);
                         }
                     }
@@ -4171,7 +4297,7 @@ impl SonariApp {
                     let behind = goes == popups::Goes::Behind || away.is_some();
                     // It comes into the row as any other new tab does.
                     self.animate_next = away.is_none();
-                    match away.and_then(|set| self.tabs.open_in(set, &popup.url)) {
+                    match away.and_then(|set| self.tabs.within(set, |tabs| tabs.open_from(popup.tab, &popup.url, false))) {
                         Some(id) => self.start_popup(id, popup, url),
                         None => self.take_popup(popup, url, !behind),
                     }
@@ -4241,6 +4367,10 @@ impl SonariApp {
                     if let Some(tab) = self.tabs.get_mut(id) {
                         tab.playing_audio = playing;
                     }
+                    if let Some(on) = self.listening.as_mut().filter(|on| on.tab == id) {
+                        on.own_sound = playing;
+                        self.listening_sounds();
+                    }
                     self.mark_chrome();
                     if self.tabs_aside() {
                         self.damage.mark(Damage::Full);
@@ -4303,6 +4433,8 @@ impl SonariApp {
                     self.privacy_page_began(id);
                     self.reader_page_began(id);
                     self.translation_page_began(id);
+                    self.hiding_page_began(window, id);
+                    self.taken_page_began(id);
                 }
                 Note::Built { id } => {
                     self.look_for_article(id, 0);
@@ -4311,6 +4443,9 @@ impl SonariApp {
                 }
                 Note::Reader { id, can, open } => self.reader_said(id, can, open),
                 Note::Translation { id, told } => self.translation_said(id, told),
+                Note::Hiding { id, what } => self.hiding_said(window, id, what),
+                Note::Consent { id, closed } => self.notice_closed(id, closed),
+                Note::Aloud { id, what } => self.aloud_said(id, what),
                 Note::Blocked { id, what: Blocked::Tracker(host) } => self.tracker_stopped(id, &host),
                 Note::Blocked { id, what: Blocked::Ad } => self.ad_stopped(id),
                 Note::Guarding { on, .. } => self.guarding_changed(on),
@@ -4328,7 +4463,7 @@ impl SonariApp {
                 Note::MediaDone { id, act, done, picture } => self.media_done(id, act, done, &picture),
                 Note::MediaBack { id } => self.media_back(id),
                 // Chosen in the menu: it is not asked about when it comes.
-                Note::MediaKept { id, url } => self.saving = Some((id, url)),
+                Note::MediaKept { id, url } => self.saving = Some(may_download::Saving::new(id, url)),
                 Note::AppEmptied { id, site } => self.app_emptied(&id, site),
                 Note::Offer { id, head, manifest } => self.offer_came(id, &head, &manifest),
                 Note::OfferIcon { id, url, bytes } => self.offer_icon_came(id, &url, bytes),
@@ -4385,6 +4520,7 @@ impl SonariApp {
                         window.show_cursor(<Self as crate::app_window::AppWindowHandler>::cursor_shape(self));
                     }
                 }
+                note @ (Note::Scrolled { .. } | Note::Shot { .. }) => self.heard_scroll(note),
                 Note::EnvironmentMade(_) | Note::PageMade { .. } | Note::CursorSaid { .. } => {}
             }
         }
@@ -4435,6 +4571,7 @@ impl SonariApp {
             || self.translation.card.as_ref().is_some_and(translate_card::Card::moving)
             || self.buttons.is_moving()
             || self.transitions.moving()
+            || self.halves.waits()
             || self.web.tells_later()
             || self.bar.moving()
             || self.ext_buttons.moving()
@@ -4468,6 +4605,8 @@ impl SonariApp {
             let released = !self.transitions.moving() && self.hold.take().is_some();
             if sliding || released {
                 self.place_page();
+                // What hangs from the page's top goes with it.
+                self.list_dirty |= self.find_geom.is_some() || self.hide_geom.is_some() || self.listen_geom.is_some();
                 // Until all is still (the tabs settle a little after the bar) things only move.
                 let moving = self.transitions.moving();
                 self.damage.mark(if moving { Damage::Slide } else { Damage::Full });
@@ -4475,6 +4614,7 @@ impl SonariApp {
                 self.mark_chrome();
             }
         }
+        self.step_half();
         self.step_glide(dt);
         self.step_bar(dt);
         self.step_extension_buttons(dt);
@@ -4554,7 +4694,7 @@ impl SonariApp {
             self.step_adder(dt, now);
         }
         if let Some(panel) = self.site_panel.as_mut().filter(|p| p.flip.is_moving()) {
-            self.list_dirty |= panel.flip.step(now, panel.reads);
+            self.list_dirty |= panel.step(now);
         }
         self.step_translate_card(dt);
         if !self.needs_animation() {
@@ -4564,7 +4704,7 @@ impl SonariApp {
 
     /// The tab overview is beside the sidebar, whose Tab Groups can be gone through in it.
     fn overview_area(&self) -> RectF {
-        let page = self.layout.page;
+        let page = self.layout.whole();
         RectF::new(page.x, page.y, self.layout.width - page.x, page.height)
     }
 
@@ -4824,7 +4964,7 @@ impl SonariApp {
     /// there ([`work`]). How long each rests is counted all the time: from when it was last looked
     /// at, heard or busy.
     fn sleep_idle_tabs(&mut self) {
-        let front = self.tabs.active_id();
+        let (front, beside) = (self.tabs.active_id(), self.beside_tab());
         let now = Instant::now();
         // A download is the engine's page's own: none sleeps while one is coming.
         let minutes = self.prefs.settings.memory_saver.minutes().filter(|_| !self.library.downloads.any_active());
@@ -4835,7 +4975,9 @@ impl SonariApp {
                 continue;
             }
             if Some(tab.id) == front
+                || Some(tab.id) == beside
                 || tab.playing_audio
+                || self.listens_to(tab.id)
                 || tab.loading
                 || self.sheets.iter().any(|s| s.ask.tab == tab.id)
                 || self.web.waits_for_answer(tab.id)
@@ -5018,6 +5160,7 @@ impl SonariApp {
         });
         let (face, tone, side_tone) = (self.face(dark), self.page_tone(dark), self.side_tone(dark));
         let app_title = self.app_title();
+        let beside = self.beside_tab().map(|id| (id, self.surface_of(id) == Surface::Web, self.beside_name(id)));
         let mut root = Canvas::new(&mut self.frame, self.width as usize, self.height as usize);
         let mut canvas = root.with_clip(ClipRect {
             x0: dirty.x,
@@ -5029,6 +5172,19 @@ impl SonariApp {
             return anew;
         }
         let page = self.layout.page;
+        let floor = if self.private { night::dusk(0xFF_1E1E22) } else { palette.background | 0xFF00_0000 };
+        if let (Some(cut), Some((id, engines, name))) = (&self.layout.cut, &beside) {
+            self.halves.draw_floor(&mut canvas, cut, floor, &palette, s);
+            if *engines {
+                canvas.fill_rect(cut.beside(), palette.background | 0xFF00_0000);
+            } else {
+                self.halves.draw_beside(&mut canvas, &mut self.scene.text, cut.beside(), *id, name, dark, &palette, s);
+            }
+        }
+        let all = canvas.clip;
+        if self.layout.cut.is_some() {
+            canvas.clip = all.intersect(ClipRect::from_rect_f(page));
+        }
         if canvas.is_visible(page) {
             // The Start Page covers the page itself, with its picture.
             if surface != Surface::Start {
@@ -5215,6 +5371,11 @@ impl SonariApp {
                 _ => {}
             }
         }
+        canvas.clip = all;
+        if let Some(cut) = &self.layout.cut {
+            let engines = (surface == Surface::Web, beside.as_ref().is_some_and(|(_, engines, _)| *engines));
+            halves::Halves::draw_edges(&mut canvas, cut, engines, floor, &palette, s);
+        }
         if let Some(geom) = overview {
             let previews: Vec<Option<&IconBitmap>> = self
                 .tabs
@@ -5240,6 +5401,7 @@ impl SonariApp {
         }
         if let (Some((geom, lines)), Some(area)) = (sidebar, self.layout.sidebar) {
             let mut look = group_side::SideLook::of(&self.groups, self.carry.over_side(), self.chrome_state.focused);
+            look.beside = beside.as_ref().map(|(id, ..)| *id);
             look.tone = side_tone;
             self.scene.draw_sidebar(
                 &mut canvas,
@@ -5343,9 +5505,13 @@ impl SonariApp {
                 side_dark: Some(dark),
             },
         };
+        self.under.band = (scene::band_colours(&view, &chrome_palette).1, chrome_dark);
         self.scene
             .draw_chrome(&mut canvas, &self.layout, &view, &chrome_palette, chrome_dark);
         self.surfaces = surfaces;
+        if !matches!(damage, Damage::Chrome) {
+            self.front_drawn = self.tabs.active_id().filter(|_| surface != Surface::Web).map(|id| (id, page));
+        }
         if let Some(card) = self.translation.card.as_mut() {
             card.go_with(self.scene.translate_chip);
         }
@@ -5355,6 +5521,7 @@ impl SonariApp {
     /// Puts on screen what changed, then does what waited for it.
     fn paint(&mut self, window: &mut MakoAppWindow) {
         self.draw(window);
+        self.show_under();
         self.leave_page(window);
         self.prepare_start(window);
         self.web.tell_hidden();
@@ -5365,7 +5532,7 @@ impl SonariApp {
     fn leave_page(&mut self, window: &MakoAppWindow) {
         match self.leaving {
             Leaving::No => return,
-            Leaving::Asked if self.web.cover() => {
+            Leaving::Asked if self.web.cover(self.beside_page()) => {
                 self.leaving = Leaving::Covered;
                 return;
             }
@@ -5373,7 +5540,7 @@ impl SonariApp {
             Leaving::Asked | Leaving::Covered => {}
         }
         self.leaving = Leaving::No;
-        self.web.bring_to_front(None);
+        self.web.bring_to_front(None, self.beside_page());
         if std::mem::take(&mut self.keyboard_due) {
             let began = Instant::now();
             window.take_keyboard_focus();
@@ -5415,6 +5582,10 @@ impl SonariApp {
         {
             self.relayout();
             self.mark_chrome();
+        }
+        // The overview came or went, or what fills the display: a page of two has the window, or its half.
+        if self.layout.cut.is_some() != self.pair_shown().is_some() {
+            self.relayout();
         }
         let damage = std::mem::take(&mut self.damage);
         self.start_due |= damage == Damage::Full;
@@ -5500,8 +5671,8 @@ fn around(a: ScreenRect, b: ScreenRect) -> ScreenRect {
 }
 
 /// Runs Sonari on the calling thread until its last window closes. `args` are what it was started
-/// with: addresses or files to open, and `--private` for a private window. A Sonari that runs
-/// already opens them instead. `version` is Sonari's own, which newer ones are told from.
+/// with: addresses or files to open, `--private` for a private window, or what else a line of its
+/// menu in the taskbar asks for. A Sonari that runs already opens them instead. `version` is Sonari's own, which newer ones are told from.
 pub fn run_sonari_app(args: Vec<String>, version: &str) -> Result<(), PortError> {
     together::run(&args, version)
 }
@@ -5555,7 +5726,7 @@ fn open_window(
     taken: &[ScreenRect],
 ) -> Result<(MakoAppWindow, SonariApp), PortError> {
     let site = web_apps::of_opening(shared, &opening);
-    let together::Opening { private, urls, tabs, popup, place, launched, again, settings, profile, maximized: _, app: _ } = opening;
+    let together::Opening { private, urls, tabs, popup, place, launched, openly, again, settings, profile, .. } = opening;
     let alone = shared.is_empty();
     // The first window of a new profile, opened for nothing in particular.
     let greets = alone && !private && urls.is_empty() && tabs.is_empty() && popup.is_none() && settings.is_none() && site.is_none();
@@ -5569,7 +5740,7 @@ fn open_window(
     }
     // How Sonari opens is about its first window.
     let opens_with = (launched && urls.is_empty()).then_some(prefs.settings.opens_with);
-    let private = private || (alone && opens_with == Some(OpensWith::NewPrivateWindow));
+    let private = private || (alone && !openly && opens_with == Some(OpensWith::NewPrivateWindow));
     // A window that opens again is of the profile it was of. A private one is of none.
     let profile = again.as_ref().map_or(profile, |again| again.window.profile.clone());
     let profile = if !private && prefs.settings.profiles.get(&profile).is_some() { profile } else { FIRST.to_string() };
@@ -5605,6 +5776,7 @@ fn open_window(
     let dark = private || chosen_dark(prefs.settings.theme, appearance.interface.dark(os_dark));
     let prefs_deeper = prefs.settings.deeper_dark;
     night::set(prefs_deeper);
+    shortcuts::set(&prefs.settings.keys);
     let work_areas: Vec<ScreenRect> = all_monitors_metrics()
         .iter()
         .map(|monitor| monitor.metrics.work_area)
@@ -5796,6 +5968,14 @@ fn open_window(
         ghost_layer: layer_of(&mut window, shared, Rank::Ghost, own),
         popup_layer: layer_of(&mut window, shared, Rank::Popup, own),
         find_pixels: Vec::new(),
+        hiding: None,
+        hide_geom: None,
+        listening: None,
+        under: under_ui::Under::new(&window),
+        listen_geom: None,
+        taking: None,
+        copied: dialogs::Reply::default(),
+        cover: None,
         find_focused: false,
         responsive: responsive::Responsive::default(),
         top_layer: GlassLayer::new(&mut window, shared, Rank::Top),
@@ -5846,8 +6026,10 @@ fn open_window(
         card_pixels: Vec::new(),
         card_dirty: false,
         last_shown: None,
+        halves: halves::Halves::default(),
+        front_drawn: None,
         asleep: std::collections::HashSet::new(),
-        pending_folder: false,
+        pending_folder: None,
         folder_chosen: dialogs::Reply::default(),
         installer: extensions::Installer::new(window.wake_handle()),
         engine_extensions: Vec::new(),
@@ -5966,6 +6148,7 @@ fn open_window(
         .filter_map(|url| app.settings().resolve_input(url))
         .map(|url| left::Wanted { url, before: false, stack: shell_core::sonari::drops::StackMark::Auto, seen: 0 })
         .collect();
+    let (pinned_ones, asked_for) = (app.tabs.len(), wanted.len());
     wanted.extend(left::as_wanted(again.window.tabs, again.window.stacks, &again.window.seen));
     // With a group coming back in front of them, none of its own tabs loads.
     let grouped = site.is_none() && app.prefs.session_group.is_some_and(|id| app.hold_group(id));
@@ -5986,6 +6169,7 @@ fn open_window(
         app.open_tab(&mut window, &url, true);
     } else {
         app.open_wanted(&mut window, &wanted, front, grouped);
+        app.pairs_back(&again.window.halves, pinned_ones, asked_for);
     }
     if grouped {
         app.restore_group();

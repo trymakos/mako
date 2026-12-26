@@ -9,8 +9,9 @@ use super::update::Version;
 
 use super::inspector::InspectorPlace;
 use super::responsive::Viewport;
-use super::reader::ReaderSettings;
+use super::reader::{Listen, ReaderSettings};
 use super::translate::TranslateSettings;
+use super::web_apps::CallKeys;
 use super::{BLANK_URL, START_URL, encode_query};
 use crate::i18n::{Language, LanguagePreference};
 
@@ -297,6 +298,78 @@ impl DownloadsKept {
     ];
 }
 
+/// What the keys for the whole of a page do (Ctrl+Shift+S).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureKeys {
+    #[default]
+    Image,
+    Pdf,
+    Ask,
+}
+
+impl CaptureKeys {
+    pub const ALL: [Self; 3] = [Self::Image, Self::Pdf, Self::Ask];
+}
+
+/// Where the file of a whole page goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapturePlace {
+    /// Where downloads go, which may be asked each time too.
+    #[default]
+    Downloads,
+    /// A folder of its own.
+    Folder,
+    Ask,
+}
+
+/// What the PDF of a whole page is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapturePaper {
+    /// One sheet as tall as the page.
+    #[default]
+    One,
+    /// Sheets of the paper printers have here.
+    Sheets,
+}
+
+impl CapturePaper {
+    pub const ALL: [Self; 2] = [Self::One, Self::Sheets];
+}
+
+/// How the whole of a page is kept in a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Captures {
+    pub keys: CaptureKeys,
+    pub place: CapturePlace,
+    /// The folder of its own, kept while another place is had.
+    pub folder: String,
+    pub paper: CapturePaper,
+    /// It goes to the clipboard too, to be pasted in another program.
+    pub copy: bool,
+}
+
+impl Default for Captures {
+    fn default() -> Self {
+        Self { keys: CaptureKeys::Image, place: CapturePlace::Downloads, folder: String::new(), paper: CapturePaper::One, copy: true }
+    }
+}
+
+impl Captures {
+    /// The places there are to choose from: the folder of its own only once there is one.
+    pub fn places(&self) -> Vec<CapturePlace> {
+        let own = (!self.folder.is_empty()).then_some(CapturePlace::Folder);
+        [CapturePlace::Downloads].into_iter().chain(own).chain([CapturePlace::Ask]).collect()
+    }
+
+    fn sanitize(&mut self) {
+        self.folder = self.folder.trim().to_string();
+        if self.place == CapturePlace::Folder && self.folder.is_empty() {
+            self.place = CapturePlace::Downloads;
+        }
+    }
+}
+
 /// Where Sonari opens a page that asks for a new window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PagesInTabs {
@@ -549,6 +622,9 @@ pub struct SiteSettings {
     /// The site may load trackers, though they are kept out everywhere else.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_trackers: bool,
+    /// Its notices about cookies are left for the person to answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_notices: bool,
     /// Its pages that can be read open in the Reader by themselves, or never do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader: Option<bool>,
@@ -563,7 +639,37 @@ pub struct SiteSettings {
     /// Its pages are never translated, nor is it offered.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep_language: bool,
+    /// What the person hid in its pages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<HiddenItem>,
 }
+
+/// Something hidden in a site's pages, as it is found there again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HiddenItem {
+    /// Its CSS selector.
+    pub css: String,
+    /// The path of the only page it is hidden in; without one it is in all of the site's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// Hidden only where nothing else answers to the selector.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one: bool,
+    /// It lay over the page and kept it from scrolling: without it the page scrolls.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub frees: bool,
+}
+
+impl HiddenItem {
+    fn is_fine(&self) -> bool {
+        !self.css.trim().is_empty() && self.css.len() <= LONGEST_SELECTOR && !self.css.contains(['{', '}'])
+    }
+}
+
+/// The most that is kept hidden in one site, and the longest selector of it.
+const MOST_HIDDEN: usize = 200;
+const LONGEST_SELECTOR: usize = 1000;
 
 impl SiteSettings {
     pub fn is_empty(&self) -> bool {
@@ -647,6 +753,8 @@ pub struct SonariSettings {
     pub block_trackers: bool,
     /// Requests for ads are stopped, and the places they leave empty are hidden.
     pub block_ads: bool,
+    /// The notices about cookies are refused where they let one, else kept out of sight.
+    pub close_notices: bool,
     // Security
     /// Always use secure connections: an `http://` address is tried over HTTPS first.
     pub https_first: bool,
@@ -663,6 +771,9 @@ pub struct SonariSettings {
     pub downloads_show_done: bool,
     /// Large files come over several connections, from the sites that allow it.
     pub downloads_in_parts: bool,
+    pub captures: Captures,
+    /// How pages are read out loud.
+    pub listen: Listen,
     // Languages
     /// The language Sonari itself speaks; none is Mako's.
     pub language: Option<LanguagePreference>,
@@ -696,7 +807,11 @@ pub struct SonariSettings {
     pub show_full_address: bool,
     /// The toolbar and the tab bar take the page's colour.
     pub color_in_tab_bar: bool,
+    /// What went out at a page's top is seen, blurred, through the toolbar.
+    pub page_under_toolbar: bool,
     pub show_develop: bool,
+    /// The keys chosen for Sonari's commands, by the command's name; none for one left with no keys.
+    pub keys: BTreeMap<String, Option<CallKeys>>,
     /// Where the Web Inspector goes, and how large it is there.
     pub inspector: InspectorPlace,
     /// The viewport of Responsive Design Mode, as it was left.
@@ -925,6 +1040,7 @@ impl Default for SonariSettings {
             third_party_cookies: ThirdPartyCookies::BlockInPrivate,
             block_trackers: true,
             block_ads: true,
+            close_notices: true,
             https_first: false,
             theme: ThemeChoice::Device,
             deeper_dark: false,
@@ -934,6 +1050,8 @@ impl Default for SonariSettings {
             downloads_ask: false,
             downloads_show_done: true,
             downloads_in_parts: true,
+            captures: Captures::default(),
+            listen: Listen::default(),
             language: None,
             page_language: String::new(),
             hardware_acceleration: true,
@@ -958,7 +1076,9 @@ impl Default for SonariSettings {
             sites: BTreeMap::new(),
             show_full_address: false,
             color_in_tab_bar: true,
+            page_under_toolbar: true,
             show_develop: false,
+            keys: BTreeMap::new(),
             inspector: InspectorPlace::default(),
             viewport: Viewport::default(),
             favorites_bar: false,
@@ -1023,6 +1143,8 @@ impl SonariSettings {
         self.page_zoom = clamp_zoom(self.page_zoom);
         self.reader.sanitize();
         for site in self.sites.values_mut() {
+            site.hidden.retain(HiddenItem::is_fine);
+            site.hidden.truncate(MOST_HIDDEN);
             site.zoom = site.zoom.map(clamp_zoom);
         }
         self.sites.retain(|key, site| !key.is_empty() && !site.is_empty());
@@ -1035,6 +1157,9 @@ impl SonariSettings {
         self.profiles.sanitize();
         self.translate.sanitize();
         self.extension_bar.sanitize();
+        self.captures.sanitize();
+        self.listen.sanitize();
+        self.keys.retain(|_, keys| keys.is_none_or(CallKeys::is_fit_inside));
     }
 
     /// Whether the pages of `url`'s site may be translated.
@@ -1110,6 +1235,33 @@ impl SonariSettings {
     /// Whether `url`'s site was let load trackers.
     pub fn trackers_allowed(&self, url: &str) -> bool {
         self.site(url).is_some_and(|s| s.allow_trackers)
+    }
+
+    /// Whether the notices about cookies of `url`'s site are closed by themselves.
+    pub fn closes_notices(&self, url: &str) -> bool {
+        self.close_notices && site_key(url).is_some() && !self.site(url).is_some_and(|s| s.keep_notices)
+    }
+
+    /// What is hidden in the pages of the site of `url`.
+    pub fn hidden_at(&self, url: &str) -> &[HiddenItem] {
+        self.site(url).map_or(&[], |site| &site.hidden)
+    }
+
+    /// Hides `items` in the pages of the site of `url` too, the newest kept when there are too many.
+    pub fn hide_at(&mut self, url: &str, items: Vec<HiddenItem>) {
+        self.edit_site(url, |site| {
+            for item in items.into_iter().filter(HiddenItem::is_fine) {
+                site.hidden.retain(|old| (&old.css, &old.page) != (&item.css, &item.page));
+                site.hidden.push(item);
+            }
+            let over = site.hidden.len().saturating_sub(MOST_HIDDEN);
+            site.hidden.drain(..over);
+        });
+    }
+
+    /// Nothing is hidden any more in the pages of the site of `url`.
+    pub fn show_hidden_at(&mut self, url: &str) {
+        self.edit_site(url, |site| site.hidden.clear());
     }
 
     /// The sites let load trackers, in order.
@@ -1207,6 +1359,21 @@ impl PermissionKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_whole_page_goes_where_downloads_do_until_it_has_a_folder_of_its_own() {
+        let mut set: SonariSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(set.captures, Captures::default());
+        assert_eq!(set.captures.places(), [CapturePlace::Downloads, CapturePlace::Ask]);
+        set.captures = Captures { keys: CaptureKeys::Ask, place: CapturePlace::Folder, folder: r"D:\Prints".into(), paper: CapturePaper::Sheets, copy: false };
+        assert_eq!(set.captures.places(), [CapturePlace::Downloads, CapturePlace::Folder, CapturePlace::Ask]);
+        let back: SonariSettings = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(back.captures, set.captures);
+        // A folder that is no name is none.
+        set.captures.folder = "  ".into();
+        set.sanitize();
+        assert_eq!((set.captures.place, set.captures.folder.as_str()), (CapturePlace::Downloads, ""));
+    }
+
     #[test]
     fn the_close_button_and_the_darker_look_are_as_before_until_chosen_and_are_kept() {
         let old: SonariSettings = serde_json::from_str("{}").unwrap();
@@ -1374,6 +1541,28 @@ mod tests {
     }
 
     #[test]
+    fn what_was_hidden_in_a_site_is_kept_until_it_is_shown_again() {
+        let mut set = SonariSettings::default();
+        let item = |css: &str, page: Option<&str>| HiddenItem { css: css.into(), page: page.map(str::to_string), ..HiddenItem::default() };
+        set.hide_at("https://www.news.example/a", vec![item("#banner", None), item("div:nth-of-type(3)", Some("/a"))]);
+        // The same thing again takes its own place, and what is no selector stays out.
+        set.hide_at("https://news.example/b", vec![item("#banner", None), item(" ", None), item("a{}b", None)]);
+        let there: Vec<&str> = set.hidden_at("https://news.example/c").iter().map(|item| item.css.as_str()).collect();
+        assert_eq!(there, ["div:nth-of-type(3)", "#banner"]);
+        assert!(set.hidden_at("https://other.example/").is_empty());
+        let json = serde_json::to_string(&set).unwrap();
+        let mut back: SonariSettings = serde_json::from_str(&json).unwrap();
+        back.sanitize();
+        assert_eq!(back.sites, set.sites);
+        // Too many, and the oldest go.
+        set.hide_at("https://news.example/", (0..MOST_HIDDEN).map(|n| item(&format!("#n{n}"), None)).collect());
+        assert_eq!(set.hidden_at("https://news.example/").len(), MOST_HIDDEN);
+        assert_eq!(set.hidden_at("https://news.example/")[0].css, "#n0");
+        set.show_hidden_at("https://news.example/");
+        assert!(set.sites.is_empty(), "a site with nothing of its own is forgotten");
+    }
+
+    #[test]
     fn a_site_let_load_trackers_is_kept_and_forgotten_once_it_is_not() {
         let mut set = SonariSettings::default();
         assert!(set.block_trackers && set.block_ads && set.privacy_button, "on from the start");
@@ -1388,6 +1577,22 @@ mod tests {
         assert!(back.sites.is_empty());
         let old: SonariSettings = serde_json::from_str("{}").unwrap();
         assert!(old.block_trackers && old.block_ads, "a file from before has them on");
+    }
+
+    #[test]
+    fn the_notices_about_cookies_are_closed_but_where_the_person_answers_them() {
+        let mut set: SonariSettings = serde_json::from_str("{}").unwrap();
+        assert!(set.closes_notices("https://news.example/"), "a file from before has it on");
+        assert!(!set.closes_notices("mako://start"), "there are none in Sonari's own pages");
+        set.edit_site("https://www.news.example/today", |site| site.keep_notices = true);
+        assert!(!set.closes_notices("https://news.example/") && set.closes_notices("https://shop.example/"));
+        let mut back: SonariSettings = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        back.sanitize();
+        assert_eq!(back, set);
+        back.edit_site("https://news.example/", |site| site.keep_notices = false);
+        assert!(back.sites.is_empty());
+        back.close_notices = false;
+        assert!(!back.closes_notices("https://shop.example/"));
     }
 
     #[test]
