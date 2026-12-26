@@ -15,7 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_COMMAND, WM_MENUC
 
 use super::{hwnd, office};
 use crate::emoji::{in_front_again, keys_let_go};
-use crate::system_status::focus_window_id;
+use crate::system_status::{focus_window_id, open_shell_target};
+use crate::tracker::ComStaGuard;
 
 /// Runs `command` on `window`, which comes to the front: what it does is seen there.
 ///
@@ -33,6 +34,10 @@ pub(crate) fn run(window: WindowId, command: AppCommand) {
             AppCommand::Keys(_) => {}
             // Office does it wherever it is.
             AppCommand::Office(name) => office::run(app, name),
+            AppCommand::Link(link) => {
+                let _com = ComStaGuard::init();
+                open_shell_target(link);
+            }
             AppCommand::Command(id) => {
                 // Of the number, a window gets the lower half; the upper would say it came of a key.
                 let _ = post(window, WM_COMMAND, (id & 0xffff) as usize, 0);

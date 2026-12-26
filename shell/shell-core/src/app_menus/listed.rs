@@ -2,7 +2,7 @@
 //!
 //! A row is here only when the app's maker says it is so: its own source, or its page of
 //! shortcuts. A row with keys sends them; a browser made of Chromium and Office take the command
-//! itself, with no key. Where each list comes from is said at it.
+//! itself, with no key, and Steam an address of its own. Where each list comes from is said at it.
 
 use super::{AppCommand, AppMenuRow, KeyCombo};
 use crate::i18n::{AppMenuStrings, Language, SonariStrings, UiStrings, app_menu_strings, sonari_strings_in, ui_strings};
@@ -21,6 +21,7 @@ pub enum ListedApp {
     CodeEditor,
     Discord,
     Spotify,
+    Steam,
     Terminal,
     Notepad,
     Word,
@@ -44,19 +45,22 @@ enum Row {
     Command(Words, &'static str, u32),
     /// Office's own, by name: Office says its label and whether it can be done now.
     Office(&'static str),
+    /// Opens an address of the app's own.
+    Link(Words, &'static str),
     Line,
 }
 
-use Row::{Command, Keys, Line, Office};
+use Row::{Command, Keys, Line, Link, Office};
 
 impl ListedApp {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Chromium,
         Self::Firefox,
         Self::Sonari,
         Self::CodeEditor,
         Self::Discord,
         Self::Spotify,
+        Self::Steam,
         Self::Terminal,
         Self::Notepad,
         Self::Word,
@@ -72,6 +76,7 @@ impl ListedApp {
             "mako-sonari" => Self::Sonari,
             "discord" | "discordptb" | "discordcanary" => Self::Discord,
             "spotify" => Self::Spotify,
+            "steam" | "steamwebhelper" => Self::Steam,
             "windowsterminal" => Self::Terminal,
             "notepad" => Self::Notepad,
             "winword" => Self::Word,
@@ -89,6 +94,7 @@ impl ListedApp {
             Self::CodeEditor => CODE_EDITOR,
             Self::Discord => DISCORD,
             Self::Spotify => SPOTIFY,
+            Self::Steam => STEAM,
             Self::Terminal => TERMINAL,
             Self::Notepad => NOTEPAD,
             Self::Word => WORD,
@@ -134,6 +140,9 @@ impl ListedMenu {
                 Office(name) => {
                     let (label, checked, enabled) = office(name)?;
                     item(label, "", checked, enabled, AppCommand::Office(name))
+                }
+                Link(label, link) => {
+                    item(label(lang).to_string(), "", false, true, AppCommand::Link(link))
                 }
                 Line => AppMenuRow::Separator,
             })
@@ -629,6 +638,78 @@ static SPOTIFY: &[ListedMenu] = &[
     },
 ];
 
+/// What Steam's own menus, its tabs and the tray do, by the addresses its pages give for them
+/// (`steamui` in its folder). *Account*, *View*, *Friends* and *Games* are the ones it has in the menu
+/// bar of a Mac. What it gives no address for, as going offline, is in its window alone.
+static STEAM: &[ListedMenu] = &[
+    ListedMenu {
+        title: t!(menu_account),
+        rows: &[
+            Link(t!(account_details), "steam://url/StoreAccount"),
+            Link(t!(store_preferences), "steam://url/SteamPreferences"),
+            Line,
+            Link(t!(steam_support), "steam://url/HelpFrontPage"),
+            Link(t!(check_for_updates), "steam://checkforupdates"),
+            Line,
+            Link(t!(settings), "steam://settings"),
+        ],
+    },
+    PLAIN_EDIT,
+    ListedMenu {
+        title: ui!(menu_view),
+        rows: &[
+            Link(t!(downloads), "steam://open/downloads"),
+            Link(t!(screenshots), "steam://open/screenshots"),
+            Line,
+            Link(t!(small_mode), "steam://open/minigameslist"),
+            Link(t!(large_mode), "steam://open/largegameslist"),
+            Link(t!(big_picture), "steam://open/bigpicture"),
+        ],
+    },
+    ListedMenu {
+        title: ui!(menu_go),
+        rows: &[
+            Link(t!(store), "steam://store"),
+            Link(t!(library), "steam://open/library/view/home"),
+            Link(t!(community), "steam://url/CommunityHome"),
+            Link(t!(my_profile), "steam://url/SteamIDMyProfile"),
+            Line,
+            Link(t!(wishlist), "steam://url/UserWishlist"),
+            Link(t!(market), "steam://url/CommunityMarket"),
+            Link(t!(workshop), "steam://url/SteamWorkshop"),
+            Link(t!(inventory), "steam://open/inventory"),
+        ],
+    },
+    ListedMenu {
+        title: t!(menu_friends),
+        rows: &[
+            Link(t!(friends_and_chat), "steam://open/friends"),
+            Line,
+            Link(t!(add_friend), "steam://friends/add"),
+            Link(t!(recent_players), "steam://friends/players"),
+            Line,
+            Link(t!(status_online), "steam://friends/status/online"),
+            Link(t!(status_away), "steam://friends/status/away"),
+            Link(t!(status_invisible), "steam://friends/status/invisible"),
+            Link(t!(status_offline), "steam://friends/status/offline"),
+        ],
+    },
+    ListedMenu {
+        title: t!(menu_games),
+        rows: &[
+            Link(t!(activate_product), "steam://open/activateproduct"),
+            Link(t!(redeem_code), "steam://url/RedeemWalletVoucher"),
+            Link(t!(gifts), "steam://url/ManageGiftsPage"),
+            Line,
+            Link(t!(add_other_game), "steam://open/addnonsteamgame"),
+            Line,
+            Link(t!(hidden_games), "steam://open/library/collection/hidden"),
+            Link(t!(soundtracks), "steam://open/library/view/soundtracks"),
+            Link(t!(game_servers), "steam://open/servers"),
+        ],
+    },
+];
+
 /// Windows Terminal's default actions.
 static TERMINAL: &[ListedMenu] = &[
     ListedMenu {
@@ -984,6 +1065,14 @@ mod tests {
                             assert!((1..=0xffff).contains(id), "{app:?}: {id}");
                             (*keys, false)
                         }
+                        // Windows hands it to the app that says it is its own: no other may be opened.
+                        Link(_, link) => {
+                            let to = link.strip_prefix("steam://").unwrap_or_default();
+                            let plain = |c: char| c.is_ascii_alphanumeric() || c == '/';
+                            assert!(!to.is_empty() && to.chars().all(plain), "{app:?}: {link}");
+                            assert_eq!(app, ListedApp::Steam);
+                            continue;
+                        }
                         Office(_) | Line => continue,
                     };
                     assert!((!sent && keys.is_empty()) || KeyCombo::parse(keys).is_some(), "{app:?}: {keys}");
@@ -1015,6 +1104,32 @@ mod tests {
         }
     }
 
+    /// A menu shows something of Steam's: it starts, installs, buys and ends nothing, and no two rows
+    /// do the same.
+    #[test]
+    fn the_links_of_steam_only_show_something() {
+        let mut links = Vec::new();
+        for row in STEAM.iter().flat_map(|menu| menu.rows) {
+            let Link(_, link) = row else { continue };
+            assert!(!links.contains(link), "{link} twice");
+            links.push(link);
+            let does = link.trim_start_matches("steam://").split('/').next().unwrap();
+            let shows = ["checkforupdates", "friends", "open", "settings", "store", "url"];
+            assert!(shows.contains(&does), "{link}");
+        }
+        assert!(links.len() > 20);
+    }
+
+    #[test]
+    fn a_link_is_opened_as_it_is_written() {
+        let rows = STEAM[0].rows(Language::EnUs, |_| None);
+        let opens = |row: &AppMenuRow| match row {
+            AppMenuRow::Item { shortcut: None, enabled: true, run: AppCommand::Link(link), .. } => Some(*link),
+            _ => None,
+        };
+        assert_eq!(opens(rows.last().unwrap()), Some("steam://settings"));
+    }
+
     #[test]
     fn what_office_does_not_know_is_left_out() {
         let rows = WORD[0].rows(Language::EnUs, |name| {
@@ -1036,6 +1151,8 @@ mod tests {
     fn a_program_is_known_by_its_file() {
         assert_eq!(ListedApp::of_program("Discord"), Some(ListedApp::Discord));
         assert_eq!(ListedApp::of_program("WINWORD"), Some(ListedApp::Word));
+        // Steam's windows are of the program that draws its pages, not of the one that is started.
+        assert_eq!(ListedApp::of_program("steamwebhelper"), Some(ListedApp::Steam));
         assert_eq!(ListedApp::of_program("discorddevelopment"), None);
     }
 }

@@ -58,7 +58,8 @@ nothing in the app:
    `WM_INITMENUPOPUP` ask the app to bring it up to date, and `WM_COMMAND` runs a row.
 2. **A list of ours** (`shell-core/src/app_menus/listed.rs`), for an app that tells no one. A row is a
    command of Chromium's, sent as `WM_COMMAND`; one of Office's, which also gives its name, its tick
-   and whether it can be used; or the app's own shortcut, typed.
+   and whether it can be used; an address of Steam's own (`steam://`), which Windows hands to it; or
+   the app's own shortcut, typed.
 3. **Nothing known:** *Edit*, *Window* and *Help*, which are true of every app.
 
 - The names are read without a word to the app. It is asked only as a menu opens, and waited for

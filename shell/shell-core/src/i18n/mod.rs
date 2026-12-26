@@ -2332,6 +2332,45 @@ catalog! {
         made_for_you,
         new_releases,
         charts,
+
+        // Playing
+        menu_account,
+        menu_friends,
+        menu_games,
+
+        account_details,
+        store_preferences,
+        steam_support,
+        check_for_updates,
+        screenshots,
+        small_mode,
+        large_mode,
+        big_picture,
+
+        store,
+        library,
+        community,
+        my_profile,
+        wishlist,
+        market,
+        workshop,
+        inventory,
+
+        friends_and_chat,
+        add_friend,
+        recent_players,
+        status_online,
+        status_away,
+        status_invisible,
+        status_offline,
+
+        activate_product,
+        redeem_code,
+        gifts,
+        add_other_game,
+        hidden_games,
+        soundtracks,
+        game_servers,
     }
 }
 

@@ -2556,6 +2556,45 @@ pub const APP_MENUS: AppMenuStrings = AppMenuStrings {
     made_for_you: "Creato per te",
     new_releases: "Novità",
     charts: "Classifiche",
+
+    // Playing
+    menu_account: "Account",
+    menu_friends: "Amici",
+    menu_games: "Giochi",
+
+    account_details: "Dettagli account",
+    store_preferences: "Preferenze del negozio",
+    steam_support: "Assistenza di Steam",
+    check_for_updates: "Cerca aggiornamenti di Steam…",
+    screenshots: "Screenshot e registrazioni",
+    small_mode: "Modalità ridotta",
+    large_mode: "Modalità estesa",
+    big_picture: "Modalità Big Picture",
+
+    store: "Negozio",
+    library: "Libreria",
+    community: "Comunità",
+    my_profile: "Il mio profilo",
+    wishlist: "Lista dei desideri",
+    market: "Mercato",
+    workshop: "Workshop",
+    inventory: "Inventario",
+
+    friends_and_chat: "Amici e chat",
+    add_friend: "Aggiungi un amico…",
+    recent_players: "Giocatori recenti",
+    status_online: "Online",
+    status_away: "Assente",
+    status_invisible: "Invisibile",
+    status_offline: "Offline",
+
+    activate_product: "Attiva un prodotto…",
+    redeem_code: "Riscatta carta regalo o codice…",
+    gifts: "Regali e pass ospite",
+    add_other_game: "Aggiungi un gioco non di Steam…",
+    hidden_games: "Giochi nascosti",
+    soundtracks: "Colonne sonore",
+    game_servers: "Server di gioco",
 };
 
 /// Testi, menu e avvisi di Mako Media.

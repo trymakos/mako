@@ -281,7 +281,8 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
         "calc" | "calculatorapp" => "Calculator".to_string(),
         "discord" => "Discord".to_string(),
         "spotify" => "Spotify".to_string(),
-        "steam" => "Steam".to_string(),
+        // Its windows are of the program that draws its pages.
+        "steam" | "steamwebhelper" => "Steam".to_string(),
         _ => {
             if !title.trim().is_empty() && title.chars().count() <= 24 {
                 title.trim().to_string()
@@ -324,6 +325,14 @@ mod tests {
         assert!(grey.bgra_premul.iter().all(|&px| px == 0xFF_80_80_80), "{:x}", grey.bgra_premul[0]);
         let tiny = IconBitmap::new(3, 2, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(tiny.clone().fit_within(64), tiny);
+    }
+
+    #[test]
+    fn every_window_of_steam_is_steam() {
+        let exe = r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe";
+        for title in ["Steam", "Friends List", ""] {
+            assert_eq!(display_name_from_exe(exe, title), "Steam");
+        }
     }
 
     #[test]

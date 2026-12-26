@@ -75,6 +75,9 @@ pub enum AppCommand {
     Keys(KeyCombo),
     /// A command of Office, by its name.
     Office(&'static str),
+    /// An address of the app's own, which Windows hands to it. Only one that is written in Mako's
+    /// lists: none comes from a window.
+    Link(&'static str),
 }
 
 impl AppMenu {
@@ -361,6 +364,15 @@ mod tests {
         // One that lacks them gets Mako's at the end, in Mako's language.
         let menus = bar_menus(&app(own(&["File"])), Language::PtBr);
         assert_eq!(titles(&menus), ["File", "Janela", "Ajuda"]);
+    }
+
+    #[test]
+    fn steam_has_the_menus_it_has_on_a_mac() {
+        let menus = bar_menus(&app(AppMenus::Listed(ListedApp::Steam)), Language::EnUs);
+        assert_eq!(
+            titles(&menus),
+            ["Account", "Edit", "View", "Go", "Friends", "Games", "Window", "Help"]
+        );
     }
 
     #[test]
