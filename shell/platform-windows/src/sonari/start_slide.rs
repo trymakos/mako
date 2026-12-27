@@ -46,7 +46,7 @@ impl StartShot {
     /// One to be drawn, on the memory of the one before it.
     pub(super) fn new(key: ShotKey, data: StartData, geom: StartGeom, before: Option<Self>) -> Self {
         let mut pixels = before.map(|b| b.pixels).unwrap_or_default();
-        pixels.resize(key.width as usize * key.height as usize, 0);
+        super::resize_picture(&mut pixels, key.width as usize * key.height as usize);
         Self { key, data, geom, pixels, drawn: 0 }
     }
 

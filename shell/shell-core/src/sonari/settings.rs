@@ -843,6 +843,8 @@ pub struct SonariSettings {
     /// The welcome screen was gone through, or is not for this profile: only one made new has it
     /// to come ([`SonariSettings::first_run`]).
     pub welcomed: bool,
+    /// Whether to install Sonari on this PC was asked: it is once.
+    pub install_offered: bool,
     // Updates
     /// The last version whose news were told; empty is none.
     pub news_told: String,
@@ -870,6 +872,9 @@ pub struct SonariSettings {
     /// Light pages are darkened while Sonari is dark.
     pub darken: bool,
     pub screen: Permission,
+    /// The microphone and the camera chosen, by name; empty is Windows' own.
+    pub microphone_device: String,
+    pub camera_device: String,
     pub profiles: super::profiles::Profiles,
     // Translation
     pub translate: TranslateSettings,
@@ -923,7 +928,8 @@ impl SonariSettings {
         let translate = TranslateSettings { offered: self.translate.offered, ..Default::default() };
         // Nor have the news, told once.
         let news_told = std::mem::take(&mut self.news_told);
-        *self = Self { language: self.language, start_pages, profiles, translate, news_told, ..Self::default() };
+        let install_offered = self.install_offered;
+        *self = Self { language: self.language, start_pages, profiles, translate, news_told, install_offered, ..Self::default() };
     }
 
     /// The language Sonari speaks, where Mako speaks `mako` and Windows is in `windows`.
@@ -1094,6 +1100,7 @@ impl Default for SonariSettings {
             start_pages: super::start::StartPages::default(),
             reduce_motion: false,
             welcomed: true,
+            install_offered: false,
             news_told: String::new(),
             auto_update: true,
             close_tabs: CloseTabs::Manually,
@@ -1108,6 +1115,8 @@ impl Default for SonariSettings {
             lock_private: false,
             darken: false,
             screen: Permission::Ask,
+            microphone_device: String::new(),
+            camera_device: String::new(),
             profiles: super::profiles::Profiles::default(),
             translate: TranslateSettings::default(),
         }
@@ -1132,6 +1141,27 @@ pub fn site_key(url: &str) -> Option<String> {
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let host = host.strip_prefix("www.").unwrap_or(host).to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
+}
+
+/// A file of this PC by its address, without what comes after its name; none for any other address,
+/// and for the engine's `file:///`, which is every file.
+pub fn file_key(url: &str) -> Option<String> {
+    let path = url.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("file://")).map(|_| &url[7..])?;
+    let path = path.split(['?', '#']).next()?;
+    (path.len() > 1).then(|| format!("file://{path}"))
+}
+
+/// What the choices made for the page at `url` are kept under: its site, or the file itself when it
+/// is one of this PC, which has none.
+pub fn place_key(url: &str) -> Option<String> {
+    site_key(url).or_else(|| file_key(url))
+}
+
+/// What the place `key` is of is called: a site by itself, a file by its name.
+pub fn place_name(key: &str) -> String {
+    let file = super::links::file_named(key);
+    let name = file.as_deref().and_then(|path| path.trim_end_matches('\\').rsplit('\\').next());
+    name.filter(|name| !name.is_empty()).unwrap_or(key).to_string()
 }
 
 impl SonariSettings {
@@ -1202,18 +1232,36 @@ impl SonariSettings {
     }
 
     pub fn site(&self, url: &str) -> Option<&SiteSettings> {
-        self.sites.get(&site_key(url)?)
+        self.sites.get(&place_key(url)?)
     }
 
     /// Changes what is kept for `url`'s site, and forgets the site once it has nothing of its own.
     pub fn edit_site(&mut self, url: &str, edit: impl FnOnce(&mut SiteSettings)) {
-        let Some(key) = site_key(url) else {
+        let Some(key) = place_key(url) else {
             return;
         };
         let site = self.sites.entry(key.clone()).or_default();
         edit(site);
         if site.is_empty() {
             self.sites.remove(&key);
+        }
+    }
+
+    /// The microphone or the camera the pages get, by its name: empty is the one Windows would
+    /// give, none a `kind` there is only one of.
+    pub fn device(&self, kind: PermissionKind) -> Option<&str> {
+        match kind {
+            PermissionKind::Microphone => Some(&self.microphone_device),
+            PermissionKind::Camera => Some(&self.camera_device),
+            _ => None,
+        }
+    }
+
+    pub fn set_device(&mut self, kind: PermissionKind, name: String) {
+        match kind {
+            PermissionKind::Microphone => self.microphone_device = name,
+            PermissionKind::Camera => self.camera_device = name,
+            _ => {}
         }
     }
 
@@ -1505,6 +1553,7 @@ mod tests {
         s.edit_site("https://a.com", |site| *site = SiteSettings::default());
         assert!(s.sites.is_empty(), "a site with nothing of its own is forgotten");
         assert_eq!(site_key("about:blank"), None);
+        assert_eq!(site_key("file:///C:/a.html"), None);
     }
 
     #[test]
@@ -1640,6 +1689,15 @@ mod tests {
     }
 
     #[test]
+    fn whether_to_install_is_asked_once_even_after_a_reset() {
+        let mut old: SonariSettings = serde_json::from_str("{}").expect("a file of before");
+        assert!(!old.install_offered && !SonariSettings::first_run(true).install_offered);
+        old.install_offered = true;
+        old.reset();
+        assert!(old.install_offered);
+    }
+
+    #[test]
     fn a_reset_leaves_the_language_and_does_not_bring_the_welcome_back() {
         use super::*;
         let mut set = SonariSettings { language: Some(LanguagePreference::DeDe), favorites_bar: false, ..SonariSettings::default() };
@@ -1692,5 +1750,25 @@ mod tests {
         let id = set.profiles.add("Escola", Default::default(), Default::default(), false).unwrap();
         set.reset();
         assert!(set.profiles.get(&id).is_some() && !set.block_cookies);
+    }
+
+    #[test]
+    fn a_file_of_this_pc_keeps_its_own_choices() {
+        let page = "file:///C:/Users/a/Meu%20gravador.html?x=1#fim";
+        let mut set = SonariSettings::default();
+        set.edit_site(page, |site| site.set_permission(PermissionKind::Microphone, Some(Permission::Allow)));
+        assert_eq!(set.permission_for("file:///C:/Users/a/Meu%20gravador.html", PermissionKind::Microphone), Permission::Allow);
+        // Not the one beside it, nor what the engine says of every one of them.
+        for other in ["file:///C:/Users/a/Outro.html", "file:///", "file://"] {
+            assert_eq!(set.permission_for(other, PermissionKind::Microphone), Permission::Ask, "{other}");
+        }
+        let key = place_key(page).unwrap();
+        assert_eq!((key.as_str(), place_name(&key).as_str()), ("file:///C:/Users/a/Meu%20gravador.html", "Meu gravador.html"));
+        assert!(set.sites.contains_key(&key));
+        assert_eq!(place_name("file:///C:/Users/a/"), "a");
+        assert_eq!((place_key("https://www.a.com/b").as_deref(), place_name("a.com").as_str()), (Some("a.com"), "a.com"));
+        assert_eq!((place_key("about:blank"), place_key("file:///")), (None, None));
+        set.edit_site(page, |site| site.set_permission(PermissionKind::Microphone, None));
+        assert!(set.sites.is_empty());
     }
 }

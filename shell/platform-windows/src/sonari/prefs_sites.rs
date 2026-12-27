@@ -32,6 +32,8 @@ const BUTTONS_UP: f32 = 41.0;
 const BUTTON_H: f32 = 24.0;
 const BUTTON_LEAST: f32 = 80.0;
 const SEARCH: f32 = 170.0;
+/// The line over the words, of what every site gets: the microphone, the camera.
+const OVER_H: f32 = 38.0;
 /// Inside the box: how far a line is from its sides, where its icon and its words are in it, and
 /// what is kept at its end for the chevron.
 const LINE_IN: f32 = 6.0;
@@ -64,6 +66,17 @@ pub(super) fn place(text: &mut TextEngine, g: &mut PrefsGeom, page: &Page, shape
 
     // The words, and at the end of their line how the list is looked at, when it is long.
     let mut y = panel.y + px(WORDS_Y);
+    // The microphone or the camera of this PC, over all that is about the sites.
+    if let Some(row) = page.groups.iter().flat_map(|group| &group.rows).find(|row| row.key.is_device()) {
+        let label = fill(t.form_label, &[&row.label]);
+        let label_w = text.measure_width(&label, FontFace::Regular, body).ceil() + 2.0;
+        let from = left + label_w + px(6.0);
+        let control = RectF::new(from, y - px(2.0), control_width(text, &row.control, s).round().min(right - from), px(BUTTON_H));
+        g.words.push((label, RectF::new(left, control.y, label_w, control.height), Ink::Body));
+        g.rows.push(RowGeom { key: row.key, rect: control, control, label: RectF::default(), open: None });
+        y += px(OVER_H);
+    }
+    let words_y = y;
     let mut tools: Vec<(Key, f32)> = Vec::new();
     if list.has_tools() {
         for (key, several) in [(Key::ListOrder, list.orders.len() > 1), (Key::ListShow, list.shows.len() > 1)] {
@@ -92,7 +105,7 @@ pub(super) fn place(text: &mut TextEngine, g: &mut PrefsGeom, page: &Page, shape
         }
     }
     if taken > 0.0 {
-        let line = if beside { panel.y + px(WORDS_Y) } else { y + px(8.0) };
+        let line = if beside { words_y } else { y + px(8.0) };
         let mut end = right;
         for (key, w) in tools {
             let rect = RectF::new(end - w, line - px(2.0), w, px(BUTTON_H));
@@ -138,7 +151,7 @@ pub(super) fn place(text: &mut TextEngine, g: &mut PrefsGeom, page: &Page, shape
         return;
     }
     // What every other site gets, at the end of the line, its words before it as long as they fit.
-    let row = page.groups.iter().flat_map(|group| &group.rows).next();
+    let row = page.groups.iter().flat_map(|group| &group.rows).find(|row| !row.key.is_device());
     let check = row.is_some_and(|row| matches!(row.control, Control::Toggle(_)));
     let control = row.map_or(0.0, |row| if check { px(CHECK) } else { control_width(text, &row.control, s).round() });
     let label = row.map_or(String::new(), |row| if check { row.label.clone() } else { fill(t.form_label, &[&row.label]) });
@@ -308,14 +321,43 @@ mod tests {
     use shell_ports::FontSourcePort;
 
     const CAMERA: Topic = Topic::Permission(PermissionKind::Camera);
+    const SCREEN: Topic = Topic::Permission(PermissionKind::Screen);
 
     fn sample(count: usize) -> Sample {
+        sample_of(PermissionKind::Camera, count)
+    }
+
+    fn sample_of(kind: PermissionKind, count: usize) -> Sample {
         let mut sample = Sample::default();
         for n in 0..count {
-            sample.set.edit_site(&format!("https://site{n:03}.example/"), |own| own.set_permission(PermissionKind::Camera, Some(Permission::Allow)));
+            sample.set.edit_site(&format!("https://site{n:03}.example/"), |own| own.set_permission(kind, Some(Permission::Allow)));
         }
         sample.open = ["novo.example".to_string()].into();
         sample
+    }
+
+    /// The camera every site gets is over the words, wherever the rest is, and as wide as it can be
+    /// at most, whatever the maker called it.
+    #[test]
+    fn the_camera_every_site_gets_is_over_the_list() {
+        let mut with = sample(3);
+        with.set.camera_device = "Uma câmera de nome comprido demais para caber na linha, que o fabricante quis assim mesmo e ninguém encurtou (Edição Especial)".into();
+        let without = sample(0);
+        for lang in Language::ALL {
+            for (sample, adding) in [(&with, false), (&with, true), (&without, false), (&without, true)] {
+                let mut state = ListState::default();
+                state.adding = adding.then(|| TextField::new("a", 200));
+                let (page, g) = laid(&Place::Topic(CAMERA), sample, &state, false, 0.0, lang, 1.0);
+                let panel = g.panel.unwrap();
+                let row = &g.rows[0];
+                assert_eq!((row.key, page.groups[0].rows[0].key), (Key::CameraDevice, Key::CameraDevice));
+                assert!(row.control.y >= panel.y && row.control.right() <= panel.right() - 19.0, "{lang:?}: {:?} in {panel:?}", row.control);
+                assert!(row.control.width >= 120.0, "{lang:?}: {:?}", row.control);
+                let under = g.words.iter().filter(|(_, rect, ink)| matches!(ink, Ink::Body) && rect.y > row.control.y).map(|(_, rect, _)| rect.y).fold(f32::MAX, f32::min);
+                assert!(under >= row.control.bottom() && g.content.y > under, "{lang:?}");
+                assert_eq!(g.hit_on(&page, false, row.control.center_x(), row.control.center_y()), Some(PrefHit::Control(Key::CameraDevice)));
+            }
+        }
     }
 
     fn laid(place: &Place, sample: &Sample, state: &ListState, undo: bool, scroll: f32, lang: Language, s: f32) -> (Page, PrefsGeom) {
@@ -332,7 +374,7 @@ mod tests {
     /// Where Safari has them, at the same size of window.
     #[test]
     fn the_box_and_what_is_around_it_are_where_safaris_are() {
-        let (page, g) = laid(&Place::Topic(CAMERA), &sample(3), &ListState::default(), false, 0.0, Language::PtBr, 1.0);
+        let (page, g) = laid(&Place::Topic(SCREEN), &sample_of(PermissionKind::Screen, 3), &ListState::default(), false, 0.0, Language::PtBr, 1.0);
         let near = |rect: RectF, x: f32, y: f32, w: f32, h: f32| {
             assert!((rect.x - x).abs() <= 2.0 && (rect.y - y).abs() <= 2.0 && (rect.width - w).abs() <= 2.0 && (rect.height - h).abs() <= 2.0, "{rect:?} is not {x} {y} {w} {h}");
         };

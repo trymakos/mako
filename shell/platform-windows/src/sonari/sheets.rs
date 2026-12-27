@@ -4,8 +4,9 @@
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
 use shell_core::i18n::sonari_strings_in;
-use shell_core::sonari::settings::{Permission, PermissionKind};
+use shell_core::sonari::settings::{Permission, PermissionKind, place_key};
 
+use super::choosing::Place;
 use super::dialog::{self, Answer, Ask, AskKind, Part, Sheet};
 use super::{Damage, SonariApp, Surface};
 use crate::app_window::MakoAppWindow;
@@ -18,17 +19,30 @@ impl SonariApp {
         let web = self.surface() == Surface::Web;
         self.sheets
             .iter()
-            .position(|s| s.ask.tab == front && (web || matches!(s.ask.kind, AskKind::Files | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::App(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. })))
+            .position(|s| s.ask.tab == front && (web || matches!(s.ask.kind, AskKind::Files | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::App(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke | AskKind::Login(_))))
     }
 
     pub(super) fn ask(&mut self, window: &mut MakoAppWindow, ask: Ask) {
         let tab = ask.tab;
+        if let Some(answer) = self.given_before(&ask) {
+            return self.web.answer(ask.request, answer);
+        }
         self.sheets.push_back(Sheet::new(ask, std::time::Instant::now()));
         if self.tabs.active_id() == Some(tab) {
             self.take_sheet_focus(window);
         }
         self.list_dirty = true;
         self.mark_chrome();
+    }
+
+    /// What was answered already to the same question of the same page, where nothing is kept of it: a
+    /// page may ask for a microphone more than once to get the one chosen.
+    fn given_before(&self, ask: &Ask) -> Option<Answer> {
+        let AskKind::Permission(kind) = ask.kind else {
+            return None;
+        };
+        let place = place_key(&ask.url)?;
+        self.given.get(&ask.tab)?.iter().find(|(whose, of, _)| *of == kind && *whose == place).map(|(_, _, answer)| answer.clone())
     }
 
     /// The keyboard goes to the sheet, out of the page under it.
@@ -67,6 +81,8 @@ impl SonariApp {
         } else if sheet.ask.kind == AskKind::Help {
             // It was only to be read; the window had made room for it.
             self.damage.mark(Damage::Full);
+        } else if let AskKind::Login(was) = &sheet.ask.kind {
+            self.login_typed(window, was, [sheet.text(0), sheet.text(1), sheet.text(2)], &answer);
         } else if let AskKind::Password(login) = &sheet.ask.kind {
             self.password_answered(login, &answer);
         } else if matches!(sheet.ask.kind, AskKind::Downloads { .. }) {
@@ -76,6 +92,14 @@ impl SonariApp {
         } else if matches!(sheet.ask.kind, AskKind::Restart { .. }) {
             if matches!(answer, Answer::Accept(_)) {
                 self.shared.order(super::together::Order::Restart);
+            }
+        } else if matches!(sheet.ask.kind, AskKind::Settle { .. }) {
+            self.settle_answered(window, answer == Answer::Allow);
+        } else if matches!(sheet.ask.kind, AskKind::Unsettle { .. }) {
+            self.leave_answered(&answer);
+        } else if sheet.ask.kind == AskKind::Broke {
+            if answer == Answer::Allow {
+                self.copy_report();
             }
         } else if sheet.ask.kind == AskKind::Install {
             self.finish_install(answer == Answer::Allow);
@@ -114,6 +138,12 @@ impl SonariApp {
             Answer::Block => Permission::Deny,
             _ => return,
         };
+        if self.private
+            && super::devices::KINDS.contains(&kind)
+            && let Some(place) = place_key(&ask.url)
+        {
+            self.given.entry(ask.tab).or_default().push((place, kind, answer.clone()));
+        }
         self.keep_permission(window, ask.tab, &ask.url, kind, value);
     }
 
@@ -137,7 +167,7 @@ impl SonariApp {
     pub(super) fn drop_sheets(&mut self, tab: u64) {
         let mut n = 0;
         while n < self.sheets.len() {
-            if self.sheets[n].ask.tab == tab && !matches!(self.sheets[n].ask.kind, AskKind::Leave | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::App(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Password(_)) {
+            if self.sheets[n].ask.tab == tab && !matches!(self.sheets[n].ask.kind, AskKind::Leave | AskKind::Install | AskKind::Shortcut | AskKind::Engine(_) | AskKind::Remove(_) | AskKind::Favorite(_) | AskKind::Group(_) | AskKind::Profile(_) | AskKind::App(_) | AskKind::Help | AskKind::Downloads { .. } | AskKind::Restart { .. } | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke | AskKind::Password(_) | AskKind::Login(_)) {
                 if let Some(sheet) = self.sheets.remove(n) {
                     self.web.answer(sheet.ask.request, Answer::Cancel);
                 }
@@ -178,7 +208,7 @@ impl SonariApp {
                 pending = self.file_icons.is_coming(exe);
                 self.file_icons.get(exe)
             }),
-            AskKind::Files => self.own_icon.as_deref().and_then(|exe| {
+            AskKind::Files | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke => self.own_icon.as_deref().and_then(|exe| {
                 pending = self.file_icons.is_coming(exe);
                 self.file_icons.get(exe)
             }),
@@ -230,7 +260,7 @@ impl SonariApp {
         }
     }
 
-    pub(super) fn sheet_press(&mut self, x: f32, y: f32) {
+    pub(super) fn sheet_press(&mut self, window: &MakoAppWindow, x: f32, y: f32, shift: bool, double: bool) {
         let part = self.sheet_part(x, y);
         let Some(n) = self.front_sheet() else {
             return;
@@ -240,6 +270,7 @@ impl SonariApp {
             Some(Part::Field(_)) => {
                 sheet.focus = part;
                 sheet.pressed = None;
+                self.press_field(window, Place::Sheet, (x, y), shift, double);
             }
             // A pop-up opens as the button goes down.
             Some(part @ (Part::Folder | Part::Login)) => {

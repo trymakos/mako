@@ -443,6 +443,8 @@ impl super::SonariApp {
         if m.get("k").and_then(Value::as_str) != Some("open") {
             return;
         }
+        // It was heard: without this the page has the engine show its own list.
+        self.web.post_json(tab, &json!({"sonari": "sel", "k": "up"}).to_string());
         let rows = select_rows(m);
         let chosen = m.get("at").and_then(Value::as_i64).unwrap_or(-1) as i32;
         let rect = self.field_rect(m);

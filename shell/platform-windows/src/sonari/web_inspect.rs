@@ -191,6 +191,7 @@ impl Web {
             reading: Rc::new(Cell::new(Reading::No)),
             bare: Rc::new(Cell::new(true)),
             sheet: None,
+            devices: None,
             ear: work::Ear::default(),
             frames: media::Frames::default(),
         };

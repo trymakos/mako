@@ -130,7 +130,8 @@ pub(super) fn wanted(text: &mut TextEngine, page: &Page, t: &SonariStrings, s: f
         return TALL;
     }
     let state = ListState::default();
-    let shape = Shape { scroll: 0.0, side_scroll: 0.0, inside: false, searching: false, state: &state, undo: false, end: 0.0 };
+    // One with a mark of its own is inside a section: its heading and the way back are counted.
+    let shape = Shape { scroll: 0.0, side_scroll: 0.0, inside: page.mark.is_some(), searching: false, state: &state, undo: false, end: 0.0 };
     let area = RectF::new(0.0, 0.0, (WIDTH * s).round(), (TALL * s).round());
     let tall = CHROME + (lay_out(text, area, s, page, &shape, t).height / s).ceil();
     if page.style == Style::Cards { tall.min(TALL) } else { tall }

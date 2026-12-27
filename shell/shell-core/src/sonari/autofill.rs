@@ -260,6 +260,46 @@ pub enum PasswordOutcome {
     Update,
 }
 
+/// What a saved sign-in is known by where its site and its user name must not be written: the
+/// address of its page.
+pub fn login_key(origin: &str, username: &str) -> String {
+    // FNV-1a. It only tells one from another; it hides nothing from who has this PC.
+    let bytes = origin.bytes().chain([0]).chain(username.bytes());
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// Whether `text` could be a [`login_key`].
+pub fn is_login_key(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The origin of a site as a person types it: `example.com`, or a whole address. None for what
+/// names no site.
+pub fn typed_origin(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return None;
+    }
+    let address = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    let origin = origin_of(&address)?;
+    let authority = origin.split_once("://")?.1;
+    let host = authority.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(authority, |(host, _)| host);
+    (host == "localhost" || host.starts_with('[') || host.trim_matches('.').contains('.')).then_some(origin)
+}
+
+/// Why a sign-in typed by hand was not kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginRefused {
+    /// What was typed names no site.
+    Site,
+    Password,
+    /// The site has a password for this user name already, under this key.
+    Taken(String),
+    /// The one being changed is gone.
+    Gone,
+}
+
 /// The origin (`scheme://host[:port]`) of `url`, lower case; none for anything but HTTP(S).
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -441,6 +481,46 @@ impl AutoFillStore {
             }),
         }
         trim(&mut self.logins, MOST_LOGINS, |l| (l.uses, l.last));
+    }
+
+    /// The saved sign-in known by `key` ([`login_key`]).
+    pub fn login(&self, key: &str) -> Option<&Login> {
+        self.logins.iter().find(|l| login_key(&l.origin, &l.username) == key)
+    }
+
+    /// Keeps a sign-in typed by hand; what it is known by.
+    pub fn add_login(&mut self, site: &str, username: &str, password: &str, now: i64) -> Result<String, LoginRefused> {
+        let origin = typed_origin(site).ok_or(LoginRefused::Site)?;
+        if password.is_empty() {
+            return Err(LoginRefused::Password);
+        }
+        let username = username.trim();
+        let key = login_key(&origin, username);
+        if self.login(&key).is_some() {
+            return Err(LoginRefused::Taken(key));
+        }
+        self.save_login(&origin, username, password, now);
+        Ok(key)
+    }
+
+    /// Changes the sign-in known by `key`, which keeps how much it was used; what it is known by
+    /// from now on. It never takes the place of another.
+    pub fn change_login(&mut self, key: &str, site: &str, username: &str, password: &str, now: i64) -> Result<String, LoginRefused> {
+        let origin = typed_origin(site).ok_or(LoginRefused::Site)?;
+        if password.is_empty() {
+            return Err(LoginRefused::Password);
+        }
+        let username = username.trim();
+        let new = login_key(&origin, username);
+        if new != key && self.login(&new).is_some() {
+            return Err(LoginRefused::Taken(new));
+        }
+        let login = self.logins.iter_mut().find(|l| login_key(&l.origin, &l.username) == key).ok_or(LoginRefused::Gone)?;
+        login.origin = origin;
+        login.username = username.to_string();
+        login.password = password.to_string();
+        login.last = now;
+        Ok(new)
     }
 
     /// Counts a use of the saved sign-in for `origin` and `username`.
@@ -644,6 +724,53 @@ mod tests {
         assert_eq!(origin_of("https://user@a.example/"), Some("https://a.example".into()));
         assert_eq!(origin_of("file:///C:/x"), None);
         assert_eq!(site_of("https://www.a.example"), "a.example");
+    }
+
+    #[test]
+    fn a_site_typed_by_hand_is_its_origin() {
+        for (typed, origin) in [
+            ("example.com", "https://example.com"),
+            (" Example.com/login?x=1 ", "https://example.com"),
+            ("http://localhost:8602/a", "http://localhost:8602"),
+            ("192.168.0.1", "https://192.168.0.1"),
+            ("https://www.example.com:443", "https://www.example.com"),
+        ] {
+            assert_eq!(typed_origin(typed).as_deref(), Some(origin), "{typed}");
+        }
+        for typed in ["", "  ", "exemplo", "two words.com", "file:///C:/x", "ftp://example.com", "."] {
+            assert_eq!(typed_origin(typed), None, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_password_typed_by_hand_is_added_and_never_over_another() {
+        let mut store = AutoFillStore::default();
+        let key = store.add_login("site.example", " ana ", "one", 5).unwrap();
+        assert!(is_login_key(&key));
+        assert_eq!(store.login(&key).map(|l| (l.origin.as_str(), l.username.as_str(), l.password.as_str())), Some(("https://site.example", "ana", "one")));
+        assert_eq!(store.add_login("https://site.example/x", "ana", "two", 6), Err(LoginRefused::Taken(key.clone())));
+        assert_eq!(store.login(&key).unwrap().password, "one", "the one there is stays as it was");
+        assert_eq!(store.add_login("nowhere", "a", "b", 6), Err(LoginRefused::Site));
+        assert_eq!(store.add_login("site.example", "bia", "", 6), Err(LoginRefused::Password));
+        assert!(store.add_login("site.example", "", "no name", 6).is_ok(), "a site may ask only for a password");
+    }
+
+    #[test]
+    fn a_saved_password_is_changed_and_keeps_its_use() {
+        let mut store = AutoFillStore::default();
+        store.save_login("https://site.example", "ana", "one", 1);
+        store.used_login("https://site.example", "ana", 2);
+        store.save_login("https://site.example", "bia", "x", 1);
+        let key = login_key("https://site.example", "ana");
+        let same = store.change_login(&key, "https://site.example", "ana", "two", 9).unwrap();
+        assert_eq!(same, key, "the password alone leaves it known as before");
+        assert_eq!(store.login(&key).map(|l| (l.password.as_str(), l.uses, l.last)), Some(("two", 1, 9)));
+        let bia = login_key("https://site.example", "bia");
+        assert_eq!(store.change_login(&key, "site.example", "bia", "z", 9), Err(LoginRefused::Taken(bia)));
+        let moved = store.change_login(&key, "other.example", "ana", "two", 9).unwrap();
+        assert!(store.login(&key).is_none() && store.login(&moved).is_some());
+        assert_eq!(store.logins.len(), 2);
+        assert_eq!(store.change_login(&key, "site.example", "ana", "two", 9), Err(LoginRefused::Gone));
     }
 
     #[test]

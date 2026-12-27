@@ -14,6 +14,7 @@ use shell_core::sonari::settings::{OpensWith, SearchEngine, SonariSettings, Them
 use shell_core::sonari::translate::{self as tongues, Pack, megabytes};
 use shell_core::sonari::{OwnPage, START_URL};
 
+use super::dialog::AskKind;
 use super::glass_layer::GlassLayer;
 use super::glide::Scrolls;
 use super::import::{Browser, File, Outcome};
@@ -284,7 +285,7 @@ impl SonariApp {
     /// Tells who has Sonari already what is new in it, once, and offers the languages it translates.
     pub(super) fn tell_news(&mut self, window: &mut MakoAppWindow) {
         let set = self.settings();
-        if self.private {
+        if self.private || self.sheets.iter().any(|s| matches!(s.ask.kind, AskKind::Settle { .. } | AskKind::Unsettle { .. })) {
             return;
         }
         if set.has_news(news::OF) {

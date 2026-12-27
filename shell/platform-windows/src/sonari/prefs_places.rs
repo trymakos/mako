@@ -4,8 +4,9 @@
 //! seen are what Back and Forward go through.
 
 use shell_core::sonari::SETTINGS_URL;
+use shell_core::sonari::autofill::is_login_key;
 use shell_core::sonari::profiles;
-use shell_core::sonari::settings::site_key;
+use shell_core::sonari::settings::{file_key, site_key};
 use shell_core::sonari::site_list::{Topic, typed_site};
 use shell_core::sonari::web_apps;
 
@@ -45,6 +46,8 @@ pub(super) enum Place {
     /// One site, by the key its settings are kept under, with all it can be set to.
     Site(String),
     Kept(Kept),
+    /// One saved password, by its key.
+    Login(String),
     /// The search engines added by hand.
     Engines,
     /// The sites searched in from the address field.
@@ -101,7 +104,7 @@ impl Place {
         match self {
             Self::Pane(pane) => *pane,
             Self::Sites | Self::Site(_) | Self::Topic(_) => Pane::Websites,
-            Self::Kept(Kept::Passwords) => Pane::Passwords,
+            Self::Kept(Kept::Passwords) | Self::Login(_) => Pane::Passwords,
             Self::Kept(_) => Pane::AutoFill,
             Self::Engines | Self::Quick => Pane::Search,
             Self::Data => Pane::Privacy,
@@ -117,6 +120,7 @@ impl Place {
     pub(super) fn up(&self) -> Option<Self> {
         match self {
             Self::Site(_) => Some(Self::Sites),
+            Self::Login(_) => Some(Self::Kept(Kept::Passwords)),
             Self::Kept(_) | Self::Engines | Self::Quick | Self::Data | Self::Offers | Self::Translation | Self::Keys => Some(Self::of(self.pane())),
             _ => None,
         }
@@ -124,7 +128,7 @@ impl Place {
 
     /// How far inside its section it is.
     fn depth(&self) -> u8 {
-        u8::from(self.up().is_some())
+        self.up().map_or(0, |up| 1 + up.depth())
     }
 
     pub(super) fn address(&self) -> String {
@@ -142,6 +146,7 @@ impl Place {
             Self::Translation => format!("{SETTINGS_URL}/{pane}/{TRANSLATION}"),
             Self::Keys => format!("{SETTINGS_URL}/{pane}/{KEYS}"),
             Self::Offers => format!("{SETTINGS_URL}/{pane}/{OFFERS}"),
+            Self::Login(key) => format!("{SETTINGS_URL}/{pane}/{key}"),
             Self::Extension(id) | Self::App(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
             Self::Profile(id) if id == profiles::FIRST => format!("{SETTINGS_URL}/{pane}/{FIRST_PROFILE}"),
             Self::Profile(id) => format!("{SETTINGS_URL}/{pane}/{id}"),
@@ -159,11 +164,12 @@ impl Place {
         let inside = match (pane, first.as_str()) {
             (_, "") => None,
             (Pane::Websites, ALL_SITES) => Some(Self::Sites),
-            (Pane::Websites, ONE_SITE) => typed_site(after.trim_start_matches('/')).map(Self::Site),
+            (Pane::Websites, ONE_SITE) => Some(after.trim_start_matches('/')).and_then(|site| file_key(site).or_else(|| typed_site(site))).map(Self::Site),
             (Pane::Websites, CHROME_SITE) => after.split_once("site=").and_then(|(_, url)| site_key(url.split('&').next()?)).map(Self::Site),
             (Pane::Websites, slug) => Topic::from_slug(slug).map(Self::Topic),
             (Pane::AutoFill, slug) => Kept::ALL.into_iter().find(|kept| kept.slug() == slug).map(Self::Kept),
             (Pane::Passwords, PASSWORDS) => Some(Self::Kept(Kept::Passwords)),
+            (Pane::Passwords, key) if is_login_key(key) => Some(Self::Login(key.to_string())),
             (Pane::Search, ENGINES) => Some(Self::Engines),
             (Pane::Search, QUICK) => Some(Self::Quick),
             (Pane::Privacy, DATA) => Some(Self::Data),
@@ -265,9 +271,10 @@ mod tests {
         places.extend([Place::Sites, Place::Engines, Place::Quick, Place::Data, Place::App("a1".into()), Place::App("a12".into())]);
         places.extend([profiles::FIRST, "p1", "p23"].into_iter().flat_map(|id| [Place::Profile(id.into()), Place::ProfileExtensions(id.into())]));
         places.extend(Topic::ALL.map(Place::Topic));
-        places.extend(["example.com", "localhost:8080", "news.example.com"].map(|site| Place::Site(site.into())));
+        places.extend(["example.com", "localhost:8080", "news.example.com", "file:///C:/Users/a/Meu%20gravador.html"].map(|site| Place::Site(site.into())));
         places.extend(Kept::ALL.map(Place::Kept));
         places.push(Place::Offers);
+        places.push(Place::Login("0123456789abcdef".into()));
         places.push(Place::Translation);
         places.push(Place::Keys);
         places.push(Place::Extension("abcdefghijklmnopabcdefghijklmnop".into()));

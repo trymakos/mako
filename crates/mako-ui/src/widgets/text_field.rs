@@ -1,11 +1,14 @@
 //! Platform-agnostic single-line text field: caret, keyboard & pointer selection, word motion,
 //! and clipboard trait (zero Win32 dependencies, zero idle cost).
 
+use std::cell::Cell;
+
 use crate::canvas::Canvas;
 use crate::color::with_alpha;
 use crate::geom::RectF;
 use crate::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
-use crate::text::{FontFace, TextEngine};
+use crate::script;
+use crate::text::{Edges, FontFace, TextEngine};
 use crate::tokens::{CornerRadius, ThemeTokens, Typography};
 use crate::widgets::state::{Key, Modifiers};
 
@@ -42,6 +45,75 @@ pub struct FieldStyle {
 /// The text engine's inset of editable text from its rectangle, in pixels.
 const TEXT_INSET: f32 = 4.0;
 
+/// What each letter of a hidden text (a password) is drawn as.
+const DOT: &str = "\u{2022}";
+
+/// How fast the words come from under an end of the field while the pointer is held past it:
+/// pixels a second for each pixel it is past, and the slowest and the fastest of it.
+const PULL: f32 = 8.0;
+const PULL_RANGE: (f32, f32) = (90.0, 2400.0);
+
+/// Where a field's words were drawn the last time, which is where the pointer finds them.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// The room of the words.
+    left: f32,
+    width: f32,
+    face: FontFace,
+    size_px: f32,
+    hidden: bool,
+    /// How far they are scrolled: kept from one frame to the next, so that they stay still under
+    /// the pointer.
+    scroll: f32,
+}
+
+/// It is of the view and not of what is written: two fields that say the same are equal.
+#[derive(Clone, Debug, Default)]
+struct View(Cell<Option<Seen>>);
+
+impl PartialEq for View {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for View {}
+
+impl View {
+    fn scroll(&self) -> f32 {
+        self.0.get().map_or(0.0, |seen| seen.scroll)
+    }
+}
+
+/// Words being chosen with the pointer, its button held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Choosing {
+    /// What the press itself chose, which stays chosen wherever the pointer goes.
+    from: (usize, usize),
+    by_word: bool,
+    /// How far past the words in sight the pointer is, with more of them there: less than nothing
+    /// on the left.
+    past: f32,
+}
+
+impl Choosing {
+    /// Whether words are coming from under an end of the field, a step at a time.
+    pub fn pulls(&self) -> bool {
+        self.past != 0.0
+    }
+}
+
+/// The letter's edge nearest to `at`, of those in sight.
+fn nearest(edges: &Edges, at: f32, seen: &Seen) -> usize {
+    let sight = seen.scroll - 0.5..=seen.scroll + seen.width + 0.5;
+    if let Some(end) = edges.past(at) {
+        return end;
+    }
+    let stops = edges.stops().filter(|(_, edge)| sight.contains(edge));
+    let near = stops.min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()));
+    near.map_or_else(|| edges.nearest(at), |(index, _)| index)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharClass {
     Space,
@@ -52,7 +124,7 @@ enum CharClass {
 fn class_of(ch: char) -> CharClass {
     if ch.is_whitespace() {
         CharClass::Space
-    } else if ch.is_alphanumeric() || ch == '_' {
+    } else if ch.is_alphanumeric() || ch == '_' || script::is_inside(ch) {
         CharClass::Word
     } else {
         CharClass::Other
@@ -65,6 +137,7 @@ pub struct TextField {
     cursor: usize,
     anchor: usize,
     max_chars: usize,
+    view: View,
 }
 
 impl TextField {
@@ -171,9 +244,14 @@ impl TextField {
     }
 
     pub fn select_word(&mut self, index: usize) {
+        (self.anchor, self.cursor) = self.word_around(index);
+    }
+
+    /// Where the word with the letter `index` begins and ends.
+    fn word_around(&self, index: usize) -> (usize, usize) {
         let chars: Vec<char> = self.text.chars().collect();
         if chars.is_empty() {
-            return;
+            return (0, 0);
         }
         let at = index.min(chars.len() - 1);
         let class = class_of(chars[at]);
@@ -184,8 +262,7 @@ impl TextField {
         while to < chars.len() && class_of(chars[to]) == class {
             to += 1;
         }
-        self.anchor = from;
-        self.cursor = to;
+        (from, to)
     }
 
     fn remove(&mut self, from: usize, to: usize) -> bool {
@@ -258,6 +335,12 @@ impl TextField {
         self.move_to(target, extend)
     }
 
+    /// Whether what follows is to the left: Left and Right go the way the words are read.
+    fn goes_left(&self) -> bool {
+        let hidden = self.view.0.get().is_some_and(|seen| seen.hidden);
+        !hidden && script::reads_from_right(&self.text)
+    }
+
     /// Processes a platform-agnostic key press while focused.
     pub fn key(
         &mut self,
@@ -283,8 +366,8 @@ impl TextField {
             }
         };
         match key {
-            Key::Left => moved(self.step(false, mods.shift, mods.ctrl)),
-            Key::Right => moved(self.step(true, mods.shift, mods.ctrl)),
+            Key::Left => moved(self.step(self.goes_left(), mods.shift, mods.ctrl)),
+            Key::Right => moved(self.step(!self.goes_left(), mods.shift, mods.ctrl)),
             Key::Home => moved(self.move_to(0, mods.shift)),
             Key::End => moved(self.move_to(usize::MAX, mods.shift)),
             Key::Backspace => edited(self.delete_back(mods.ctrl)),
@@ -325,17 +408,99 @@ impl TextField {
         }
     }
 
-    fn boundaries(&self, engine: &mut TextEngine, style: &FieldStyle) -> Vec<f32> {
-        let mut edges = Vec::with_capacity(self.len() + 1);
-        let mut x = 0.0;
-        edges.push(x);
-        for ch in self.text.chars() {
-            x += engine.measure_width(ch.encode_utf8(&mut [0; 4]), style.face, style.size_px);
-            edges.push(x);
+    /// Where its letters are.
+    fn edges(&self, engine: &mut TextEngine, face: FontFace, size_px: f32, hidden: bool) -> Edges {
+        if hidden {
+            return engine.letter_edges(&DOT.repeat(self.len()), face, size_px);
         }
-        edges
+        engine.letter_edges(&self.text, face, size_px)
     }
 
+    /// The button went down at `x`, in the pixels the field was drawn in: the caret goes there, or
+    /// with `extend` what is chosen goes up to there. Two `clicks` choose a word, and three all of
+    /// it. What it holds is for [`Self::choose_at`]; nothing when the field was never drawn.
+    pub fn press_at(&mut self, engine: &mut TextEngine, x: f32, clicks: u8, extend: bool) -> Option<Choosing> {
+        let seen = self.view.0.get()?;
+        let edges = self.edges(engine, seen.face, seen.size_px, seen.hidden);
+        let at = seen.scroll + x - seen.left;
+        match clicks {
+            0 | 1 => _ = self.move_to(nearest(&edges, at, &seen), extend),
+            2 => (self.anchor, self.cursor) = self.word_at(&edges, at, &seen),
+            _ => self.select_all(),
+        }
+        let from = if clicks < 2 { (self.anchor, self.anchor) } else { (self.anchor, self.cursor) };
+        Some(Choosing { from, by_word: clicks == 2, past: 0.0 })
+    }
+
+    /// The word under `at`. A hidden text is one: where its words end is nobody's business.
+    fn word_at(&self, edges: &Edges, at: f32, seen: &Seen) -> (usize, usize) {
+        if seen.hidden {
+            return (0, self.len());
+        }
+        self.word_around(edges.letter_at(at))
+    }
+
+    /// The pointer is at `x` with the button held: what is chosen goes up to there. Whether that
+    /// changed anything.
+    pub fn choose_at(&mut self, engine: &mut TextEngine, x: f32, choosing: &mut Choosing) -> bool {
+        let Some(seen) = self.view.0.get() else {
+            return false;
+        };
+        let edges = self.edges(engine, seen.face, seen.size_px, seen.hidden);
+        let most = edges.width() - seen.width;
+        let within = x - seen.left;
+        choosing.past = if within < 0.0 && seen.scroll > 0.0 {
+            within
+        } else if within > seen.width && seen.scroll < most {
+            within - seen.width
+        } else {
+            0.0
+        };
+        self.choose_to(&edges, seen.scroll + within.clamp(0.0, seen.width), &seen, choosing)
+    }
+
+    fn choose_to(&mut self, edges: &Edges, at: f32, seen: &Seen, choosing: &Choosing) -> bool {
+        let before = (self.anchor, self.cursor);
+        let (first, last) = if choosing.by_word {
+            self.word_at(edges, at, seen)
+        } else {
+            let index = nearest(edges, at, seen);
+            (index, index)
+        };
+        let len = self.len();
+        let from = (choosing.from.0.min(len), choosing.from.1.min(len));
+        (self.anchor, self.cursor) = if first < from.0 { (from.1, first) } else { (from.0, last.max(from.1)) };
+        (self.anchor, self.cursor) != before
+    }
+
+    /// `dt` seconds went by with the pointer held past an end of the field: more words come from
+    /// under it, and are chosen. False, and no more of it, once the last of them is there.
+    pub fn pull(&mut self, engine: &mut TextEngine, choosing: &mut Choosing, dt: f32) -> bool {
+        let Some(mut seen) = self.view.0.get().filter(|_| choosing.pulls()) else {
+            choosing.past = 0.0;
+            return false;
+        };
+        let edges = self.edges(engine, seen.face, seen.size_px, seen.hidden);
+        let most = (edges.width() - seen.width).max(0.0);
+        let by = (choosing.past.abs() * PULL).clamp(PULL_RANGE.0, PULL_RANGE.1) * dt;
+        let to = (seen.scroll + by.copysign(choosing.past)).clamp(0.0, most);
+        let moved = to != seen.scroll;
+        seen.scroll = to;
+        self.view.0.set(Some(seen));
+        let end = if choosing.past < 0.0 { to } else { to + seen.width };
+        self.choose_to(&edges, end, &seen, choosing);
+        if to <= 0.0 || to >= most {
+            choosing.past = 0.0;
+        }
+        moved
+    }
+
+    /// Whether `x` is past the room of the words, where what clears the field is.
+    pub fn is_past(&self, x: f32) -> bool {
+        self.view.0.get().is_some_and(|seen| x > seen.left + seen.width + TEXT_INSET)
+    }
+
+    /// The letter's edge nearest to `x` of the window, for a field drawn in `rect`.
     pub fn index_at(
         &self,
         engine: &mut TextEngine,
@@ -343,15 +508,8 @@ impl TextField {
         x: f32,
         style: &FieldStyle,
     ) -> usize {
-        let edges = self.boundaries(engine, style);
-        let caret = edges[self.cursor.min(edges.len() - 1)];
-        let scroll = (caret - (rect.width - TEXT_INSET * 2.0)).max(0.0);
-        let local = x - (rect.x + TEXT_INSET - scroll);
-        edges
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - local).abs().total_cmp(&(b.1 - local).abs()))
-            .map_or(0, |(index, _)| index)
+        let edges = self.edges(engine, style.face, style.size_px, false);
+        edges.nearest(x - (rect.x + TEXT_INSET - self.view.scroll()))
     }
 
     pub fn draw(
@@ -363,6 +521,34 @@ impl TextField {
         focused: bool,
         placeholder: &str,
     ) {
+        self.draw_as(engine, canvas, rect, style, focused, placeholder, false);
+    }
+
+    /// [`Self::draw`] with a dot for each letter, for a password.
+    pub fn draw_hidden(
+        &self,
+        engine: &mut TextEngine,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        style: &FieldStyle,
+        focused: bool,
+    ) {
+        self.draw_as(engine, canvas, rect, style, focused, "", true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_as(
+        &self,
+        engine: &mut TextEngine,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        style: &FieldStyle,
+        focused: bool,
+        placeholder: &str,
+        hidden: bool,
+    ) {
+        let dots = hidden.then(|| DOT.repeat(self.len()));
+        let text = dots.as_deref().unwrap_or(&self.text);
         let inner = RectF::new(
             rect.x + TEXT_INSET,
             rect.y,
@@ -379,10 +565,24 @@ impl TextField {
                 style.placeholder,
             );
         }
+        let mut seen = Seen {
+            left: inner.x,
+            width: inner.width,
+            face: style.face,
+            size_px: style.size_px,
+            hidden,
+            scroll: 0.0,
+        };
         if focused {
+            let edges = engine.letter_edges(text, style.face, style.size_px);
+            let caret = edges.caret(self.cursor);
+            let most = (edges.width() - inner.width).max(0.0);
+            // No further than it takes to see the caret.
+            let scroll = self.view.scroll().max(caret - inner.width).min(caret).clamp(0.0, most);
+            seen.scroll = scroll;
             engine.draw_editable_text(
                 canvas,
-                &self.text,
+                text,
                 rect,
                 style.face,
                 style.size_px,
@@ -391,17 +591,20 @@ impl TextField {
                 style.selection,
                 self.cursor,
                 style.caret,
+                &edges,
+                scroll,
             );
         } else {
             engine.draw_text_in_rect(
                 canvas,
-                &self.text,
+                text,
                 inner,
                 style.face,
                 style.size_px,
                 style.text,
             );
         }
+        self.view.0.set(Some(seen));
     }
 }
 
@@ -694,6 +897,118 @@ mod tests {
         let mut bounded = TextField::new("abcdefgh", 5);
         assert_eq!(bounded.text(), "abcde");
         assert_eq!(bounded.char('x'), FieldEvent::Kept);
+    }
+
+    /// Draws `field` in a room for ten letters, of six pixels each, that begin at x = 14.
+    fn drawn(field: &TextField, engine: &mut TextEngine, focused: bool) -> Vec<u32> {
+        let mut pixels = vec![0u32; 100 * 20];
+        let mut canvas = Canvas::new(&mut pixels, 100, 20);
+        let style = FieldStyle {
+            face: FontFace::Regular,
+            size_px: 9.0,
+            text: !0,
+            placeholder: !0,
+            selection: 0xFF_0000FF,
+            caret: 0xFF_00FF00,
+        };
+        field.draw(engine, &mut canvas, RectF::new(10.0, 0.0, 68.0, 20.0), &style, focused, "");
+        pixels
+    }
+
+    #[test]
+    fn dragging_chooses_what_the_pointer_goes_over() {
+        let (mut engine, mut field) = (TextEngine::default(), TextField::new("abcdefghi", 0));
+        assert_eq!(field.press_at(&mut engine, 20.0, 1, false), None, "never seen, it has no place");
+        drawn(&field, &mut engine, true);
+        let mut held = field.press_at(&mut engine, 14.0 + 6.0 * 3.0, 1, false).expect("a place");
+        assert_eq!((field.cursor(), field.selection()), (3, None));
+        assert!(field.choose_at(&mut engine, 14.0 + 6.0 * 6.0 + 1.0, &mut held));
+        assert_eq!(field.selected_text(), "def");
+        assert!(!field.choose_at(&mut engine, 14.0 + 6.0 * 6.0 - 1.0, &mut held), "the same letters");
+        // Back over where it began, to the other side of it.
+        field.choose_at(&mut engine, 14.0 + 6.0, &mut held);
+        assert_eq!((field.selected_text(), field.cursor()), ("bc", 1));
+        // Past either end, all there is on that side.
+        field.choose_at(&mut engine, -400.0, &mut held);
+        assert_eq!(field.selected_text(), "abc");
+        field.choose_at(&mut engine, 900.0, &mut held);
+        assert_eq!(field.selected_text(), "defghi");
+        assert!(!held.pulls(), "it is all in sight");
+        // With Shift it goes on from where it began.
+        let mut held = field.press_at(&mut engine, 14.0 + 6.0 * 5.0, 1, true).expect("a place");
+        assert_eq!(field.selected_text(), "de");
+        field.choose_at(&mut engine, 14.0 + 6.0 * 4.0, &mut held);
+        assert_eq!(field.selected_text(), "d");
+        // What is written meanwhile may leave less than there was.
+        field.set_text("ab");
+        field.choose_at(&mut engine, 14.0, &mut held);
+        assert_eq!(field.selected_text(), "ab");
+    }
+
+    #[test]
+    fn two_clicks_go_word_by_word_and_three_choose_it_all() {
+        let (mut engine, mut field) = (TextEngine::default(), TextField::new("um do tre", 0));
+        drawn(&field, &mut engine, true);
+        // On the right half of its last letter it is still that word.
+        let mut held = field.press_at(&mut engine, 14.0 + 6.0 * 4.9, 2, false).expect("a place");
+        assert_eq!(field.selected_text(), "do");
+        field.choose_at(&mut engine, 14.0 + 6.0 * 7.2, &mut held);
+        assert_eq!(field.selected_text(), "do tre");
+        field.choose_at(&mut engine, 14.0 + 3.0, &mut held);
+        assert_eq!((field.selected_text(), field.cursor()), ("um do", 0));
+        let mut held = field.press_at(&mut engine, 14.0 + 3.0, 3, false).expect("a place");
+        field.choose_at(&mut engine, 14.0 + 6.0 * 4.0, &mut held);
+        assert_eq!(field.selected_text(), "um do tre");
+        assert!(TextField::new("", 0) == TextField::new("", 0) && field != TextField::new("um", 0));
+    }
+
+    #[test]
+    fn a_long_text_stays_still_under_the_pointer_and_comes_when_it_is_past_the_end() {
+        let long = "0123456789".repeat(4);
+        let (mut engine, mut field) = (TextEngine::default(), TextField::new(&long, 0));
+        // With the caret at its end, the last ten letters are in sight.
+        drawn(&field, &mut engine, true);
+        let mut held = field.press_at(&mut engine, 14.0 + 6.0 * 4.0, 1, false).expect("a place");
+        assert_eq!(field.cursor(), 34);
+        drawn(&field, &mut engine, true);
+        field.choose_at(&mut engine, 14.0 + 6.0 * 7.0, &mut held);
+        assert_eq!(field.selected_text(), "456", "the words did not move with the caret");
+        // Past the left end they come, a step at a time, and stop at the first.
+        field.choose_at(&mut engine, -10.0, &mut held);
+        assert_eq!((field.cursor(), held.pulls()), (30, true));
+        let mut last = field.cursor();
+        let mut steps = 0;
+        while field.pull(&mut engine, &mut held, 1.0 / 60.0) {
+            drawn(&field, &mut engine, true);
+            assert!(field.cursor() <= last && last - field.cursor() <= 1, "a letter at a time");
+            (last, steps) = (field.cursor(), steps + 1);
+        }
+        assert!((40..120).contains(&steps) && !held.pulls(), "{steps}");
+        assert_eq!((field.cursor(), field.selected_text().len()), (0, 34));
+        // Not typed in, it is seen from its start again.
+        drawn(&field, &mut engine, false);
+        field.press_at(&mut engine, 14.0 + 6.0 * 2.0, 1, false);
+        assert_eq!(field.cursor(), 2);
+    }
+
+    #[test]
+    fn a_password_is_chosen_by_its_dots_and_as_one_word() {
+        let (mut engine, mut field) = (TextEngine::default(), TextField::new("a b", 0));
+        let mut pixels = vec![0u32; 100 * 20];
+        let style = FieldStyle {
+            face: FontFace::Regular,
+            size_px: 9.0,
+            text: !0,
+            placeholder: !0,
+            selection: 0xFF_0000FF,
+            caret: 0xFF_00FF00,
+        };
+        let mut canvas = Canvas::new(&mut pixels, 100, 20);
+        field.draw_hidden(&mut engine, &mut canvas, RectF::new(10.0, 0.0, 68.0, 20.0), &style, true);
+        field.press_at(&mut engine, 14.0 + 1.0, 2, false);
+        assert_eq!(field.selected_text(), "a b");
+        field.press_at(&mut engine, 14.0 + 6.0, 1, false);
+        assert_eq!(field.cursor(), 1);
     }
 
     #[test]

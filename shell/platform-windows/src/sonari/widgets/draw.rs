@@ -882,19 +882,31 @@ impl Scene {
         for (n, row) in rows.iter().enumerate().skip(first).take(seen) {
             let face = writing::note_face(text, row);
             let rect = RectF::new(inside.x, inside.y + line * (n - first) as f32, inside.width, line);
-            let mut along = |to: usize| self.text.measure_width(&text[row.start..to.clamp(row.start, row.end)], face, size);
+            let edges = self.text.letter_edges(writing::row_words(text, row), face, size);
+            let letters = |to: usize| text[row.start..to.clamp(row.start, row.end)].chars().count();
             if chosen.start < row.end && chosen.end > row.start || (chosen.contains(&row.start) && row.is_empty()) {
                 // A line that ends among the words chosen shows that its end is too.
                 let past = if chosen.end > row.end { 4.0 * s } else { 0.0 };
-                let (from, to) = (along(chosen.start), (along(chosen.end) + past).min(inside.width + past));
-                canvas.fill_rounded_rect(RectF::new(rect.x + from, rect.y, (to - from).max(2.0), line), 3.0 * s, with_alpha(ink.accent(), 0.38));
+                let (from, to) = (letters(chosen.start), letters(chosen.end));
+                let mut pieces = edges.pieces(from, to);
+                let end = edges.caret(to);
+                match pieces.iter_mut().find(|piece| piece.0 == end || piece.1 == end) {
+                    Some(piece) if piece.0 == end && piece.1 != end => piece.0 -= past,
+                    Some(piece) => piece.1 += past,
+                    None => pieces.push((end, end + past)),
+                }
+                for (from, to) in pieces {
+                    let to = to.min(inside.width + past);
+                    canvas.fill_rounded_rect(RectF::new(rect.x + from, rect.y, (to - from).max(2.0), line), 3.0 * s, with_alpha(ink.accent(), 0.38));
+                }
             }
             if let Some((_, caret)) = caret.filter(|(at, _)| *at == n) {
-                let x = (rect.x + along(caret).min(inside.width)).round();
+                let x = (rect.x + edges.caret(letters(caret)).min(inside.width)).round();
                 canvas.fill_rect(RectF::new(x, rect.y + 2.0 * s, (1.5 * s).round().max(1.0), line - 4.0 * s), ink.name());
             }
             let more = at.is_none() && n + 1 == first + seen && n + 1 < rows.len();
-            let words = text[row.clone()].trim_end();
+            let words = writing::row_words(text, row);
+            let words = if words.chars().any(mako_ui::script::is_set) { words } else { words.trim_end() };
             let words = if more { Cow::Owned(format!("{words}\u{2026}")) } else { Cow::Borrowed(words) };
             self.say(canvas, ink, &words, rect, Along::Left, face, writing::NOTE_SIZE, ink.main());
         }

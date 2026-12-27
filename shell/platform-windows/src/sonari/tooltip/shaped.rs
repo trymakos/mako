@@ -2,6 +2,7 @@
 //! by Windows: the interface's own text sets one letter after another from the left, which is no
 //! writing at all in these.
 
+use mako_ui::script::{self, is_hidden};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
@@ -22,24 +23,14 @@ pub(super) struct Block {
     pub height: usize,
 }
 
-/// Whether `ch` runs from right to left.
-fn from_right(ch: char) -> bool {
-    matches!(u32::from(ch), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF)
-}
-
 /// Marks that only say which way the words run: never drawn.
 pub(super) fn is_direction_mark(ch: char) -> bool {
-    matches!(u32::from(ch), 0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
+    is_hidden(ch) && !matches!(ch, '\u{FE00}'..='\u{FE0F}')
 }
 
 /// Whether `text` has letters the interface's own text cannot set.
 pub(super) fn is_needed(text: &str) -> bool {
-    text.chars().any(|ch| from_right(ch) || matches!(u32::from(ch), 0x0300..=0x036F | 0x0900..=0x109F | 0x1780..=0x18AF | 0x1A00..=0x1AAF | 0xA840..=0xABFF))
-}
-
-/// Whether `text` reads from right to left: as its first letter does.
-pub(super) fn reads_from_right(text: &str) -> bool {
-    text.chars().find(|ch| ch.is_alphabetic()).is_some_and(from_right)
+    text.chars().any(|ch| script::is_set(ch) || matches!(ch, '\u{0300}'..='\u{036F}'))
 }
 
 /// `text` in letters `px` tall, broken into lines no wider than `most` and cut below `tall`.
@@ -49,7 +40,7 @@ pub(super) fn block(text: &str, px: f32, most: f32, tall: f32) -> Option<Block> 
         return None;
     }
     let mut way = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
-    if reads_from_right(text) {
+    if script::reads_from_right(text) {
         way |= DT_RTLREADING | DT_RIGHT;
     }
     // SAFETY: Everything is made here, used by this thread alone, and let go of before it returns:
@@ -140,8 +131,6 @@ mod tests {
     fn letters_that_join_or_run_backwards_are_windows_to_draw() {
         assert!(is_needed(HEBREW) && is_needed("مرحبا") && is_needed("नमस्ते") && is_needed("สวัสดี") && is_needed("e\u{301}"));
         assert!(!is_needed("Configurações, 日本語, Привет, 한국어 ✓"));
-        assert!(reads_from_right(HEBREW) && reads_from_right("(3) שלום Sonari"));
-        assert!(!reads_from_right("Sonari שלום") && !reads_from_right("123"));
     }
 
     #[test]

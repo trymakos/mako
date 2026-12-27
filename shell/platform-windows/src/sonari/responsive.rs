@@ -14,6 +14,7 @@ use shell_core::i18n::fill;
 use shell_core::sonari::responsive::{self, Handle, Preset, Snap, Viewport};
 use shell_ui::GlassMenuIcon;
 
+use super::choosing::Place;
 use super::marks::stroke;
 use super::menus::{Action, Builder};
 use super::scene::field_style;
@@ -78,6 +79,11 @@ pub(super) struct Responsive {
 impl Responsive {
     pub(super) fn holds(&self) -> bool {
         self.held.is_some() || self.pressed.is_some()
+    }
+
+    /// The side being typed.
+    pub(super) fn field_mut(&mut self) -> Option<&mut TextField> {
+        self.typing.as_mut().map(|(_, field)| field)
     }
 
     /// Draws what is around the page in front, which is in `view`.
@@ -482,7 +488,7 @@ impl SonariApp {
     }
 
     /// A press on what is around the page. True when it was there.
-    pub(super) fn responsive_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32, double: bool) -> bool {
+    pub(super) fn responsive_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32, shift: bool, double: bool) -> bool {
         let part = self.responsive_at(x, y);
         if !matches!(part, Some(Part::Side(_))) {
             self.commit_side(window);
@@ -504,7 +510,13 @@ impl SonariApp {
                 self.responsive.pressed = Some(part);
                 window.capture_pointer();
             }
-            Part::Side(side) => self.write_side(window, side, Some((x, double))),
+            Part::Side(side) if self.responsive.typing.as_ref().is_some_and(|(typed, _)| *typed == side) => {
+                self.press_field(window, Place::Side, (x, y), shift, double);
+            }
+            Part::Side(side) => {
+                self.write_side(window, side, Some((x, double)));
+                self.hold_field(window, Place::Side, x);
+            }
             Part::Handle(handle) => {
                 if let Some(before) = self.page_in_front().and_then(|id| self.web.viewport(id)) {
                     self.responsive.held = Some(Held { handle, from: (x, y), zoom: geom.zoom, before });

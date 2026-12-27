@@ -84,6 +84,12 @@ pub(crate) fn prewarm_shader() {
     gpu::prewarm();
 }
 
+/// Whether the display's driver has its own of the glass by `until`. The first time a build of a
+/// program runs it makes it, which takes seconds: longer the slower the processor.
+pub(crate) fn is_ready_by(until: Instant) -> bool {
+    gpu::warm_within(until.saturating_duration_since(Instant::now()))
+}
+
 /// Asks a popup to close, as a click outside it would: posted by the Dock to the open top-bar
 /// panel or menu when something opens in its place (`WPARAM` 0: a panel goes at once), or when
 /// its own top-bar item is clicked again (1: it closes as it always does)

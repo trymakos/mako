@@ -26,7 +26,9 @@ use windows::Win32::Security::Cryptography::{
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
+use super::settle::Home;
 use crate::app_window::AppWakeHandle;
+use crate::probe_dwm_visual::capture_log;
 use crate::web::{Server, Streamed, stream};
 
 /// Where the releases are, for people.
@@ -157,21 +159,21 @@ impl Program {
         Self { path, stamp }
     }
 
-    /// Its file's name with `ending` after it, beside it.
-    fn beside(&self, ending: &str) -> PathBuf {
-        let mut name: OsString = self.path.clone().into_os_string();
-        name.push(ending);
-        PathBuf::from(name)
-    }
-
     fn waiting(&self) -> PathBuf {
-        self.beside(".new")
+        beside(&self.path, ".new")
     }
 
     /// Whether another program has its place already: an installer ran meanwhile.
     fn was_replaced(&self) -> bool {
         stamp(&self.path) != self.stamp
     }
+}
+
+/// The file at `path` with `ending` after its name, beside it.
+pub(super) fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(ending);
+    PathBuf::from(name)
 }
 
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -304,37 +306,50 @@ impl Updater {
             return false;
         };
         let ready = self.told.state().ready.take();
-        let file = reopen_file();
-        if let Some(json) = windows.to_json() {
-            super::write_atomically(&file, &json);
-        }
         let swapped = match ready.map(|manifest| swap(&about.program, &manifest)).transpose() {
             Ok(swapped) => swapped,
             Err(trouble) => {
-                let _ = std::fs::remove_file(&file);
                 self.told.tell(Stage::Failed(trouble));
                 return false;
             }
         };
-        let next = std::process::Command::new(&about.program.path)
-            .args([REOPEN_ARG, AFTER_ARG, &std::process::id().to_string()])
-            .spawn();
-        match next {
-            Ok(next) => {
-                // SAFETY: Lets the one just started come to the front, as this one may.
-                let _ = unsafe { AllowSetForegroundWindow(next.id()) };
-                true
-            }
-            Err(_) => {
-                let _ = std::fs::remove_file(&file);
-                if let Some(swapped) = swapped {
-                    swapped.undo(&about.program);
-                    let _ = std::fs::remove_file(about.program.waiting());
-                    self.told.tell(Stage::Failed(Trouble::Untrusted));
-                }
-                false
-            }
+        if open_next(&about.program.path, windows).is_ok() {
+            return true;
         }
+        if let Some(swapped) = swapped {
+            swapped.undo(&about.program);
+            let _ = std::fs::remove_file(about.program.waiting());
+            self.told.tell(Stage::Failed(Trouble::Untrusted));
+        }
+        false
+    }
+
+    /// Installs the Sonari that runs, or the version that is ready, and starts it there, to open
+    /// `windows` once this one has ended. False, with everything as it was, when that could not be.
+    pub(super) fn settle(&self, windows: &Reopen) -> bool {
+        let Some(about) = &self.about else {
+            return false;
+        };
+        let here = &about.program.path;
+        let (program, version) = newest_here(about, &self.told);
+        let home = Home::mine();
+        let failed = |error: io::Error| {
+            capture_log(&format!("settle: {error}"));
+            false
+        };
+        let settled = match home.settle(&program, &version.to_string()) {
+            Ok(settled) => settled,
+            Err(error) => return failed(error),
+        };
+        if let Err(error) = open_next(&settled, windows) {
+            home.undo(&program, &settled);
+            return failed(error);
+        }
+        crate::default_apps::move_sonari_browser(here, &settled);
+        // The one that is left behind has no use for it.
+        self.told.state().ready = None;
+        let _ = std::fs::remove_file(about.program.waiting());
+        true
     }
 
     /// Clears away what the version before left, and tells Windows' list of apps which one is here.
@@ -343,10 +358,34 @@ impl Updater {
             return;
         };
         let _ = std::thread::Builder::new().name("sonari-tidy".into()).spawn(move || {
-            clear_old(&about.program);
+            clear_old(&about.program.path);
             crate::default_apps::refresh_sonari_entry(&about.program.path, &about.here.to_string());
         });
     }
+}
+
+/// The newest Sonari there is on this PC, and its version: the one that is ready, or the one that runs.
+fn newest_here(about: &About, told: &Told) -> (PathBuf, Version) {
+    let waiting = about.program.waiting();
+    match told.state().ready.as_ref().filter(|manifest| is_it(&waiting, manifest)) {
+        Some(manifest) => (waiting, manifest.version),
+        None => (about.program.path.clone(), about.here),
+    }
+}
+
+/// Starts the Sonari at `program`, to open `windows` once this one has ended.
+fn open_next(program: &Path, windows: &Reopen) -> io::Result<()> {
+    let file = reopen_file();
+    if let Some(json) = windows.to_json() {
+        super::write_atomically(&file, &json);
+    }
+    let next = std::process::Command::new(program).args([REOPEN_ARG, AFTER_ARG, &std::process::id().to_string()]).spawn();
+    let next = next.inspect_err(|_| {
+        let _ = std::fs::remove_file(&file);
+    })?;
+    // SAFETY: Lets the one just started come to the front, as this one may.
+    let _ = unsafe { AllowSetForegroundWindow(next.id()) };
+    Ok(())
 }
 
 /// Wakes the windows after `first` and then `every` so often, for as long as there is an updater.
@@ -404,7 +443,7 @@ fn find(about: &About, told: &Told, bring: bool) -> Found {
 
 /// Brings the program of `manifest` beside this one. False when it was given up.
 fn fetch(about: &About, told: &Told, manifest: &Manifest) -> Result<bool, Trouble> {
-    let part = about.program.beside(".part");
+    let part = beside(&about.program.path, ".part");
     let mut brought = fetch_into(&part, about, told, manifest);
     // One that Windows does not let start, or that cannot, would leave no Sonari at all.
     if brought == Ok(true) && !(about.starts)(&part) {
@@ -587,21 +626,31 @@ fn swap(program: &Program, manifest: &Manifest) -> Result<Swapped, Trouble> {
         let _ = std::fs::remove_file(new);
         return Err(Trouble::Untrusted);
     }
-    let old = (0..100)
-        .map(|n| program.beside(&if n == 0 { ".old".to_string() } else { format!(".old{n}") }))
-        .find(|path| !path.exists() || std::fs::remove_file(path).is_ok())
-        .ok_or(Trouble::Folder)?;
-    again(|| std::fs::rename(&program.path, &old)).map_err(|_| Trouble::Folder)?;
-    if again(|| std::fs::rename(&new, &program.path)).is_err() {
-        let _ = again(|| std::fs::rename(&old, &program.path));
-        return Err(Trouble::Folder);
+    let old = take_place(&new, &program.path).map_err(|_| Trouble::Folder)?;
+    Ok(Swapped { old })
+}
+
+/// Gives the program at `new` the name `place`. One that has it, which may be running, steps aside:
+/// where it is now. It has its name again when this cannot be.
+pub(super) fn take_place(new: &Path, place: &Path) -> io::Result<Option<PathBuf>> {
+    if !place.exists() {
+        return again(|| std::fs::rename(new, place)).map(|()| None);
     }
-    Ok(Swapped { old: Some(old) })
+    let old = (0..100)
+        .map(|n| beside(place, &if n == 0 { ".old".to_string() } else { format!(".old{n}") }))
+        .find(|path| !path.exists() || std::fs::remove_file(path).is_ok())
+        .ok_or(io::ErrorKind::AlreadyExists)?;
+    again(|| std::fs::rename(place, &old))?;
+    if let Err(error) = again(|| std::fs::rename(new, place)) {
+        let _ = again(|| std::fs::rename(&old, place));
+        return Err(error);
+    }
+    Ok(Some(old))
 }
 
 /// Does `work`, again for a moment while it fails: a file just written is often still being read by
 /// what guards the PC.
-fn again(work: impl Fn() -> io::Result<()>) -> io::Result<()> {
+pub(super) fn again(work: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let mut done = work();
     for _ in 0..20 {
         if done.is_ok() {
@@ -614,8 +663,8 @@ fn again(work: impl Fn() -> io::Result<()>) -> io::Result<()> {
 }
 
 /// Removes the versions that stepped aside for `program`, and what was only half brought.
-fn clear_old(program: &Program) {
-    let (Some(folder), Some(name)) = (program.path.parent(), program.path.file_name().and_then(|n| n.to_str())) else {
+pub(super) fn clear_old(program: &Path) {
+    let (Some(folder), Some(name)) = (program.parent(), program.file_name().and_then(|n| n.to_str())) else {
         return;
     };
     let old = format!("{name}.old");
@@ -823,6 +872,9 @@ mod tests {
         assert!(told.state().look.checked.is_some());
         assert_eq!(files_in(&folder), ["mako-sonari.exe", "mako-sonari.exe.new"]);
         assert_eq!(std::fs::read(&about.program.path).unwrap(), OLD, "nothing changes until it is put in place");
+        // Installed now, it is the newer one that would be; and the one that runs without it.
+        assert_eq!(newest_here(&about, &told), (about.program.waiting(), version));
+        assert_eq!(newest_here(&about, &Told::default()), (about.program.path.clone(), about.here));
 
         let swapped = swap(&about.program, &release).unwrap();
         assert_eq!(std::fs::read(&about.program.path).unwrap(), NEW);
@@ -833,7 +885,7 @@ mod tests {
         assert_eq!(files_in(&folder), ["mako-sonari.exe", "mako-sonari.exe.new"]);
 
         swap(&about.program, &release).unwrap();
-        clear_old(&about.program);
+        clear_old(&about.program.path);
         assert_eq!(files_in(&folder), ["mako-sonari.exe"]);
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -954,10 +1006,10 @@ mod tests {
         let folder = folder("clear");
         let program = Program::at(folder.join("mako-sonari.exe"));
         for name in ["", ".new", ".old", ".old1", ".part", ".old-mine", ".older"] {
-            std::fs::write(program.beside(name), b"x").unwrap();
+            std::fs::write(beside(&program.path, name), b"x").unwrap();
         }
         std::fs::write(folder.join("mako-sonari.old-1202.exe"), b"x").unwrap();
-        clear_old(&program);
+        clear_old(&program.path);
         assert_eq!(
             files_in(&folder),
             ["mako-sonari.exe", "mako-sonari.exe.new", "mako-sonari.exe.old-mine", "mako-sonari.exe.older", "mako-sonari.old-1202.exe"]

@@ -12,8 +12,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mako_ui::canvas::Canvas;
 use mako_ui::color::with_alpha;
@@ -41,8 +42,8 @@ use super::together::Shared;
 use crate::app_window::{AppWakeHandle, MakoAppWindow};
 use crate::comp_backdrop::{PanelGlass, TopLayer};
 use crate::dcomp::DCompContext;
-use crate::finder_window::wait_for_menu_capture;
-use crate::glass_menu::FIRST_BACKDROP;
+use crate::finder_window::MenuCapture;
+use crate::glass_menu::{FIRST_BACKDROP, is_ready_by};
 use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
@@ -130,9 +131,11 @@ impl GlassLayer {
             light: None,
             turned: false,
             drawn: None,
+            before: None,
             number: Rc::clone(&number),
             failed: 0,
             waited: false,
+            late: None,
         }));
         PANES.with_borrow_mut(|panes| {
             panes.retain(|known| known.pane.strong_count() > 0);
@@ -154,7 +157,7 @@ impl GlassLayer {
         pane.let_go();
         pane.ctx = ctx;
         // What failed did for want of a device.
-        (pane.failed, pane.waited) = (0, false);
+        (pane.failed, pane.waited, pane.late) = (0, false, None);
     }
 
     /// Opening and closing move (off for reduced motion).
@@ -170,7 +173,7 @@ impl GlassLayer {
             pane.theme = theme.clone();
             pane.scale = scale;
             pane.light = None;
-            pane.frame(None);
+            pane.go_on();
         }
     }
 
@@ -180,9 +183,13 @@ impl GlassLayer {
         self.pane.borrow().light
     }
 
-    /// Whether that changed since it was asked last: what is on it is to be drawn again.
+    /// Whether that changed since it was asked last, or the glass that was late is there: what is on
+    /// it is to be drawn again.
     pub(super) fn turned(&self) -> bool {
-        std::mem::take(&mut self.pane.borrow_mut().turned)
+        let mut pane = self.pane.borrow_mut();
+        let Pane { late, waited, .. } = &mut *pane;
+        let came = has_news(late, waited);
+        std::mem::take(&mut pane.turned) || came
     }
 
     /// Shows premultiplied-BGRA `pixels` (`width` × `height`) at `(x, y)` of the window, with no
@@ -380,11 +387,15 @@ struct Pane {
     light: Option<bool>,
     turned: bool,
     drawn: Option<Drawn>,
+    /// The one before, smaller, on the screen until that is.
+    before: Option<Drawn>,
     /// Its window, for what is told that window.
     number: Rc<Cell<isize>>,
     failed: u8,
-    /// Whether the view of the desktop was waited for already.
+    /// Whether the glass was waited for already, and did not come soon.
     waited: bool,
+    /// The glass there is none of yet, for a panel that is up without it or is to come with it.
+    late: Option<Arc<Late>>,
 }
 
 /// The window it is drawn in.
@@ -400,6 +411,10 @@ struct Drawn {
     /// Its corner, in the window it is over.
     at: (i32, i32),
     shown: bool,
+    /// It comes once there is a picture of what is behind it, or then without.
+    due: Option<Instant>,
+    /// What changed on it and was not drawn meanwhile.
+    owed: ScreenRect,
     /// Gone with the window it is over, which was minimized.
     away: bool,
     hwnd: OwnWindow,
@@ -417,13 +432,61 @@ impl Drop for OwnWindow {
 /// Why there is no glass for a panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Why {
-    /// The view of the desktop is still starting: it takes a second the first time a new program
-    /// runs.
+    /// The view of the desktop is still starting, or the display's driver is still making its own of
+    /// the glass: seconds, the first time a new program runs.
     Late,
     NoCompositor,
     NoCapture,
     NoWindow,
     NoShader,
+}
+
+/// The longest a panel is held back for its glass: no longer, or it would seem that nothing came.
+const GLASS_WITHIN: Duration = Duration::from_millis(250);
+
+/// How it goes with glass that is on its way, as told from the thread that waits for it.
+#[derive(Debug, Default)]
+struct Late {
+    /// It is not there soon: a panel comes without it for now.
+    slow: AtomicBool,
+    there: AtomicBool,
+}
+
+impl Late {
+    /// Waits for `started` and for the driver on a thread of its own, and has `tell` called when the
+    /// panel is to be drawn.
+    fn of(started: MenuCapture, tell: impl Fn() + Send + 'static) -> Arc<Self> {
+        let late = Arc::new(Self::default());
+        let told = Arc::clone(&late);
+        let waits = std::thread::Builder::new().name("sonari-late-glass".into()).spawn(move || {
+            let until = Instant::now() + GLASS_WITHIN;
+            while started.get().is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if started.get().is_none() || !is_ready_by(until) {
+                told.slow.store(true, Ordering::Release);
+                tell();
+                started.wait();
+                while !is_ready_by(Instant::now() + Duration::from_secs(10)) {}
+            }
+            told.there.store(true, Ordering::Release);
+            tell();
+        });
+        if waits.is_err() {
+            late.slow.store(true, Ordering::Release);
+        }
+        late
+    }
+}
+
+/// Whether the glass that was `late` is there now, or is known not to come soon (`waited`), each told
+/// once.
+fn has_news(late: &mut Option<Arc<Late>>, waited: &mut bool) -> bool {
+    if late.take_if(|late| late.there.load(Ordering::Acquire)).is_some() {
+        return true;
+    }
+    let slow = late.as_ref().is_some_and(|late| late.slow.load(Ordering::Acquire));
+    slow && !std::mem::replace(waited, true)
 }
 
 /// How large a window is made for a surface of `size`.
@@ -488,26 +551,31 @@ impl Pane {
         let pad = (PAD * self.scale).ceil() as i32;
         let at = (self.body.x.floor() as i32 - pad, self.body.y.floor() as i32 - pad);
         let needs = (self.body.right().ceil() as i32 + pad - at.0, self.body.bottom().ceil() as i32 + pad - at.1);
-        // What it had is there until the new one is.
-        let mut old = None;
         if self.drawn.as_ref().is_none_or(|d| d.size.0 < needs.0 || d.size.1 < needs.1) {
             let had = self.drawn.as_ref().map_or((0, 0), |d| d.size);
             let size = room_for((needs.0.max(had.0), needs.1.max(had.1)));
             let new = match self.make(at, size) {
                 Ok(new) => new,
                 Err(why) => {
-                    // What is only late is there the next time, and is not waited for again now.
                     let late = why == Why::Late;
-                    if !late || !self.waited {
-                        crate::shell_diag(&format!("sonari panel: {why:?}: drawn over the system's blur"));
+                    if late {
+                        self.tell_when_there();
+                        // In a moment, and with its glass: the window is told, and has it shown again.
+                        if !self.waited {
+                            return true;
+                        }
+                    } else {
+                        self.failed += 1;
                     }
-                    self.waited |= late;
-                    self.failed += u8::from(!late);
+                    crate::shell_diag(&format!("sonari panel: {why:?}: drawn over the system's blur"));
                     self.let_go();
                     return false;
                 }
             };
-            old = self.drawn.replace(new);
+            // What it had is there until the new one is.
+            if let Some(old) = self.drawn.replace(new).filter(|old| old.shown) {
+                self.before = Some(old);
+            }
         }
         self.fade.turn(true, animated, now);
         let Some(drawn) = &mut self.drawn else {
@@ -518,24 +586,68 @@ impl Pane {
         let Some(drawn) = &mut self.drawn else {
             return false;
         };
-        if !drawn.shown {
+        if !drawn.shown && drawn.due.is_none() {
             // SAFETY: A timer of this thread's own window.
             let _ = unsafe { KillTimer(Some(drawn.hwnd.0), REST) };
             drawn.shader.set_seen(true);
-            drawn.shader.wait_for_backdrop(FIRST_BACKDROP);
+            drawn.due = Some(now + FIRST_BACKDROP);
+        }
+        let changed = drawn.take(place, pixels, self.body);
+        self.come(changed)
+    }
+
+    /// Draws it with what is on it anew where it is `changed`, and has it on the screen. The picture
+    /// of what is behind it comes some frames after it is asked for, more of them the slower the
+    /// display's card: the window goes on meanwhile, and the panel is seen once that is there. False
+    /// when it could not be drawn.
+    fn come(&mut self, changed: ScreenRect) -> bool {
+        let Some(drawn) = &mut self.drawn else {
+            return false;
+        };
+        let changed = around(std::mem::take(&mut drawn.owed), changed);
+        if let Some(due) = drawn.due {
+            if Instant::now() < due && !drawn.shader.has_backdrop() {
+                drawn.owed = changed;
+                drawn.pacer.set_active(true);
+                return true;
+            }
+            drawn.due = None;
             // The time that took is no part of its coming.
             if let Some(since) = &mut self.fade.since {
                 *since = Instant::now();
             }
         }
-        let changed = drawn.take(place, pixels, self.body);
         if !self.frame(Some(changed)) {
             return false;
         }
         self.raise();
-        drop(old);
+        self.before = None;
         self.failed = 0;
         true
+    }
+
+    /// Draws the next frame of what is on the screen, or on its way there.
+    fn go_on(&mut self) {
+        if self.drawn.as_ref().is_none_or(|drawn| drawn.due.is_none()) {
+            self.frame(None);
+        } else if !self.come(ScreenRect::default()) {
+            // The window has it on the system's blur in its place.
+            self.turned = true;
+            self.wake.wake();
+        }
+    }
+
+    /// A question asked as Sonari opens is up before the view of the desktop is: the window is told
+    /// once it is there, or its glass would only come when the pointer next moved.
+    fn tell_when_there(&mut self) {
+        if self.late.is_some() {
+            return;
+        }
+        let Some(started) = self.shared.menu_glass(self.ctx.as_deref()) else {
+            return;
+        };
+        let wake = self.wake;
+        self.late = Some(Late::of(started, move || wake.wake()));
     }
 
     /// It goes, from as much of it as there is.
@@ -550,6 +662,7 @@ impl Pane {
     fn let_go(&mut self) {
         self.number.set(0);
         self.drawn = None;
+        self.before = None;
         self.light = None;
         self.fade = Fade::default();
     }
@@ -557,10 +670,11 @@ impl Pane {
     fn make(&self, at: (i32, i32), size: (i32, i32)) -> Result<Drawn, Why> {
         let ctx = self.ctx.as_deref().ok_or(Why::NoCompositor)?;
         let started = self.shared.menu_glass(Some(ctx)).ok_or(Why::NoCapture)?;
-        if !self.waited {
-            wait_for_menu_capture(&started);
-        }
         let capture = started.get().ok_or(Why::Late)?.clone().ok_or(Why::NoCapture)?;
+        // Asked for before it is ready, the glass would hold the window until it is.
+        if !is_ready_by(Instant::now()) {
+            return Err(Why::Late);
+        }
         let corner = on_screen(self.owner, at);
         let rect = ScreenRect::new(corner.0, corner.1, size.0, size.1);
         let hwnd = OwnWindow(make_window(self.owner, rect).ok_or(Why::NoWindow)?);
@@ -575,6 +689,8 @@ impl Pane {
             size,
             at,
             shown: false,
+            due: None,
+            owed: ScreenRect::default(),
             away: false,
             hwnd,
         })
@@ -695,7 +811,9 @@ impl Pane {
         };
         drawn.pacer.set_active(false);
         self.light = None;
-        if std::mem::take(&mut drawn.shown) {
+        self.before = None;
+        let came = drawn.due.take().is_none();
+        if std::mem::take(&mut drawn.shown) || !came {
             // It would come up the next time with the last it showed.
             let _ = drawn.shader.present_nothing();
             // SAFETY: This thread's own window, and a timer of it.
@@ -714,12 +832,12 @@ impl Pane {
                 if let Some(drawn) = &self.drawn {
                     drawn.pacer.clear_pending();
                 }
-                self.frame(None);
+                self.go_on();
             }
             WM_APP_LIVE_FRAME if self.fade.comes => {
-                self.frame(None);
+                self.go_on();
             }
-            WM_TIMER if self.drawn.as_ref().is_some_and(|d| !d.shown) => self.let_go(),
+            WM_TIMER if self.drawn.as_ref().is_some_and(|d| !d.shown && d.due.is_none()) => self.let_go(),
             _ => {}
         }
     }
@@ -927,6 +1045,34 @@ mod tests {
             assert_eq!((on.secondary & 0xFF_FFFF, on.separator & 0xFF_FFFF), (on.primary & 0xFF_FFFF, on.primary & 0xFF_FFFF));
             assert_eq!((on.blue, on.destructive), (plain.blue, plain.destructive), "colours stay");
         }
+    }
+
+    #[test]
+    fn glass_that_is_late_is_told_of_once_and_again_when_it_is_there() {
+        let news = Arc::new(Late::default());
+        let (mut late, mut waited) = (Some(Arc::clone(&news)), false);
+        assert!(!has_news(&mut late, &mut waited) && late.is_some(), "it is still starting");
+        news.slow.store(true, Ordering::Release);
+        assert!(has_news(&mut late, &mut waited) && waited, "the panel comes without it");
+        assert!(!has_news(&mut late, &mut waited) && late.is_some());
+        news.there.store(true, Ordering::Release);
+        assert!(has_news(&mut late, &mut waited) && late.is_none(), "and has it now");
+        assert!(!has_news(&mut late, &mut waited));
+    }
+
+    #[test]
+    fn a_view_that_does_not_start_holds_nobody() {
+        let started = MenuCapture::default();
+        let (tell, told) = std::sync::mpsc::channel();
+        let asked = Instant::now();
+        let late = Late::of(Arc::clone(&started), move || { let _ = tell.send(()); });
+        assert!(asked.elapsed() < GLASS_WITHIN, "it is waited for elsewhere");
+        told.recv_timeout(Duration::from_secs(5)).expect("told that it is slow");
+        assert!(late.slow.load(Ordering::Acquire) && !late.there.load(Ordering::Acquire));
+        // There may be none in the end: that is known then too, and the driver's own is ready.
+        assert!(started.set(None).is_ok());
+        told.recv_timeout(Duration::from_secs(60)).expect("told that it is there");
+        assert!(late.there.load(Ordering::Acquire));
     }
 
     #[test]

@@ -30,6 +30,11 @@ impl Front {
         Rc::clone(&self.menu_lost_it)
     }
 
+    /// Whether a menu of the window's is open.
+    pub(super) fn has_menu(&self) -> bool {
+        self.menu
+    }
+
     /// The window lost the front. Whether it is left.
     pub(super) fn lost(&self) -> bool {
         !self.menu
@@ -69,9 +74,9 @@ mod tests {
 
         // Its menu takes the front, something is chosen there, and it has the front again.
         front.menu_opens();
-        assert!(!front.lost());
+        assert!(!front.lost() && front.has_menu());
         assert!(!front.menu_closed(true));
-        assert!(front.lost());
+        assert!(front.lost() && !front.has_menu());
 
         // `Esc` in the menu, and Windows gave the front to a window that is always on top.
         front.menu_opens();

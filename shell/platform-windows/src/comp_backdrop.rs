@@ -526,8 +526,8 @@ impl HostBackdrop {
     /// Only the left `width` pixels of the window let what is behind it through: the rest of
     /// what it shows is opaque, and no glass is blurred under that.
     pub(crate) fn set_glass_width(&mut self, width: f32) -> Result<()> {
-        // Its blurred edge stays out of sight, under what is opaque.
-        let width = Some((width + GLASS_EDGE).ceil());
+        // Its blurred edge stays out of sight, under what is opaque. Where all is, there is none.
+        let width = Some(if width > 0.0 { (width + GLASS_EDGE).ceil() } else { 0.0 });
         if self.glass_width != width {
             self.glass_width = width;
             self.backdrop_visual.SetSize(self.glass_size(self.size))?;

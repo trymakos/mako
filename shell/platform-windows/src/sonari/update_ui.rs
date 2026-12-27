@@ -50,6 +50,7 @@ impl SonariApp {
 
     /// The section about Sonari opens: a first look does not wait for Sonari to settle.
     pub(super) fn entered_updates(&mut self) {
+        self.about.reported = false;
         if self.settings().auto_update {
             self.shared.updates.look_when_due(true);
         }
@@ -72,7 +73,7 @@ impl SonariApp {
 
     /// Starts again as the new version, asking first when something would be lost.
     pub(super) fn ask_restart(&mut self, window: &mut MakoAppWindow) {
-        let files = self.library.downloads.items.iter().any(|d| d.live && d.is_active());
+        let files = self.has_files_coming();
         let private = self.shared.has_private();
         let tab = self.tabs.active_id().filter(|_| files || private);
         let Some(tab) = tab else {

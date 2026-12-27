@@ -16,7 +16,7 @@ use shell_core::{GlassProfile, Language};
 use shell_ports::FontSourcePort;
 
 use super::dialog::{self, Ask, AskKind, Login, Sheet};
-use super::errors::{self, PageError};
+use super::errors::{self, Failed, Flaw, PageError};
 use super::favorites::{FavoriteAsk, Takes};
 use super::tab_groups::GroupAsk;
 use super::find::{self, FindBar};
@@ -228,6 +228,8 @@ fn the_questions() {
         AskKind::Downloads { files: 1, kept: false },
         AskKind::Downloads { files: 3, kept: true },
         AskKind::Restart { files: true, private: true },
+        AskKind::Settle { files: true, private: true },
+        AskKind::Unsettle { files: true },
         AskKind::Password(login(false)),
         AskKind::Password(login(true)),
     ]);
@@ -284,6 +286,9 @@ fn the_site_panel() {
             url: SITE.into(),
             site: "example.com".into(),
             secure,
+            file: false,
+            stale: true,
+            devices: None,
             cookies: Some(31),
             expanded: true,
             hover: None,
@@ -375,11 +380,23 @@ fn the_small_panels_and_a_page_that_did_not_open() {
             (PageError::File, FILE),
             (PageError::Answer(500), "www.example.com"),
             (PageError::Other, "www.example.com"),
+            (PageError::Insecure, "www.example.com"),
+            (PageError::Certificate { flaw: Flaw::Dated, passable: true }, "www.example.com"),
+            (PageError::Certificate { flaw: Flaw::WrongName, passable: true }, "www.example.com"),
+            (PageError::Certificate { flaw: Flaw::Unknown, passable: true }, "www.example.com"),
+            (PageError::Certificate { flaw: Flaw::Other, passable: false }, "www.example.com"),
         ] {
-            let geom = errors::geometry(text, t, error, what, page, 1.0);
-            found.extend(cut(text, page.width, page.height, |canvas, text| {
-                errors::draw(canvas, text, t, &geom, page, false, &light, GlassProfile::default(), 1.0);
-            }));
+            let mut failed = Failed::of("", Some(error));
+            failed.what = what.to_string();
+            failed.unfold(true);
+            // A whole page, and one half of a window that shows two.
+            for page in [page, RectF::new(0.0, 0.0, 330.0, 700.0)] {
+                let geom = errors::geometry(text, t, &failed, page, 1.0);
+                let look = errors::Look { more: 1.0, ..Default::default() };
+                found.extend(cut(text, page.width, page.height, |canvas, text| {
+                    errors::draw(canvas, text, &mut Default::default(), &geom, page, look, &light, GlassProfile::default(), 1.0);
+                }));
+            }
         }
         all.extend(found.into_iter().map(|words| format!("{lang:?}: {words}")));
     }

@@ -772,10 +772,28 @@ pub fn unregister_sonari_browser(exe: &Path) {
     }
 }
 
+/// What Windows knows of the Sonari at `from` as a browser is of the one at `to` from now on. Nothing
+/// when it was not `from` that it knew.
+pub(crate) fn move_sonari_browser(from: &Path, to: &Path) {
+    if move_sonari_under("", from, to) {
+        notify_shell_associations_changed();
+    }
+}
+
+/// Written over, and never gone meanwhile: Windows would choose another default browser.
+fn move_sonari_under(root: &str, from: &Path, to: &Path) -> bool {
+    is_sonari_under(root, from) && register_sonari_under(root, to).is_ok()
+}
+
+/// Whether what is registered below `root` is this `exe`.
+fn is_sonari_under(root: &str, exe: &Path) -> bool {
+    let command = format!(r"{root}Software\Classes\{SONARI_HTML_PROGID}\shell\open\command");
+    hkcu_str(&command, None).is_some_and(|found| found.eq_ignore_ascii_case(&sonari_open_command(exe)))
+}
+
 /// Whether there was a registration of this `exe` below `root`, now gone.
 fn unregister_sonari_under(root: &str, exe: &Path) -> bool {
-    let command = format!(r"{root}Software\Classes\{SONARI_HTML_PROGID}\shell\open\command");
-    if !hkcu_str(&command, None).is_some_and(|found| found.eq_ignore_ascii_case(&sonari_open_command(exe))) {
+    if !is_sonari_under(root, exe) {
         return false;
     }
     let keys = [
@@ -796,8 +814,8 @@ fn unregister_sonari_under(root: &str, exe: &Path) -> bool {
     true
 }
 
-/// Where Sonari's installer says what it installed, for Windows' list of apps.
-const SONARI_ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MakoSonari";
+/// Where Sonari's installer, or Sonari itself, says what is installed, for Windows' list of apps.
+pub(crate) const SONARI_ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MakoSonari";
 
 /// Has Windows' list of apps say `version` of the installed Sonari, when that is `exe`: one that
 /// updated itself is not the one its installer wrote there.
@@ -944,6 +962,10 @@ mod tests {
         assert_eq!(hkcu_str(&listed, Some(SONARI_APP_NAME)).as_deref(), Some(SONARI_CAPABILITIES_PATH));
         assert!(!unregister_sonari_under(root, other), "it is another's");
         assert!(hkcu_str(&program, None).is_some());
+        assert!(!move_sonari_under(root, other, mine), "nor does another's move");
+        assert!(move_sonari_under(root, mine, other));
+        assert_eq!(hkcu_str(&program, None), Some(sonari_open_command(other)));
+        assert!(move_sonari_under(root, other, mine));
         assert!(unregister_sonari_under(root, Path::new(r"c:\sonari\MAKO-SONARI.exe")));
         assert_eq!(hkcu_str(&program, None), None);
         assert_eq!(hkcu_str(&listed, Some(SONARI_APP_NAME)), None);

@@ -17,7 +17,7 @@ use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use shell_core::GlassProfile;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
-use shell_core::sonari::settings::{Permission, PermissionKind, TabLayout};
+use shell_core::sonari::settings::{Permission, PermissionKind, TabLayout, file_key};
 use shell_core::sonari::{
     OwnPage, Tab, Tabs, display_address, is_own_page, is_secure, own_page,
 };
@@ -57,6 +57,8 @@ pub(super) struct View<'a> {
     pub show_icons: bool,
     pub always_titles: bool,
     pub full_address: bool,
+    /// The site in front did not prove to be who it says (`warnings.rs`).
+    pub doubted: bool,
     /// The page in front is an extension's in the store: the field offers to add it.
     pub add_extension: bool,
     /// The site panel is open (its lock stays lit).
@@ -172,6 +174,8 @@ pub(super) struct Scene {
     pub(super) symbols: super::menu_marks::PanelMarks,
     /// The same a little larger, to be as strong as the star beside them in the field.
     pub(super) signs: super::menu_marks::PanelMarks,
+    /// The same as large as the middle of a page has them.
+    pub(super) large: super::menu_marks::PanelMarks,
     /// The sections of the settings.
     pub(super) pane_marks: super::pane_marks::PaneMarks,
     /// The symbols of the profiles.
@@ -341,6 +345,7 @@ impl Scene {
             fitted: super::glass::Fitted::default(),
             symbols: Default::default(),
             signs: Default::default(),
+            large: Default::default(),
             pane_marks: Default::default(),
             profile_marks: Default::default(),
             icons: ToolbarIconAtlas::default(),
@@ -879,7 +884,7 @@ impl Scene {
                 };
                 if shown.is_empty() {
                     (placeholder(view).to_string(), style.placeholder)
-                } else if !is_secure(url) && url.starts_with("http") {
+                } else if (!is_secure(url) || view.doubted) && url.starts_with("http") {
                     (format!("{} \u{2014} {shown}", view.strings.not_secure), text_ink)
                 } else {
                     (shown, text_ink)
@@ -889,7 +894,7 @@ impl Scene {
             // in Safari; a click opens the site panel, where it can be changed.
             let side = (20.0 * s).round();
             let mut x = layout.reload.x - (2.0 * s).round();
-            if view.notice.is_none() && url.starts_with("http") && !view.permits.is_empty() {
+            if view.notice.is_none() && !view.permits.is_empty() {
                 x = self.draw_permits(canvas, view, x, field.center_y(), text_ink, s);
                 room.width = (x - 2.0 * s - room.x).max(0.0);
             }
@@ -940,9 +945,13 @@ impl Scene {
                 self.text.draw_text_in_rect(canvas, words, line, style.face, style.size_px, ink);
             }
             let wide = self.text.measure_width(&words, style.face, style.size_px);
-            // A web page's address comes after its lock, which opens the site panel.
-            let lock = view.notice.is_none() && url.starts_with("http");
-            let chip_w = if lock { (22.0 * s).round() } else { 0.0 };
+            // A web page's address comes after its lock, which opens the site panel. A file of this PC
+            // has no connection to be told of: what opens its panel is a document.
+            let file = file_key(url).is_some();
+            let lock = view.notice.is_none() && (file || url.starts_with("http"));
+            // The document stands a little farther from the address: a path begins right after it, and
+            // the mark of the button would lie over its first letter.
+            let chip_w = if lock { (if file { 26.0 } else { 22.0 } * s).round() } else { 0.0 };
             let centred = wide + chip_w + 8.0 * s < room.width
                 && field.center_x() - (wide + chip_w) * 0.5 > room.x
                 && field.center_x() + (wide + chip_w) * 0.5 < room.right();
@@ -953,9 +962,13 @@ impl Scene {
                 if self.site_chip_hover || view.site_panel_open {
                     canvas.fill_rounded_rect(chip, side * 0.5, with_alpha(text_ink, 0.12));
                 }
-                let (icon, ink) = if is_secure(url) { (Icon::Lock, sign_ink) } else { (Icon::OpenLock, 0xFF_FF9F0A) };
-                let half = ROOM * 0.5 * s;
-                self.marks.draw(canvas, icon, chip.center_x() - half, chip.center_y() - half, with_alpha(ink, 1.0 - told), s);
+                if file {
+                    self.symbols.draw(canvas, shell_ui::WebIcon::Document, (chip.center_x(), chip.center_y()), with_alpha(sign_ink, 1.0 - told), s);
+                } else {
+                    let (icon, ink) = if is_secure(url) && !view.doubted { (Icon::Lock, sign_ink) } else { (Icon::OpenLock, 0xFF_FF9F0A) };
+                    let half = ROOM * 0.5 * s;
+                    self.marks.draw(canvas, icon, chip.center_x() - half, chip.center_y() - half, with_alpha(ink, 1.0 - told), s);
+                }
                 self.site_chip = Some(chip);
             }
             let line = RectF::new(text_x - 4.0 * s, room.y, room.right() - text_x + 4.0 * s, room.height);
@@ -1411,6 +1424,7 @@ mod bench {
                         show_icons: true,
                         always_titles: false,
                         full_address: false,
+                        doubted: false,
                         add_extension: false,
                         site_panel_open: false,
                         translate_open: false,
@@ -1647,6 +1661,7 @@ mod bench {
                         show_icons: true,
                         always_titles: false,
                         full_address: false,
+                        doubted: false,
                         add_extension: false,
                         site_panel_open: false,
                         translate_open: false,
@@ -1847,6 +1862,7 @@ mod bench {
                     show_icons: true,
                     always_titles: false,
                     full_address: false,
+                    doubted: false,
                     add_extension: false,
                     site_panel_open: false,
                     translate_open: false,
@@ -1945,6 +1961,7 @@ mod bench {
                 show_icons: true,
                 always_titles: false,
                 full_address: false,
+                doubted: false,
                 add_extension: false,
                 site_panel_open: false,
                 translate_open: false,

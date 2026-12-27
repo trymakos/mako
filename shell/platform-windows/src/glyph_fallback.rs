@@ -2,10 +2,14 @@
 //! is drawn by Windows with the font it has for them, when it is first met. Loading those fonts
 //! whole, as the interface's is, would take a hundred times the room.
 
+mod line;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use shell_ports::{FallbackGlyph, GlyphFallback};
+use shell_ports::{FallbackGlyph, GlyphFallback, SetGlyph, SetRun};
+use windows::Win32::Globalization::ScriptFreeCache;
+use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory, IDWriteFontFace};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DeleteDC, DeleteObject, FIXED, GDI_ERROR, GET_GLYPH_OUTLINE_FORMAT, GGI_MARK_NONEXISTING_GLYPHS,
@@ -16,7 +20,7 @@ use windows::core::{PCWSTR, w};
 
 /// Windows' fonts for what is not Latin, Greek or Cyrillic, the first that has it. Japanese comes
 /// before Chinese: where they share a character, what has kana beside it is Japanese.
-const FACES: [PCWSTR; 8] = [
+const FACES: [PCWSTR; 18] = [
     w!("Yu Gothic UI"),
     w!("Malgun Gothic"),
     w!("Microsoft YaHei UI"),
@@ -25,7 +29,22 @@ const FACES: [PCWSTR; 8] = [
     w!("Segoe UI Symbol"),
     w!("Segoe UI Historic"),
     w!("Gadugi"),
+    // From here on, only for the lines Windows sets.
+    w!("Segoe UI"),
+    w!("Nirmala UI"),
+    w!("Myanmar Text"),
+    w!("Microsoft Himalaya"),
+    w!("Ebrima"),
+    w!("Mongolian Baiti"),
+    w!("MV Boli"),
+    w!("Estrangelo Edessa"),
+    w!("Javanese Text"),
+    w!("Tahoma"),
 ];
+/// How many of them draw a character by itself.
+const ALONE: usize = 8;
+/// Those for lines whose letters join, stack or run from the right, the likeliest first.
+const SETS: [usize; 12] = [8, 9, 4, 10, 11, 12, 13, 14, 15, 16, 6, 17];
 /// How large a font is when only asked what it has.
 const ASKED_AT: i32 = 20;
 
@@ -35,6 +54,14 @@ pub(crate) struct SystemGlyphs {
     fonts: RefCell<HashMap<(usize, bool, i32), Option<HFONT>>>,
     /// Which face has it.
     faces: RefCell<HashMap<char, Option<usize>>>,
+    /// By face and weight, for the letters GDI cannot look for.
+    direct: RefCell<HashMap<(usize, bool), Option<IDWriteFontFace>>>,
+    /// What Windows keeps of each font for the lines it sets.
+    caches: RefCell<HashMap<(usize, bool, i32), *mut std::ffi::c_void>>,
+    /// Whether a font for lines has it.
+    for_lines: RefCell<HashMap<char, bool>>,
+    /// The drawings of the lines, larger than they are seen, by weight and size.
+    fine: RefCell<HashMap<(u32, bool, i32), Option<FallbackGlyph>>>,
 }
 
 // SAFETY: The device context and its fonts belong to this alone, and it is used by one thread at a
@@ -45,7 +72,15 @@ impl SystemGlyphs {
     pub fn new() -> Option<Self> {
         // SAFETY: A context of its own, let go of with it.
         let dc = unsafe { CreateCompatibleDC(None) };
-        (!dc.is_invalid()).then(|| Self { dc, fonts: RefCell::default(), faces: RefCell::default() })
+        (!dc.is_invalid()).then(|| Self {
+            dc,
+            fonts: RefCell::default(),
+            faces: RefCell::default(),
+            direct: RefCell::default(),
+            caches: RefCell::default(),
+            for_lines: RefCell::default(),
+            fine: RefCell::default(),
+        })
     }
 
     pub fn boxed() -> Option<Box<dyn GlyphFallback>> {
@@ -95,12 +130,12 @@ impl SystemGlyphs {
         font.is_some()
     }
 
-    /// Its place in the font that is selected.
-    fn index(&self, ch: char) -> Option<u16> {
+    /// Its place in the font that is selected, which is `face` with that weight.
+    fn index(&self, ch: char, face: usize, bold: bool) -> Option<u16> {
         let (mut unit, mut index) = ([0u16; 2], 0u16);
         let text = ch.encode_utf16(&mut unit);
         if text.len() != 1 {
-            return None;
+            return self.index_of_pair(ch, face, bold);
         }
         // SAFETY: One character in, one index out.
         let got = unsafe {
@@ -110,14 +145,30 @@ impl SystemGlyphs {
         (got == 1 && index != 0xFFFF && index != 0).then_some(index)
     }
 
+    /// [`Self::index`] of what takes two units of UTF-16, which GDI does not look for.
+    fn index_of_pair(&self, ch: char, face: usize, bold: bool) -> Option<u16> {
+        let mut direct = self.direct.borrow_mut();
+        let font = direct.entry((face, bold)).or_insert_with(|| {
+            // SAFETY: The context is there for as long as `self` is, with the font selected.
+            unsafe {
+                let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                factory.GetGdiInterop().ok()?.CreateFontFaceFromHdc(self.dc).ok()
+            }
+        });
+        let mut index = 0u16;
+        // SAFETY: One character in, one index out.
+        unsafe { font.as_ref()?.GetGlyphIndices(&u32::from(ch), 1, &mut index) }.ok()?;
+        (index != 0).then_some(index)
+    }
+
     fn face_of(&self, ch: char) -> Option<usize> {
         if let Some(face) = self.faces.borrow().get(&ch) {
             return *face;
         }
-        let face = (!needs_shaping(ch) && !ch.is_control())
+        let face = (stands_alone(ch) && !ch.is_control())
             .then(|| {
-                (0..FACES.len())
-                    .find(|&face| self.select(face, false, ASKED_AT) && self.index(ch).is_some())
+                (0..ALONE)
+                    .find(|&face| self.select(face, false, ASKED_AT) && self.index(ch, face, false).is_some())
             })
             .flatten();
         self.faces.borrow_mut().insert(ch, face);
@@ -125,10 +176,15 @@ impl SystemGlyphs {
     }
 }
 
-/// Scripts whose letters change with those beside them, or go from right to left: one by one they
-/// would not be what is written.
-const fn needs_shaping(ch: char) -> bool {
-    matches!(ch, '\u{0590}'..='\u{0DFF}' | '\u{0F00}'..='\u{109F}' | '\u{1780}'..='\u{18AF}'
+/// Not of the scripts whose letters change with those beside them, or go from right to left: one
+/// by one they would not be what is written, and it is `line.rs` that has them set. Of what takes two units of UTF-16, only the letters
+/// some titles are dressed up with (𝗯𝗼𝗹𝗱, 🄽🄴🅆) and the rare Chinese ones: the rest is
+/// mostly emojis, which have colours.
+const fn stands_alone(ch: char) -> bool {
+    if ch as u32 > 0xFFFF {
+        return matches!(ch, '\u{1D400}'..='\u{1D7FF}' | '\u{1F100}'..='\u{1F189}' | '\u{20000}'..='\u{3FFFF}');
+    }
+    !matches!(ch, '\u{0590}'..='\u{0DFF}' | '\u{0F00}'..='\u{109F}' | '\u{1780}'..='\u{18AF}'
         | '\u{200B}'..='\u{200F}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE00}'..='\u{FE0F}' | '\u{FE70}'..='\u{FEFF}')
 }
 
@@ -142,7 +198,25 @@ impl GlyphFallback for SystemGlyphs {
         if !self.select(face, bold, (px.round() as i32).max(1)) {
             return None;
         }
-        let index = u32::from(self.index(ch)?);
+        self.drawing(u32::from(self.index(ch, face, bold)?))
+    }
+
+    fn sets(&self, ch: char) -> bool {
+        self.has_for_lines(ch)
+    }
+
+    fn set(&self, line: &str, bold: bool, px: f32) -> Option<Vec<SetRun>> {
+        self.line(line, bold, px)
+    }
+
+    fn picture(&self, glyphs: &[SetGlyph], bold: bool, px: f32) -> Option<FallbackGlyph> {
+        self.together(glyphs, bold, px)
+    }
+}
+
+impl SystemGlyphs {
+    /// The drawing at that place of the font that is selected.
+    fn drawing(&self, index: u32) -> Option<FallbackGlyph> {
         let as_it_is = MAT2 {
             eM11: FIXED { fract: 0, value: 1 },
             eM22: FIXED { fract: 0, value: 1 },
@@ -193,9 +267,12 @@ impl GlyphFallback for SystemGlyphs {
 
 impl Drop for SystemGlyphs {
     fn drop(&mut self) {
-        // SAFETY: Both were made for `self`; the context goes first, as a font in use is not let
-        // go of.
+        // SAFETY: All were made for `self`; the context goes first, as a font in use is not let go
+        // of.
         unsafe {
+            for cache in self.caches.get_mut().values_mut() {
+                let _ = ScriptFreeCache(cache);
+            }
             let _ = DeleteDC(self.dc);
             for font in self.fonts.get_mut().values().flatten() {
                 let _ = DeleteObject((*font).into());
@@ -219,6 +296,24 @@ mod tests {
         for ch in ['ا', 'ש', 'क', '\u{200D}', '\u{FE0F}', '\u{1F600}', '\n'] {
             assert!(!glyphs.has(ch) && glyphs.glyph(ch, false, 16.0).is_none(), "{ch:?}");
         }
+    }
+
+    #[test]
+    fn the_letters_titles_are_dressed_up_with_are_drawn() {
+        let glyphs = SystemGlyphs::new().expect("a device context");
+        // Not every Windows has the font for it.
+        if !glyphs.has('\u{1D5EF}') {
+            return;
+        }
+        for ch in "𝗯𝗼𝗹𝗱 𝓼𝓬𝓻𝓲𝓹𝓽 𝟮 🄽".chars().filter(|ch| *ch != ' ') {
+            for bold in [false, true] {
+                let glyph = glyphs.glyph(ch, bold, 26.0).unwrap_or_else(|| panic!("no {ch}"));
+                assert!(glyph.coverage.iter().any(|part| *part > 200), "{ch}");
+                assert!((4.0..40.0).contains(&glyph.advance), "{ch}: {}", glyph.advance);
+            }
+        }
+        let shape = |ch| glyphs.glyph(ch, false, 26.0).expect("a drawing").coverage;
+        assert_ne!(shape('\u{1D5EF}'), shape('\u{1D5FC}'), "not the same box for all");
     }
 
     #[test]

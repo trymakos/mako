@@ -65,6 +65,7 @@ pub(super) fn sample(sites: usize, more: usize) -> Sample {
     use super::translate_packs::PackState::{Coming, Failed, Ready, Waiting};
     let mut sample = Sample::with_sites(sites).with_logins(more);
     sample.data = SiteData::Known { cookies: 12, bytes: 3_400_000 };
+    sample.about.devices = Some(super::devices::Devices { microphones: vec!["Microfone (USB Audio)".into(), "Fone de ouvido (Bluetooth)".into()], cameras: vec!["HD Webcam".into()] });
     let kinds = ["email", "tel", "name", "postal-code", "country", "field:cupom"];
     let values = ["ana@correio.example", "+55 11 5555-0100", "Ana Exemplo", "01000-000", "Brasil", "NATAL10"];
     for n in 0..more {
@@ -173,7 +174,13 @@ pub(super) fn places() -> Vec<Place> {
     all.extend(Kept::ALL.map(Place::Kept));
     all.extend(Pane::ALL.map(Place::Pane));
     all.extend(Topic::ALL.map(Place::Topic));
+    all.push(Place::Login(sample_login()));
     all
+}
+
+/// The key of the first sign-in [`sample`] keeps.
+fn sample_login() -> String {
+    shell_core::sonari::autofill::login_key("https://www.conta00.example", "ana0@correio.example")
 }
 
 #[test]
@@ -191,6 +198,18 @@ fn every_page_is_drawn_with_a_list_or_rows_and_a_title_of_its_own() {
             assert!(px.iter().any(|&p| p != px[0]));
         }
     }
+}
+
+#[test]
+fn the_page_of_a_password_is_seen_whole() {
+    let t = sonari_strings_in(Language::EnUs);
+    let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+    let full = sample(3, 3);
+    let shot = Shot::of(&full, Place::Login(sample_login()));
+    let (w, h) = shot.window(&mut scene, t, 1.0);
+    let (_, geom) = shot.placed(&mut scene, t, RectF::new(0.0, 0.0, w as f32, h as f32), 1.0);
+    let lowest = geom.cards.iter().map(|card| card.bottom()).fold(0.0f32, f32::max);
+    assert!(lowest <= h as f32, "{lowest} in {h}");
 }
 
 #[test]
@@ -246,6 +265,8 @@ fn sonari_prefs_snapshot() {
         let hidden = (0..items).map(|n| HiddenItem { css: format!("#item{n}"), ..Default::default() }).collect();
         full.set.hide_at(&format!("https://{site}/"), hidden);
     }
+    let mut shown = sample(3, 3);
+    shown.login = super::prefs_login::Seen { shown: Some(sample_login().leak()), said: Some(super::password_work::Said::Copied) };
     let mut alone = Sample::default();
     alone.set.profiles.add("Escola", Symbol::Study, Tint::Green, false);
     let camera = Place::Topic(Topic::Permission(PermissionKind::Camera));
@@ -278,6 +299,7 @@ fn sonari_prefs_snapshot() {
         ("sites-none", sites(&none)),
         ("site", Shot { focus: Some(PrefHit::Up), ..Shot::of(&full, Place::Site("loja.example".into())) }),
         ("camera", Shot::of(&full, camera.clone())),
+        ("microphone", Shot::of(&full, Place::Topic(Topic::Permission(PermissionKind::Microphone)))),
         ("camera-none", Shot::of(&none, camera)),
         ("trackers", Shot::of(&full, Place::Topic(Topic::Trackers))),
         ("hidden", Shot { hovered: line(1), ..Shot::of(&full, Place::Topic(Topic::Hidden)) }),
@@ -289,6 +311,8 @@ fn sonari_prefs_snapshot() {
         ("sites-translation", Shot::of(&full, Place::Topic(Topic::Translation))),
         ("passwords", Shot::of(&many, Place::Kept(Kept::Passwords))),
         ("passwords-none", Shot::of(&none, Place::Kept(Kept::Passwords))),
+        ("password-page", Shot::of(&full, Place::Login(sample_login()))),
+        ("password-shown", Shot { focus: Some(PrefHit::Control(Key::LoginShow)), ..Shot::of(&shown, Place::Login(sample_login())) }),
         ("entries", Shot::of(&full, Place::Kept(Kept::Entries))),
         ("engines", Shot::of(&full, Place::Engines)),
         ("quick", Shot::of(&full, Place::Quick)),
@@ -317,6 +341,9 @@ fn sonari_prefs_snapshot() {
     for (name, shot) in &shots {
         for (look, dark) in [("dark", true), ("light", false)] {
             keep(format!("page-{name}-{look}"), shot, pt, 1.0, dark);
+            if name.starts_with("password") {
+                keep(format!("page-{name}-{look}-200"), shot, pt, 2.0, dark);
+            }
         }
     }
     for pane in Pane::ALL {

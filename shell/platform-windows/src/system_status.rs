@@ -129,7 +129,7 @@ const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
 const IF_OPER_STATUS_UP: i32 = 1;
 
 // `PKEY_Device_FriendlyName`: `{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid 14
-const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+pub(crate) const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
     pid: 14,
 };

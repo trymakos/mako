@@ -5,6 +5,7 @@ use mako_ui::canvas::Canvas;
 use mako_ui::widgets::text_field::FieldEvent;
 use shell_core::i18n::sonari_strings_in;
 
+use super::choosing::Place;
 use super::find::{self, FindBar, Part};
 use super::{Damage, SonariApp, Surface};
 use crate::app_kit::clipboard::SystemClipboard;
@@ -117,11 +118,12 @@ impl SonariApp {
     }
 
     /// A press on the bar. True when it was on it.
-    pub(super) fn find_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
+    pub(super) fn find_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32, shift: bool, double: bool) -> bool {
         let Some(geom) = self.find_geom.as_ref().filter(|g| g.contains(x, y)) else {
             return false;
         };
-        match geom.part_at(x, y) {
+        let part = geom.part_at(x, y);
+        match part {
             Some(Part::Previous) => self.find_step(false),
             Some(Part::Next) => self.find_step(true),
             Some(Part::Done) => self.close_find(window, true),
@@ -129,6 +131,9 @@ impl SonariApp {
                 self.find_focused = true;
                 self.blur_address();
                 window.take_keyboard_focus();
+                if part == Some(Part::Field) {
+                    self.press_field(window, Place::Find, (x, y), shift, double);
+                }
             }
         }
         self.list_dirty = true;

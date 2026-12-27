@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use mako_chrome::TrafficLightsLayout;
 use shell_core::ScreenRect;
 use shell_core::i18n::fill;
-use shell_core::sonari::settings::{SonariSettings, TabLayout, site_key};
+use shell_core::sonari::settings::{SonariSettings, TabLayout, place_key};
 use shell_core::sonari::update::ReopenWindow;
 use shell_core::sonari::{OwnPage, START_URL, SonariPreferences, internal_address, is_own_page, own_page};
 
@@ -345,6 +345,7 @@ impl SonariApp {
             Errand::Welcome => self.open_welcome(window, super::welcome_ui::Greet::Again),
             Errand::News => self.open_welcome(window, super::welcome_ui::Greet::NewsAgain),
             Errand::NewApp => self.ask_for_app(window),
+            Errand::Leave => self.ask_to_leave(window),
         }
     }
 
@@ -363,7 +364,7 @@ impl SonariApp {
 
     /// The pages of `site` open here start again.
     pub(super) fn reload_site(&self, site: &str) {
-        for tab in self.tabs.all().iter().filter(|tab| site_key(&tab.url).as_deref() == Some(site)) {
+        for tab in self.tabs.all().iter().filter(|tab| place_key(&tab.url).as_deref() == Some(site)) {
             self.web.reload(tab.id);
         }
     }
@@ -372,7 +373,7 @@ impl SonariApp {
     /// `before`.
     pub(super) fn forget_answers(&mut self, before: &SonariSettings) {
         for tab in self.tabs.all() {
-            let (Some(told), Some(site)) = (self.told.get_mut(&tab.id), site_key(&tab.url)) else {
+            let (Some(told), Some(site)) = (self.told.get_mut(&tab.id), place_key(&tab.url)) else {
                 continue;
             };
             let own = |set: &SonariSettings, kind| set.sites.get(&site).and_then(|own| own.permission(kind));
@@ -421,7 +422,7 @@ impl SonariApp {
     /// The sites of its tabs, and the address of the page in front when the homepage can be it.
     pub(super) fn pages_open(&self) -> (Vec<String>, Option<String>) {
         let front = self.tabs.active().map(|tab| &tab.url).filter(|url| !is_own_page(url) && url.starts_with("http"));
-        (self.tabs.all().iter().filter_map(|tab| site_key(&tab.url)).collect(), front.cloned())
+        (self.tabs.all().iter().filter_map(|tab| place_key(&tab.url)).collect(), front.cloned())
     }
 
     /// The pages open in the other windows are others now.

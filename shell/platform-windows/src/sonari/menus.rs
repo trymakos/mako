@@ -73,6 +73,8 @@ pub(super) enum Action {
     PrivacyReport,
     /// What the site of the panel that is open may do of one kind.
     SitePermission(PermissionKind, Permission),
+    /// Which of the microphones or cameras there are the pages get, as the panel lists them.
+    Device(PermissionKind, usize),
     Settings,
     ToggleSidebar,
     ToggleFavoritesBar,

@@ -6,19 +6,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use mako_ui::widgets::text_field::TextField;
+use mako_ui::widgets::text_field::{Clipboard, TextField};
 use shell_ui::WebIcon;
 use shell_core::i18n::{counted, fill};
 use shell_core::sonari::profiles;
 use shell_core::SonariStrings;
 use shell_core::sonari::autofill::{Entry as Typed, Login};
 use shell_core::sonari::library::Library;
-use shell_core::sonari::settings::{CustomEngine, QuickSite, SiteSettings};
+use shell_core::sonari::settings::{CustomEngine, PermissionKind, QuickSite, SiteSettings, file_key};
 use shell_core::sonari::site_list::{Topic, typed_site, visits_by_site};
 use shell_core::sonari::web_apps::CallKeys;
 use tidal_glass::math::{Spring1D, SpringParams};
 
-use super::dialog::{Answer, Ask, AskKind};
+use super::dialog::{Answer, Ask, AskKind, TypedLogin};
+use super::password_work::Want;
 use super::glide::Scrolls;
 use super::menus::{Action, Builder, PendingMenu};
 use super::prefs::{self, AppKey, Control, Key, Pane, PrefHit};
@@ -200,10 +201,16 @@ pub(super) enum LineAct {
     Open,
     Choose,
     Remove,
+    /// Of a saved password.
+    CopyPassword,
+    EditPassword,
 }
 
 /// The address of `site`; one on this PC or named by its number has no certificate, as a rule.
 fn site_url(site: &str) -> String {
+    if file_key(site).is_some() {
+        return site.to_string();
+    }
     let host = site.rsplit_once(':').map_or(site, |(host, _)| host);
     let plain = host == "localhost" || host.ends_with(".localhost") || host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
     format!("{}://{site}/", if plain { "http" } else { "https" })
@@ -234,6 +241,10 @@ impl SonariApp {
         let first = || Place::Profile(profiles::FIRST.to_string());
         let place = match place {
             Place::App(id) if self.shared.common.apps.get(&id).is_none() => Place::Pane(Pane::Apps),
+            other => other,
+        };
+        let place = match place {
+            Place::Login(key) if self.forms.store.login(&key).is_none() => Place::Kept(Kept::Passwords),
             other => other,
         };
         match place {
@@ -279,6 +290,7 @@ impl SonariApp {
         self.stop_calls();
         let place = self.settled(place);
         let other = place.pane() != self.pane();
+        self.secrets_entered(&place);
         let nav = &mut self.prefs_nav;
         nav.place = place;
         nav.state = ListState::default();
@@ -341,9 +353,16 @@ impl SonariApp {
     /// Reads what the place shows that is not in the settings.
     fn read_place(&mut self) {
         self.prefs_nav.data = SiteData::Unknown;
+        // The search finds the microphone and the camera from any page.
+        let shows = matches!(self.prefs_nav.place, Place::Topic(Topic::Permission(kind)) if super::devices::KINDS.contains(&kind));
+        if shows || self.about.devices.is_none() {
+            self.web.look_for_devices();
+        }
         match &self.prefs_nav.place {
-            Place::Sites | Place::Topic(_) => self.prefs_nav.visits = visits_by_site(&self.library.history),
-            Place::Pane(Pane::AutoFill) | Place::Kept(_) => self.forms.refresh(),
+            Place::Sites | Place::Topic(_) => {
+                self.prefs_nav.visits = visits_by_site(&self.library.history);
+            }
+            Place::Pane(Pane::AutoFill) | Place::Kept(_) | Place::Login(_) => self.forms.refresh(),
             Place::Data => self.ask_all_data(),
             Place::Profile(_) => {
                 self.about.first_folders = if self.profile == profiles::FIRST {
@@ -352,7 +371,7 @@ impl SonariApp {
                     super::profile_work::first_library().as_ref().map(folder_names).unwrap_or_default()
                 };
             }
-            Place::Site(site) => {
+            Place::Site(site) if file_key(site).is_none() => {
                 let site = site.clone();
                 self.ask_site_keeps(&site);
             }
@@ -405,11 +424,12 @@ impl SonariApp {
         }
         self.prefs_nav.steps.on_tab(self.tabs.active_id());
         let now = self.step_now();
-        let (extensions, profiles, apps) = (&self.about.extensions, &self.prefs.settings.profiles, &self.shared.common.apps);
+        let (extensions, profiles, apps, store) = (&self.about.extensions, &self.prefs.settings.profiles, &self.shared.common.apps, &self.forms.store);
         let there = |place: &Place| match place {
             Place::Extension(id) => extensions.iter().any(|ext| ext.id == *id),
             Place::Profile(id) | Place::ProfileExtensions(id) => profiles.several() && profiles.get(id).is_some(),
             Place::App(id) => apps.get(id).is_some(),
+            Place::Login(key) => store.login(key).is_some(),
             _ => true,
         };
         let Some(step) = self.prefs_nav.steps.step(now, forward, there) else {
@@ -446,6 +466,10 @@ impl SonariApp {
         self.about.packs = self.web.packs().known();
         let open = self.shared.open_sites.borrow().iter().cloned().collect();
         self.read_apps();
+        // Searched over, the page of a password is not looked at.
+        if !self.prefs_search.text().trim().is_empty() {
+            self.secrets.shown = None;
+        }
         let facts = Facts {
             set: &self.prefs.settings,
             t: self.strings(),
@@ -456,6 +480,7 @@ impl SonariApp {
             data: self.prefs_nav.data,
             all_data: &self.prefs_nav.all_data,
             restored: matches!(self.prefs_nav.undo, Some(Undo::Sites(_))),
+            login: super::prefs_login::Seen { shown: self.secrets.shown.as_deref(), said: self.secrets.said },
             whose: self.whose(),
         };
         let mut page = match self.prefs_search.text() {
@@ -550,7 +575,9 @@ impl SonariApp {
         let shown = geom.list.iter().flat_map(|g| &g.lines).filter_map(|(n, _)| page.list.as_ref()?.entries.get(*n));
         let marks = shown.map(|entry| &entry.mark).chain(&page.mark);
         for mark in marks {
-            if let Mark::Site(site) = mark {
+            if let Mark::Site(site) = mark
+                && file_key(site).is_none()
+            {
                 self.seek_icon(&site_url(site));
             }
         }
@@ -683,6 +710,13 @@ impl SonariApp {
                 let index = if matches!(topic, Topic::Profile | Topic::Translation) { Some(index) } else { index.checked_sub(1) };
                 self.change_site(&site, |own| prefs_lists::choose(own, topic, index, &all));
             }
+            Key::CameraDevice | Key::MicrophoneDevice => {
+                let kind = if key == Key::CameraDevice { PermissionKind::Camera } else { PermissionKind::Microphone };
+                let Some(name) = super::devices::picked(kind, self.about.devices.as_ref(), &self.prefs.settings, index) else {
+                    return false;
+                };
+                self.prefs.settings.set_device(kind, name);
+            }
             Key::ProfileSymbol | Key::ProfileTint | Key::ProfileFavorites | Key::ProfileWindows | Key::ProfileTabs => {
                 let Some(profile) = self.profile_shown().and_then(|id| self.prefs.settings.profiles.get_mut(&id)) else {
                     return false;
@@ -746,6 +780,28 @@ impl SonariApp {
     /// The button `key` of a site's page or of a line. False when it is another.
     pub(super) fn press_line_button(&mut self, window: &mut MakoAppWindow, key: Key) -> bool {
         match key {
+            Key::LoginOpen | Key::LoginUser | Key::LoginShow | Key::LoginCopy | Key::LoginEdit | Key::LoginRemove => {
+                let Place::Login(login) = self.prefs_nav.place.clone() else {
+                    return true;
+                };
+                match key {
+                    Key::LoginShow => self.toggle_password(window, &login),
+                    Key::LoginCopy => self.want_password(window, Want::Copy, &login),
+                    Key::LoginEdit => self.want_password(window, Want::Edit, &login),
+                    Key::LoginRemove => self.remove_login(window, &login),
+                    _ => {
+                        self.forms.refresh();
+                        let Some((origin, username)) = self.forms.store.login(&login).map(|l| (l.origin.clone(), l.username.clone())) else {
+                            return true;
+                        };
+                        if key == Key::LoginOpen {
+                            self.send(Errand::Page(format!("{origin}/")));
+                        } else {
+                            crate::app_kit::clipboard::SystemClipboard.set_text(&username);
+                        }
+                    }
+                }
+            }
             Key::Line(n) => match self.prefs_nav.place {
                 Place::Offers => self.add_from_elsewhere(n),
                 Place::Translation => self.press_language(n),
@@ -822,6 +878,7 @@ impl SonariApp {
         match hit {
             ListHit::Search | ListHit::AddField => {}
             ListHit::Add if nav.place == Place::Engines => self.ask_engine(window, None),
+            ListHit::Add if nav.place == Place::Kept(Kept::Passwords) => self.ask_login_sheet(window, TypedLogin::default()),
             ListHit::Add => {
                 nav.state.adding = Some(TextField::new("", 200));
                 nav.state.wrong = false;
@@ -920,7 +977,7 @@ impl SonariApp {
 
     /// Takes the entries `ids` out of the list of the page, for `Undo` to put back; what sites keep,
     /// which cannot be put back, is asked about first when it is of several.
-    fn remove_lines(&mut self, window: &mut MakoAppWindow, ids: HashSet<String>) {
+    pub(super) fn remove_lines(&mut self, window: &mut MakoAppWindow, ids: HashSet<String>) {
         let page = self.prefs_page();
         let Some(list) = page.list.as_ref().filter(|_| !ids.is_empty()) else {
             return;
@@ -952,15 +1009,10 @@ impl SonariApp {
             }
             Place::Kept(_) => {
                 self.forms.refresh();
-                let store = &mut self.forms.store;
-                let undo = Undo::Kept {
-                    logins: store.logins.extract_if(.., |login| ids.contains(&prefs_lists::login_id(login))).collect(),
-                    entries: store.entries.extract_if(.., |typed| ids.contains(&prefs_lists::typed_id(typed))).collect(),
-                    never: store.never.extract_if(.., |origin| ids.contains(origin)).collect(),
-                };
+                let (logins, entries, never) = prefs_lists::take_kept(&mut self.forms.store, &ids);
                 self.forms.save();
                 self.refresh_offers();
-                undo
+                Undo::Kept { logins, entries, never }
             }
             place => {
                 let sites = &mut self.prefs.settings.sites;
@@ -1014,11 +1066,7 @@ impl SonariApp {
             Some(Undo::Keys(keys)) => self.prefs.settings.keys = keys,
             Some(Undo::Kept { logins, entries, never }) => {
                 self.forms.refresh();
-                let store = &mut self.forms.store;
-                // One saved again since is not doubled.
-                store.logins.extend(logins.into_iter().filter(|login| true_new(&store.logins, |known| prefs_lists::login_id(known) == prefs_lists::login_id(login))).collect::<Vec<_>>());
-                store.entries.extend(entries.into_iter().filter(|typed| true_new(&store.entries, |known| prefs_lists::typed_id(known) == prefs_lists::typed_id(typed))).collect::<Vec<_>>());
-                store.never.extend(never.into_iter().filter(|origin| !store.never.contains(origin)).collect::<Vec<_>>());
+                prefs_lists::put_back_kept(&mut self.forms.store, (logins, entries, never));
                 self.forms.save();
                 self.refresh_offers();
             }
@@ -1188,6 +1236,8 @@ impl SonariApp {
         let act = |act: LineAct| Action::Line(act, entry.id.clone());
         let mut b = Builder::default();
         match &entry.opens {
+            // A password has a page of its own, not settings.
+            Opens::Place(Place::Login(_)) => drop(b.item(t.open_button_now, WebIcon::Open, None, act(LineAct::Open))),
             Opens::Place(_) => drop(b.item(t.list_open, WebIcon::Gear, None, act(LineAct::Open))),
             Opens::Edit => drop(b.item(t.list_edit, WebIcon::Pencil, None, act(LineAct::Open))),
             Opens::Nothing => {}
@@ -1199,8 +1249,12 @@ impl SonariApp {
             b.item(t.site_visit, WebIcon::NewTab, None, Action::Open { url: site_url(site), new_tab: true });
         }
         match self.prefs_nav.place {
-            Place::Kept(Kept::Passwords) if entry.id.split_once('\n').is_some_and(|(_, user)| !user.is_empty()) => {
-                b.item(t.list_copy_user, WebIcon::Copy, None, Action::CopyText(entry.detail.clone()));
+            Place::Kept(Kept::Passwords) => {
+                if entry.id.split_once('\n').is_some_and(|(_, user)| !user.is_empty()) {
+                    b.item(t.list_copy_user, WebIcon::Copy, None, Action::CopyText(entry.detail.clone()));
+                }
+                b.item(t.password_copy, WebIcon::Lock, None, act(LineAct::CopyPassword));
+                b.item(t.password_edit, WebIcon::Pencil, None, act(LineAct::EditPassword));
             }
             Place::Kept(Kept::Entries) => drop(b.item(t.ctx_copy, WebIcon::Copy, None, Action::CopyText(entry.title.clone()))),
             _ => {}
@@ -1223,6 +1277,12 @@ impl SonariApp {
         };
         match act {
             LineAct::Open => self.open_line_of_list(window, n),
+            LineAct::CopyPassword | LineAct::EditPassword => {
+                if let Some(login) = Self::password_of_line(id) {
+                    let want = if act == LineAct::CopyPassword { Want::Copy } else { Want::Edit };
+                    self.want_password(window, want, &login);
+                }
+            }
             LineAct::Remove if list.boxed && self.prefs_nav.state.chosen.contains(id) => {
                 let ids = self.prefs_nav.state.going(list);
                 self.remove_lines(window, ids);
@@ -1269,7 +1329,11 @@ impl SonariApp {
         }
         if let (Some(list), Some(at)) = (&page.list, &geom.list) {
             // Under a box, what every other site gets is at the end.
-            let under = if at.boxed { stops.split_off(before) } else { Vec::new() };
+            let mut under = if at.boxed { stops.split_off(before) } else { Vec::new() };
+            // But the microphone and the camera are over it.
+            if matches!(under.first(), Some(PrefHit::Control(key)) if key.is_device()) {
+                stops.push(under.remove(0));
+            }
             let mut of_list = at.stops();
             if of_list.first() == Some(&ListHit::Search) {
                 stops.push(PrefHit::List(of_list.remove(0)));
@@ -1641,11 +1705,6 @@ pub(super) fn folder_names(library: &Library) -> Vec<(u64, String)> {
     let mut folders = Vec::new();
     super::widgets::editing::folders(&library.favorites, 0, &mut folders);
     folders.into_iter().map(|(folder, deep)| (folder.id, format!("{}{}", "\u{2003}".repeat(deep), folder.label()))).collect()
-}
-
-/// Whether nothing of `known` is `same`.
-fn true_new<T>(known: &[T], same: impl Fn(&T) -> bool) -> bool {
-    !known.iter().any(same)
 }
 
 #[cfg(test)]

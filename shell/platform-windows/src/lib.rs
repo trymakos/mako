@@ -42,6 +42,7 @@ mod display_clock;
 mod pace_live_tests;
 #[cfg(windows)]
 pub mod trial;
+mod trouble;
 #[cfg(windows)]
 mod dock_capture;
 #[cfg(windows)]

@@ -4,10 +4,11 @@
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
 use shell_core::i18n::sonari_strings_in;
-use shell_core::sonari::settings::{Permission, PermissionKind, site_key};
+use shell_core::sonari::settings::{Permission, PermissionKind, file_key, place_key, place_name};
 use shell_core::sonari::{is_own_page, is_secure};
 use shell_ui::{AnchorPlacement, GlassMenuIcon};
 
+use super::devices;
 use super::glide::Scrolls;
 use super::menus::{self, Action};
 use super::prefs::Pane;
@@ -24,17 +25,21 @@ impl SonariApp {
             self.close_site_panel();
             return self.focus_page(window);
         }
-        let Some(tab) = self.tabs.active().filter(|t| !is_own_page(&t.url) && t.url.starts_with("http")) else {
+        let Some(tab) = self.tabs.active().filter(|t| !is_own_page(&t.url) && (t.url.starts_with("http") || file_key(&t.url).is_some())) else {
             return;
         };
         let (id, url) = (tab.id, tab.url.clone());
+        let file = file_key(&url).is_some();
         self.end_hiding(window, true);
         self.downloads_open = false;
         self.close_translate_card();
         self.site_panel = Some(SitePanel {
             tab: id,
-            site: site_key(&url).unwrap_or_else(|| url.clone()),
-            secure: is_secure(&url),
+            site: place_name(&place_key(&url).unwrap_or_else(|| url.clone())),
+            secure: is_secure(&url) && !self.is_doubted(&url),
+            file,
+            stale: false,
+            devices: None,
             url: url.clone(),
             cookies: None,
             expanded: false,
@@ -44,13 +49,16 @@ impl SonariApp {
             said: None,
             reads: (!self.private).then(|| self.settings().reader_for(&url)),
             blocks: self.guards(&url).then(|| !self.trackers_let(&url)),
-            notices: (!self.private && self.settings().close_notices).then(|| self.settings().closes_notices(&url)),
+            notices: (!self.private && !file && self.settings().close_notices).then(|| self.settings().closes_notices(&url)),
             closed: None,
             flip: Default::default(),
         });
-        self.web.ask_notice(id);
         self.rest_pointer();
-        self.web.count_cookies(id, &url);
+        if !file {
+            self.web.ask_notice(id);
+            self.web.count_cookies(id, &url);
+        }
+        self.web.look_for_devices();
         // Its keys are the panel's while it is open, and not the page's.
         self.blur_address();
         window.take_keyboard_focus();
@@ -114,6 +122,12 @@ impl SonariApp {
         let (url, tab) = (panel.url.clone(), panel.tab);
         match part {
             Part::Choice(kind) => self.open_choices(kind),
+            Part::Device(kind) => self.open_devices(kind),
+            Part::Reload => {
+                self.close_site_panel();
+                self.focus_page(window);
+                self.web.reload(tab);
+            }
             Part::Reader | Part::Block | Part::Notices => {
                 let still = self.reduced_motion();
                 let Some(panel) = self.site_panel.as_mut() else {
@@ -153,9 +167,10 @@ impl SonariApp {
                     site.apps.clear();
                 });
                 self.settings_changed(window);
+                self.site_waits(&self.asked_here());
             }
             Part::AllSettings => {
-                let site = self.site_panel.as_ref().and_then(|p| site_key(&p.url));
+                let site = self.site_panel.as_ref().and_then(|p| place_key(&p.url));
                 self.close_site_panel();
                 self.open_settings_at(window, Some(site.map_or(Place::of(Pane::Websites), Place::Site)));
             }
@@ -169,7 +184,7 @@ impl SonariApp {
         let Some((geom, panel)) = self.site_geom.as_ref().zip(self.site_panel.as_ref()) else {
             return;
         };
-        let Some(at) = geom.choices_at(kind, panel.scroll, self.scale) else {
+        let Some(at) = geom.choices_at(Part::Choice(kind), panel.scroll, self.scale) else {
             return;
         };
         let now = self.settings().permission_for(&panel.url, kind);
@@ -181,6 +196,67 @@ impl SonariApp {
         self.pending_menu = Some(menu.pending(at, AnchorPlacement::BelowRight));
     }
 
+    /// The microphones or the cameras there are, under the one the pages get.
+    fn open_devices(&mut self, kind: PermissionKind) {
+        let Some((geom, panel)) = self.site_geom.as_ref().zip(self.site_panel.as_ref()) else {
+            return;
+        };
+        let Some(at) = geom.choices_at(Part::Device(kind), panel.scroll, self.scale) else {
+            return;
+        };
+        let t = sonari_strings_in(self.lang);
+        let there = self.about.devices.as_ref();
+        let (names, now) = devices::choices(kind, there, self.settings(), t);
+        let mut menu = menus::Builder::default();
+        for (n, name) in names.iter().enumerate() {
+            menu.item_with(name, GlassMenuIcon::None, None, Action::Device(kind, n), n == now, true);
+            if n == 0 {
+                menu.separator();
+            }
+        }
+        if names.len() == 1 && there.is_some() {
+            menu.section(t.device_none);
+        }
+        self.pending_menu = Some(menu.pending(at, AnchorPlacement::BelowRight));
+        // One plugged in meanwhile is there the next time.
+        self.web.look_for_devices();
+    }
+
+    /// Every page gets device `index` of those there are from now on.
+    pub(super) fn take_device(&mut self, window: &mut MakoAppWindow, kind: PermissionKind, index: usize) {
+        let Some(name) = devices::picked(kind, self.about.devices.as_ref(), self.settings(), index) else {
+            return;
+        };
+        self.prefs.settings.set_device(kind, name);
+        self.settings_changed(window);
+        self.site_waits(&[kind]);
+        self.list_dirty = true;
+        self.mark_chrome();
+    }
+
+    /// What was chosen of `kinds` is another now: a page that asked for one of them goes on with what
+    /// it was given, until it loads again.
+    fn site_waits(&mut self, kinds: &[PermissionKind]) {
+        let asked = self.asked_here();
+        if let Some(panel) = self.site_panel.as_mut() {
+            panel.stale |= kinds.iter().any(|kind| asked.contains(kind));
+        }
+    }
+
+    /// The microphones and the cameras of this PC were looked for.
+    pub(super) fn devices_found(&mut self, there: devices::Devices) {
+        if self.about.devices.as_ref() == Some(&there) {
+            return;
+        }
+        if self.front.has_menu() {
+            self.devices_late = Some(there);
+            return;
+        }
+        self.about.devices = Some(there);
+        self.list_dirty |= self.site_panel.is_some();
+        self.damage.mark(Damage::Full);
+    }
+
     /// The site of the panel may do `value` of `kind` from now on.
     pub(super) fn permit_site(&mut self, window: &mut MakoAppWindow, kind: PermissionKind, value: Permission) {
         let Some(url) = self.site_panel.as_ref().map(|p| p.url.clone()) else {
@@ -188,8 +264,20 @@ impl SonariApp {
         };
         let default = self.prefs.settings.default_permission(kind);
         let own = (value != default).then_some(value);
+        let before = self.prefs.settings.permission_for(&url, kind);
         self.prefs.settings.edit_site(&url, |site| site.set_permission(kind, own));
         self.settings_changed(window);
+        if before != value {
+            // What was answered this time gives way to it, in the marks by the address too.
+            let tab = self.site_panel.as_ref().map(|p| p.tab);
+            if let Some(told) = tab.and_then(|tab| self.told.get_mut(&tab)) {
+                told.retain(|(k, _)| *k != kind);
+            }
+            if let Some(given) = tab.and_then(|tab| self.given.get_mut(&tab)) {
+                given.retain(|(_, k, _)| *k != kind);
+            }
+            self.site_waits(&[kind]);
+        }
         self.list_dirty = true;
         self.mark_chrome();
     }
@@ -301,6 +389,7 @@ impl SonariApp {
         let Some(panel) = self.site_panel.as_mut() else {
             return false;
         };
+        panel.devices.clone_from(&self.about.devices);
         let settings = &self.prefs.settings;
         let geom = site_panel::geometry(&mut self.scene.text, t, panel, settings, &asked, self.layout.address, room, s);
         // The window may have grown, or the panel become shorter.

@@ -29,7 +29,7 @@ use super::prefs_places::Place;
 use super::prefs_window::{opening_place, settings_asked};
 use super::taskbar_tasks::{self, PROFILE_ARG, TAB_ARG, WINDOW_ARG};
 use super::update::{self, Launch, Updater};
-use super::{Command, PRIVATE_ARG, SonariApp, left, open_window, profile_work, rebuild_window, tab_groups, web, web_apps};
+use super::{Command, PRIVATE_ARG, SonariApp, left, open_window, profile_work, rebuild_window, settle, tab_groups, web, web_apps};
 use crate::app_window::hosted::{Hosted, run_hosted};
 use crate::dcomp::DCompContext;
 use crate::dpi::all_monitors_metrics;
@@ -197,6 +197,10 @@ pub(super) enum Order {
     Library { from: HWND },
     /// Sonari starts again with these windows, as the new version when one is ready.
     Restart,
+    /// It is installed, and starts again there with these windows; `from` hears of it when it cannot be.
+    Settle { from: HWND },
+    /// It leaves this PC once its windows closed, with what was kept in it when `erase`.
+    Leave { erase: bool },
 }
 
 /// The pinned tabs of the first profile, and those of the others.
@@ -216,6 +220,8 @@ pub(super) enum Errand {
     News,
     /// Makes an app of the page in front.
     NewApp,
+    /// Asks whether Sonari is to leave this PC.
+    Leave,
 }
 
 #[derive(Clone)]
@@ -244,6 +250,9 @@ pub(super) struct Shared {
     menu_glass: RefCell<Option<MenuCapture>>,
     /// The copies of the Reading List's articles.
     pub(super) copies: super::offline::Copies,
+    /// The sites the person went on to though their certificate is wrong, or was asked about. The
+    /// engine forgets them as Sonari closes, and so do they.
+    pub(super) doubted: RefCell<std::collections::HashSet<String>>,
     /// Newer versions of Sonari.
     pub(super) updates: Updater,
     /// Where the window of the settings was left on the screen, and in the settings.
@@ -256,6 +265,8 @@ pub(super) struct Shared {
     pages: Cell<u64>,
     /// The menu of Sonari's icon in Windows' taskbar.
     pub(super) tasks: taskbar_tasks::Told,
+    /// Sonari leaves this PC once it has no window: whether with what was kept in it.
+    going: Cell<Option<bool>>,
 }
 
 impl Shared {
@@ -409,6 +420,7 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
     let Some(mut desk) = Desk::take(&name, args) else {
         return Ok(());
     };
+    let broke = crate::trouble::begin(version);
     let shared = Rc::new(Shared::of(version));
     shared.updates.tidy();
     let kept = kept_preferences();
@@ -442,12 +454,17 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         shared.count(&windows);
     }
     launch.done();
-    if windows.is_empty() || !args.is_empty() {
-        start(&shared, Opening::launch(args), &mut windows)?;
+    if settle::is_to_leave(args) {
+        carry_out(&shared, Order::Elsewhere(Errand::Leave), &mut windows);
+    } else if windows.is_empty() || !args.is_empty() {
+        start(&shared, Opening::launch(args), &mut windows).inspect_err(crate::trouble::did_not_open)?;
     }
     try_glass_ahead();
     if Opening::launch(args).is_plain() {
         tell_news(&windows);
+    }
+    if broke && let Some(window) = last_used(&windows) {
+        window.with(|window, app| app.tell_of_break(window));
     }
     let _ten = super::on_ten::begin(version, &windows);
     if let Some(window) = windows.first() {
@@ -461,16 +478,28 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         }
         shared.count(&windows);
         drop(desk);
+        if let Some(erase) = shared.going.get() {
+            // What it still has open and to write goes first.
+            drop(shared);
+            crate::app_kit::clipboard::clear_secret_left();
+            crate::trouble::end();
+            settle::leave(erase);
+            return Ok(());
+        }
         let late = desk::arrived();
         if late.is_empty() {
+            // Nothing is left to clear a copied password later.
+            crate::app_kit::clipboard::clear_secret_left();
             shared.updates.put_in_place();
             super::opener::finish(OPENING_WAITS);
+            crate::trouble::end();
             return Ok(());
         }
         desk = Desk::open(&name);
         for args in late {
             match removed(&args) {
                 Some(id) => carry_out(&shared, Order::AppGone(id.to_string()), &mut windows),
+                None if settle::is_to_leave(&args) => carry_out(&shared, Order::Elsewhere(Errand::Leave), &mut windows),
                 None => start(&shared, Opening::launch(&args), &mut windows)?,
             }
         }
@@ -703,6 +732,7 @@ fn between(shared: &Rc<Shared>, windows: &mut Vec<Window>) {
     for args in desk::arrived() {
         shared.order(match removed(&args) {
             Some(id) => Order::AppGone(id.to_string()),
+            None if settle::is_to_leave(&args) => Order::Elsewhere(Errand::Leave),
             None => Order::Open(Opening::launch(&args)),
         });
     }
@@ -1026,22 +1056,45 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
             }
         }
         Order::Restart => {
-            // The one last used opens last, in front of the others.
-            let front = last_used(windows).map(Hosted::hwnd);
-            let normal = windows.iter().filter(|w| browses_openly(w));
-            let mut open: Vec<&Window> = normal.collect();
-            open.sort_by_key(|w| Some(w.hwnd()) == front);
-            let again = open.iter().filter_map(|w| w.with(|window, app| app.as_it_is(window))).collect();
-            let apps = windows.iter().filter(|w| !w.is_leaving()).filter_map(|w| w.with(|window, app| app.app_as_it_is(window))).flatten().collect();
-            if shared.updates.start_again(&Reopen { windows: again, apps }) {
-                for window in windows.iter().filter(|w| !w.is_leaving()) {
-                    window.with(|window, app| {
-                        app.leaves_anyway = true;
-                        app.leave(window);
-                    });
-                }
+            if shared.updates.start_again(&as_they_are(windows)) {
+                all_leave(windows);
             }
         }
+        Order::Settle { from } => {
+            if shared.updates.settle(&as_they_are(windows)) {
+                all_leave(windows);
+            } else if let Some(window) = staying(windows, from) {
+                window.with(|window, app| {
+                    app.settle_failed(window);
+                    app.paint(window);
+                });
+            }
+        }
+        Order::Leave { erase } => {
+            shared.going.set(Some(erase));
+            all_leave(windows);
+        }
+    }
+}
+
+/// The windows, for the next Sonari to open again.
+fn as_they_are(windows: &[Window]) -> Reopen {
+    // The one last used opens last, in front of the others.
+    let front = last_used(windows).map(Hosted::hwnd);
+    let normal = windows.iter().filter(|w| browses_openly(w));
+    let mut open: Vec<&Window> = normal.collect();
+    open.sort_by_key(|w| Some(w.hwnd()) == front);
+    let again = open.iter().filter_map(|w| w.with(|window, app| app.as_it_is(window))).collect();
+    let apps = windows.iter().filter(|w| !w.is_leaving()).filter_map(|w| w.with(|window, app| app.app_as_it_is(window))).flatten().collect();
+    Reopen { windows: again, apps }
+}
+
+fn all_leave(windows: &[Window]) {
+    for window in windows.iter().filter(|w| !w.is_leaving()) {
+        window.with(|window, app| {
+            app.leaves_anyway = true;
+            app.leave(window);
+        });
     }
 }
 
@@ -1088,13 +1141,17 @@ fn finish(shared: &Rc<Shared>, window: Window, others: &mut Vec<Window>) {
         drop(window);
         return;
     }
-    if let Ok(window) = rebuild_window(shared, *window, &mut app) {
-        let unseen = app.is_unseen();
-        let window = Hosted::new(window, *app);
-        if !unseen {
-            window.open();
+    crate::trouble::window_made_again();
+    match rebuild_window(shared, *window, &mut app) {
+        Ok(window) => {
+            let unseen = app.is_unseen();
+            let window = Hosted::new(window, *app);
+            if !unseen {
+                window.open();
+            }
+            others.push(window);
         }
-        others.push(window);
+        Err(_) => crate::trouble::window_lost(),
     }
 }
 

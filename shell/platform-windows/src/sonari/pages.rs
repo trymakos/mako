@@ -96,8 +96,8 @@ pub(super) enum PageHit {
     /// Something of a widget of the Start Page's; the dot of another of its pages.
     Widget(WidgetId, Part),
     StartPage(usize),
-    /// The error page's Try Again.
-    Retry,
+    /// A button of the page that stands for one that did not come.
+    Failure(super::errors::Press),
     /// What shows a locked private window's tabs again.
     Unlock,
 }
@@ -462,7 +462,8 @@ impl Scene {
         s: f32,
     ) {
         let mut canvas = canvas.with_clip(mako_ui::canvas::ClipRect::from_rect_f(area));
-        // Glass: what is behind the window shows through, blurred, as in Safari's sidebar.
+        // Glass: what is behind the window shows through, blurred, as in Safari's sidebar. Nothing else
+        // of the window may be seen through: there is no glass behind it (`Layout::seen_through`).
         canvas.clear_rect(area);
         canvas.fill_rect(area, look.tone.unwrap_or(if dark { super::night::dusk(0xC0_1C1C1F) } else { 0xB4_EDEDF0 }));
         let line_w = s.round().max(1.0);

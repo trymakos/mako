@@ -24,6 +24,7 @@ pub mod privacy;
 pub mod profiles;
 pub mod reader;
 pub mod responsive;
+pub mod secrets;
 pub mod settings;
 pub mod site_list;
 pub mod start;
@@ -94,7 +95,8 @@ pub fn own_page(url: &str) -> Option<OwnPage<'_>> {
 /// pages become `mako://` ones, older `sonari:` addresses too, and the engine's other internal
 /// pages (`chrome://gpu`, `mako://version`) are its `edge://` ones. `None` for any other.
 pub fn internal_address(url: &str) -> Option<String> {
-    let lower = url.trim().to_ascii_lowercase();
+    let typed = url.trim();
+    let lower = typed.to_ascii_lowercase();
     let (scheme, rest) = lower.split_once(':')?;
     let rest = rest.trim_start_matches('/');
     let page = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -105,7 +107,8 @@ pub fn internal_address(url: &str) -> Option<String> {
     let ours = matches!(page, "newtab" | "start" | "settings" | "preferences" | "downloads" | "history" | "favorites" | "bookmarks" | "");
     // One name for each page.
     let canonical = || {
-        let tail = &rest[page.len()..];
+        // As it was written: the settings of a file of this PC have its address there.
+        let tail = &typed[typed.len() - rest.len() + page.len()..];
         let name = match page {
             "start" | "" => "newtab",
             "preferences" => "settings",
@@ -386,6 +389,11 @@ impl Tab {
             seen: 0,
             opener: None,
         }
+    }
+
+    /// The tab whose page it was opened from.
+    pub fn opener(&self) -> Option<u64> {
+        self.opener
     }
 
     /// The tab's name: the page's title, else its site, else `untitled`.

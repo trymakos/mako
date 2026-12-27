@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
@@ -221,6 +221,8 @@ const RENEW_TIMER_ID: usize = 3;
 /// A driver being updated leaves no device to be had for some seconds: another is asked for this
 /// often.
 const RENEW_EVERY: Duration = Duration::from_millis(500);
+/// How soon what could not be drawn is drawn again.
+const PAINT_AGAIN: Duration = Duration::from_millis(150);
 /// After so long without one the window is left to do without.
 const LONGEST_WITHOUT: Duration = Duration::from_secs(60);
 
@@ -719,6 +721,8 @@ pub struct MakoAppWindow {
     /// Hears of the driver taking the device of the glass away.
     gone: Option<Gone>,
     awaiting: Option<Awaiting>,
+    /// How many times in a row a device that works could not be drawn with.
+    refused: u8,
     /// How many devices took the place of the first.
     renewals: u32,
     vsync_pacer: DwmVsyncPacer,
@@ -870,6 +874,7 @@ impl MakoAppWindow {
             host_backdrop,
             gone: None,
             awaiting: None,
+            refused: 0,
             renewals: 0,
             dcomp_ctx,
             vsync_pacer,
@@ -969,6 +974,12 @@ impl MakoAppWindow {
         Device::Anew
     }
 
+    /// Has the window painted again in a moment: what it was to show could not be drawn.
+    pub(crate) fn paint_soon(&self) {
+        // SAFETY: A timer of this thread's own window.
+        let _ = unsafe { SetTimer(Some(self.hwnd), RENEW_TIMER_ID, PAINT_AGAIN.as_millis() as u32, None) };
+    }
+
     /// How many times the glass was given another device: whatever was drawn on the layers over the
     /// window before the last is gone. Gives it one now, if it is time to.
     pub(crate) fn renewals(&mut self) -> u32 {
@@ -1066,6 +1077,12 @@ impl MakoAppWindow {
     pub fn is_minimized(&self) -> bool {
         // SAFETY: Read-only Win32 query.
         unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    /// Whether the keys that come to this thread are this window's, or of a page in it.
+    pub(crate) fn has_the_keys(&self) -> bool {
+        // SAFETY: Reads this thread's own state.
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() == self.hwnd }
     }
 
     pub fn is_active(&self) -> bool {
@@ -1389,9 +1406,14 @@ impl MakoAppWindow {
                 break;
             };
             let Err(error) = backdrop.present_overlay_solid_mask(rect, pixels, dirty_rects) else {
+                self.refused = 0;
                 return Ok(());
             };
-            if again || !says_gone(&error) && self.dcomp_ctx.as_ref().is_some_and(|ctx| ctx.gpu().works()) {
+            self.refused = self.refused.saturating_add(1);
+            let works = !says_gone(&error) && self.dcomp_ctx.as_ref().is_some_and(|ctx| ctx.gpu().works());
+            // One that works may be out of memory for a moment. When it is refused again, another is
+            // had in its place, which keeps the pages as they are.
+            if again || works && self.refused != 2 {
                 return Err(PortError::OsError { op: "HostBackdrop::present", message: error.to_string() });
             }
             // One whose device says nothing of it is let go of too.
@@ -1614,6 +1636,16 @@ unsafe extern "system" fn app_wnd_proc(
             params.rgrc[0].bottom -= by;
         }
         return LRESULT(0);
+    }
+    // Without the compositor's frame, Windows would draw a title bar and borders of its own at each
+    // size the window is dragged to and each time it takes the keyboard: under all that is in the
+    // window, where nobody sees them.
+    if matches!(msg, WM_NCPAINT | WM_NCACTIVATE) && crate::settings_shadow::is_attached(hwnd) {
+        if msg == WM_NCPAINT {
+            return LRESULT(0);
+        }
+        // SAFETY: Default processing; `-1` has it draw nothing.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) };
     }
 
     // SAFETY: Retrieves our `RefCell<DynLoopContext>` pointer stored during `run_event_loop`.

@@ -503,6 +503,13 @@ impl Layout {
         self.chrome.height > 0.0
     }
 
+    /// How much of the window, from its left, is seen through: the sidebar. All the rest is opaque, and
+    /// what is behind it, blurred again for every frame of a page, took as much of the graphics card as
+    /// the page itself.
+    pub(super) fn seen_through(&self) -> f32 {
+        self.sidebar.map_or(0.0, |side| side.right().max(0.0))
+    }
+
     fn is_pinned(&self, index: usize) -> bool {
         index < self.pinned
     }
@@ -828,6 +835,21 @@ mod tests {
                     assert_eq!(l.hit_test(button.center_x(), button.center_y(), &[]), Some(Hit::Home));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_the_sidebar_is_seen_through() {
+        for mode in [TabLayout::Separate, TabLayout::Compact, TabLayout::Vertical] {
+            let of = |sidebar, slide, full_screen| Layout::compute(LayoutInput { sidebar, slide, full_screen, ..input_of(1251, 1.5, mode, 3, 0) });
+            assert_eq!(of(false, None, false).seen_through(), 0.0, "{mode:?}: nothing is blurred under a page");
+            assert_eq!(of(true, None, true).seen_through(), 0.0);
+            let open = of(true, None, false);
+            assert_eq!(open.seen_through(), open.toolbar.x);
+            // It goes along with the sidebar's edge, never behind it.
+            let half = of(true, Some(Slide { sidebar: 0.5, strip: 1.0, favorites: 0.0 }), false);
+            assert_eq!(half.seen_through(), half.toolbar.x);
+            assert!(half.seen_through() > 0.0 && half.seen_through() < open.seen_through());
         }
     }
 

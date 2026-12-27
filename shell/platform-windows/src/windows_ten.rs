@@ -180,6 +180,14 @@ impl Report {
     }
 }
 
+/// The newest lines that tell how the glass did, of any time.
+pub(crate) fn told_of_the_glass() -> Vec<String> {
+    let log = in_folder("APPDATA", "capture.log").and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    let lines = telling(&log, 0);
+    lines[lines.len().saturating_sub(MOST_LINES)..].iter().map(|line| (*line).to_string()).collect()
+}
+
 /// The lines of `log` that tell of the glass, written `since` then, without their times.
 fn telling(log: &str, since: u128) -> Vec<&str> {
     log.lines()

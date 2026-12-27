@@ -3,16 +3,18 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::ops::Range;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use fontdue::{Font, FontSettings, Metrics};
-use shell_ports::{FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SystemFonts};
+use shell_ports::{FallbackGlyph, FontFaceSlot, GlyphFallback, LoadFontFace, MakesFallback, SetGlyph, SystemFonts};
 
 use crate::bitmap_font::{
     draw_text_premul as fallback_draw_text, measure_text_width as fallback_measure,
 };
 use crate::canvas::{Canvas, ClipRect};
 use crate::geom::RectF;
+use crate::script;
 
 /// Typography weight / family slot used across Mako UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,6 +219,10 @@ fn has_a_table(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b' '..=b'~'))
 }
 
+fn is_bold(face: FontFace) -> bool {
+    matches!(face, FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic)
+}
+
 /// How many faces and sizes keep their ASCII letters at once.
 const ASCII_TABLES_MAX: usize = 64;
 
@@ -293,6 +299,113 @@ fn through<'a>(curve: Option<&[u8; 256]>, letter: &'a [u8], out: &'a mut Vec<u8>
     out
 }
 
+/// Letters of a line that go together, and what draws them.
+#[derive(Debug)]
+struct Run {
+    x: f32,
+    /// Its bytes in the line.
+    bytes: Range<usize>,
+    /// None for letters of the interface's own font, one after another.
+    glyphs: Option<Vec<SetGlyph>>,
+    /// The others in a picture, once they are drawn.
+    picture: OnceLock<Option<FallbackGlyph>>,
+}
+
+/// A line the system set: its runs, from the left.
+#[derive(Debug)]
+struct Line {
+    runs: Vec<Run>,
+    edges: Edges,
+}
+
+/// How many letters the lines kept set have between them, and how many pixels their pictures.
+const SET_LETTERS_MAX: usize = 60_000;
+const SET_PIXELS_MAX: usize = 4 << 20;
+/// The most letters of a line that are set to know where it is cut: no room shows as many.
+const CUT_FROM: usize = 1_500;
+
+/// Where the letters of a line are: for its caret, for what is chosen in it and for the pointer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Edges {
+    /// From where each letter begins to where it ends: backwards in what runs from the right.
+    spans: Vec<(f32, f32)>,
+    width: f32,
+    /// The line reads from right to left.
+    from_right: bool,
+}
+
+impl Edges {
+    /// How wide the line is.
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// Where the caret is before the letter `index`: by the one it was typed after, when there is
+    /// one.
+    pub fn caret(&self, index: usize) -> f32 {
+        match index.min(self.spans.len()) {
+            0 => self.spans.first().map_or(0.0, |first| first.0),
+            index => self.spans[index - 1].1,
+        }
+    }
+
+    /// Every place the caret may be at, and where it is. Two for the same one, where what runs
+    /// from the left meets what runs from the right.
+    pub fn stops(&self) -> impl Iterator<Item = (usize, f32)> {
+        let empty = self.spans.is_empty().then_some((0, 0.0));
+        let letters = self.spans.iter().enumerate();
+        empty.into_iter().chain(letters.flat_map(|(n, span)| [(n, span.0), (n + 1, span.1)]))
+    }
+
+    /// The end of what is written that is on the side `x` is past, if it is.
+    pub fn past(&self, x: f32) -> Option<usize> {
+        let (left, right) = if self.from_right { (self.spans.len(), 0) } else { (0, self.spans.len()) };
+        if x <= 0.0 { Some(left) } else { (x >= self.width).then_some(right) }
+    }
+
+    /// Where the caret goes for a pointer at `x`.
+    pub fn nearest(&self, x: f32) -> usize {
+        self.past(x).unwrap_or_else(|| {
+            self.stops().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |stop| stop.0)
+        })
+    }
+
+    /// The letter at `x`, or the last one on that side.
+    pub fn letter_at(&self, x: f32) -> usize {
+        let sides = |span: &(f32, f32)| (span.0.min(span.1), span.0.max(span.1));
+        let at = self.spans.iter().position(|span| (sides(span).0..sides(span).1).contains(&x));
+        at.unwrap_or_else(|| {
+            let all = self.spans.iter().enumerate();
+            let last = if x < 0.0 {
+                all.min_by(|a, b| sides(a.1).0.total_cmp(&sides(b.1).0))
+            } else {
+                all.max_by(|a, b| sides(a.1).1.total_cmp(&sides(b.1).1))
+            };
+            last.map_or(0, |(n, _)| n)
+        })
+    }
+
+    /// The pieces the letters from `from` to `to` take: more than one when they run both ways.
+    pub fn pieces(&self, from: usize, to: usize) -> Vec<(f32, f32)> {
+        let to = to.min(self.spans.len());
+        let mut pieces: Vec<(f32, f32)> = Vec::new();
+        for span in &self.spans[from.min(to)..to] {
+            let (left, right) = (span.0.min(span.1), span.0.max(span.1));
+            match pieces.last_mut() {
+                Some(last) if (last.1 - left).abs() < 0.5 => last.1 = right,
+                Some(last) if (last.0 - right).abs() < 0.5 => last.0 = left,
+                _ => pieces.push((left, right)),
+            }
+        }
+        pieces
+    }
+}
+
+/// Whether the system has to set `text`.
+fn is_set(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(script::is_set)
+}
+
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
     regular: OnceCell<Option<Arc<Font>>>,
@@ -309,6 +422,10 @@ pub struct TextEngine {
     /// Makes the next, and what draws the characters that none of the fonts has.
     makes_fallback: Option<MakesFallback>,
     fallback: OnceCell<Option<Box<dyn GlyphFallback>>>,
+    /// The lines it set, by face and size, and how many letters and pixels they have.
+    lines: HashMap<(FontFace, u16), HashMap<String, Arc<Line>>>,
+    set_letters: usize,
+    set_pixels: usize,
     /// Gentle stem-darkening gamma LUT for crisp macOS-like legibility on dark & light surfaces.
     gamma_lut: [u8; 256],
     /// A light letter while it is drawn, kept for its room.
@@ -343,6 +460,9 @@ impl TextEngine {
             cache: HashMap::with_capacity(GLYPH_CACHE_INITIAL_CAP),
             makes_fallback: fonts.fallback,
             fallback: OnceCell::new(),
+            lines: HashMap::new(),
+            set_letters: 0,
+            set_pixels: 0,
             ascii_tables: HashMap::with_capacity(16),
             gamma_lut,
             strong: Vec::new(),
@@ -436,7 +556,7 @@ impl TextEngine {
     /// Whether there is a drawing of `ch`.
     pub fn can_draw(&self, ch: char, face: FontFace) -> bool {
         self.font_with(face, ch).is_none_or(|font| font.lookup_glyph_index(ch) != 0)
-            || self.fallback().is_some_and(|fallback| fallback.has(ch))
+            || self.fallback().is_some_and(|fallback| fallback.has(ch) || script::is_set(ch) && fallback.sets(ch))
     }
 
     fn fallback(&self) -> Option<&dyn GlyphFallback> {
@@ -446,21 +566,30 @@ impl TextEngine {
     /// `text` without what its font has no drawing of (emoji, mostly), which would come out as
     /// empty boxes. All of it when there would be nothing left.
     pub fn without_missing(&self, text: &str, face: FontFace) -> String {
-        let there: String =
-            text.chars().filter(|ch| ch.is_whitespace() || self.can_draw(*ch, face)).collect();
+        // What keeps two letters of Persian apart, or joins two of Hindi, stays with them.
+        let mut set = false;
+        let stays = |ch: &char| {
+            if script::is_hidden(*ch) {
+                return set;
+            }
+            set = script::is_set(*ch);
+            ch.is_whitespace() || self.can_draw(*ch, face)
+        };
+        let there: String = text.chars().filter(stays).collect();
         let there = there.split_whitespace().collect::<Vec<_>>().join(" ");
         if there.is_empty() { text.to_string() } else { there }
     }
 
     /// Draws `ch`, with the fallback's drawing when the face has none.
     fn rasterize(&self, face: FontFace, ch: char, size_half_px: u16) -> Option<CachedGlyph> {
+        if script::is_hidden(ch) {
+            return Some(CachedGlyph { metrics: Metrics::default(), bitmap: Vec::new() });
+        }
         let font = self.font_with(face, ch)?;
         let actual_px = (size_half_px as f32) * 0.5;
         let drawn = (font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace())
             .then(|| {
-                let is_bold =
-                    matches!(face, FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic);
-                self.fallback()?.glyph(ch, is_bold, actual_px)
+                self.fallback()?.glyph(ch, is_bold(face), actual_px)
             })
             .flatten();
         let (metrics, mut bitmap) = match drawn {
@@ -527,6 +656,67 @@ impl TextEngine {
         }
     }
 
+    /// `text` as the system sets it, when that is what it takes: its letters join, stack or run
+    /// from right to left.
+    fn line(&mut self, text: &str, face: FontFace, size_px: f32) -> Option<Arc<Line>> {
+        if !is_set(text) || !self.has_truetype() {
+            return None;
+        }
+        let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+        let kept = self.lines.get(&(face, size_half_px)).and_then(|lines| lines.get(text));
+        if let Some(line) = kept {
+            return Some(line.clone());
+        }
+        let runs = self.fallback()?.set(text, is_bold(face), f32::from(size_half_px) * 0.5)?;
+        let mut starts: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+        starts.push(text.len());
+        let letters = starts.len() - 1;
+        let mut edges = Edges { spans: vec![(0.0, 0.0); letters], width: 0.0, from_right: script::reads_from_right(text) };
+        let mut placed = Vec::with_capacity(runs.len());
+        let mut x = 0.0_f32;
+        for run in runs {
+            let bytes = *starts.get(run.letters.start)?..*starts.get(run.letters.end)?;
+            let (glyphs, width) = match run.drawn {
+                Some(drawn) => {
+                    for (span, (begins, ends)) in edges.spans[run.letters].iter_mut().zip(drawn.spans) {
+                        *span = (x + begins, x + ends);
+                    }
+                    (Some(drawn.glyphs), drawn.width)
+                }
+                None => {
+                    let mut width = 0.0_f32;
+                    for (n, ch) in run.letters.zip(text[bytes.clone()].chars()) {
+                        let wide = self.get_or_rasterize(face, ch, size_px).map_or(0.0, |g| g.metrics.advance_width);
+                        edges.spans[n] = (x + width, x + width + wide);
+                        width += wide;
+                    }
+                    (None, width)
+                }
+            };
+            placed.push(Run { x, bytes, glyphs, picture: OnceLock::new() });
+            x += width;
+        }
+        edges.width = x;
+        if self.set_letters + letters > SET_LETTERS_MAX || self.set_pixels > SET_PIXELS_MAX {
+            self.lines.clear();
+            (self.set_letters, self.set_pixels) = (0, 0);
+        }
+        self.set_letters += letters;
+        let line = Arc::new(Line { runs: placed, edges });
+        self.lines.entry((face, size_half_px)).or_default().insert(text.to_string(), line.clone());
+        Some(line)
+    }
+
+    /// Where the letters of `text` are.
+    pub fn letter_edges(&mut self, text: &str, face: FontFace, size_px: f32) -> Edges {
+        if let Some(line) = self.line(text, face, size_px) {
+            return line.edges.clone();
+        }
+        let xs = self.measure_char_offsets(text, face, size_px);
+        let spans = xs.windows(2).map(|pair| (pair[0], pair[1])).collect();
+        Edges { spans, width: xs[xs.len() - 1], from_right: false }
+    }
+
     /// Measures horizontal advance width of `text` in pixels.
     pub fn measure_width(&mut self, text: &str, face: FontFace, size_px: f32) -> f32 {
         if !self.has_truetype() {
@@ -547,6 +737,9 @@ impl TextEngine {
                 return width;
             }
         }
+        if let Some(line) = self.line(text, face, size_px) {
+            return line.edges.width;
+        }
         let mut width = 0.0_f32;
         for ch in text.chars() {
             if let Some(g) = self.get_or_rasterize(face, ch, size_px) {
@@ -559,24 +752,36 @@ impl TextEngine {
     /// Whether `text` is wider than `most` pixels, without drawing any of it: for what may never be
     /// seen. What another font has to draw (Japanese, a symbol) counts as wide as it is high.
     pub fn is_wider(&mut self, text: &str, face: FontFace, size_px: f32, most: f32) -> bool {
-        if self.font_for(face).is_none() {
+        if self.font_for(face).is_none() || is_set(text) {
             return self.measure_width(text, face, size_px) > most;
         }
         let px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() * 0.5;
         let mut width = 0.0_f32;
         text.chars().any(|ch| {
             let Some(font) = self.font_with(face, ch) else { return false };
+            if script::is_hidden(ch) {
+                return false;
+            }
             let is_missing = font.lookup_glyph_index(ch) == 0 && !ch.is_whitespace();
             width += if is_missing { px } else { font.metrics(ch, px).advance_width };
             width > most
         })
     }
 
-    /// Measures cumulative x-offsets (`0..=chars.len()`) for rich-text caret & hit-testing.
+    /// Measures cumulative x-offsets (`0..=chars.len()`) for rich-text caret & hit-testing: how much
+    /// room the letters take up to each. Where they are, when some run from right to left, is what
+    /// [`Self::letter_edges`] says.
     pub fn measure_char_offsets(&mut self, text: &str, face: FontFace, size_px: f32) -> Vec<f32> {
         let mut xs = Vec::with_capacity(text.chars().count() + 1);
         let mut acc = 0.0_f32;
         xs.push(0.0);
+        if let Some(line) = self.line(text, face, size_px) {
+            for (begins, ends) in &line.edges.spans {
+                acc += (ends - begins).abs();
+                xs.push(acc);
+            }
+            return xs;
+        }
         for ch in text.chars() {
             let adv = if self.has_truetype() {
                 self.get_or_rasterize(face, ch, size_px)
@@ -774,7 +979,8 @@ impl TextEngine {
         }
     }
 
-    /// Draws an editable text field with optional selection highlight and caret.
+    /// Draws an editable text field with optional selection highlight and caret. Its letters are
+    /// at `edges` ([`Self::letter_edges`]), `scroll_x` pixels to the left.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_editable_text(
         &mut self,
@@ -788,38 +994,20 @@ impl TextEngine {
         selection_bg: u32,
         cursor_char: usize,
         caret_argb: u32,
+        edges: &Edges,
+        scroll_x: f32,
     ) {
         let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let mut char_xs = Vec::with_capacity(text.chars().count() + 1);
-        let mut x_acc = 0.0_f32;
-        char_xs.push(0.0);
-        for ch in text.chars() {
-            let adv = if self.has_truetype() {
-                self.get_or_rasterize(face, ch, size_px)
-                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
-            } else {
-                6.0
-            };
-            x_acc += adv;
-            char_xs.push(x_acc);
-        }
-
-        let cur_idx = cursor_char.min(char_xs.len().saturating_sub(1));
-        let caret_rel_x = char_xs[cur_idx];
-        let scroll_x = (caret_rel_x - (rect.width - 8.0)).max(0.0);
+        let caret_rel_x = edges.caret(cursor_char);
         let draw_x = rect.x + 4.0 - scroll_x;
 
         if let Some((a, b)) = selection {
-            let lo = a.min(b).min(char_xs.len().saturating_sub(1));
-            let hi = a.max(b).min(char_xs.len().saturating_sub(1));
-            if hi > lo {
-                let sx0 = draw_x + char_xs[lo];
-                let sx1 = draw_x + char_xs[hi];
+            for (left, right) in edges.pieces(a.min(b), a.max(b)) {
                 sub.fill_rounded_rect(
                     RectF::new(
-                        sx0,
+                        draw_x + left,
                         rect.y + 2.0,
-                        (sx1 - sx0).max(2.0),
+                        (right - left).max(2.0),
                         (rect.height - 4.0).max(6.0),
                     ),
                     3.0,
@@ -857,8 +1045,10 @@ impl TextEngine {
         size_px: f32,
         max_width: f32,
     ) -> (Cow<'a, str>, f32) {
-        let full_w = self.measure_width(text, face, size_px);
-        if full_w <= max_width {
+        // A page may have a title without end.
+        let most = is_set(text).then(|| text.char_indices().nth(CUT_FROM)).flatten().map(|(byte, _)| byte);
+        let full_w = self.measure_width(&text[..most.unwrap_or(text.len())], face, size_px);
+        if full_w <= max_width && most.is_none() {
             return (Cow::Borrowed(text), full_w);
         }
         if let Some(cut) = &mut self.cut {
@@ -867,9 +1057,12 @@ impl TextEngine {
         let ellipsis = "...";
         let ell_w = self.measure_width(ellipsis, face, size_px);
         let budget = (max_width - ell_w).max(0.0);
+        let has_tt = self.has_truetype();
+        if has_tt && is_set(text) {
+            return self.cut_set(&text[..most.unwrap_or(text.len())], face, size_px, max_width, budget);
+        }
         let mut out = String::with_capacity(text.len().min(64) + 3);
         let mut acc = 0.0_f32;
-        let has_tt = self.has_truetype();
         if has_tt && has_a_table(text) {
             let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
             self.warm_ascii_table(face, size_half_px, text);
@@ -905,6 +1098,23 @@ impl TextEngine {
         }
         out.push_str(ellipsis);
         (Cow::Owned(out), acc + ell_w)
+    }
+
+    /// [`Self::ellipsize_measured`] of what the system sets: letters may take another room once
+    /// those after them are gone.
+    fn cut_set(&mut self, text: &str, face: FontFace, size_px: f32, max_width: f32, budget: f32) -> (Cow<'static, str>, f32) {
+        let xs = self.measure_char_offsets(text, face, size_px);
+        let mut fits = xs.iter().rposition(|x| *x <= budget).unwrap_or(0);
+        loop {
+            let mut out: String = text.chars().take(fits).collect();
+            out.truncate(out.trim_end().len());
+            out.push_str("...");
+            let width = self.measure_width(&out, face, size_px);
+            if width <= max_width || fits == 0 {
+                return (Cow::Owned(out), width);
+            }
+            fits -= 1;
+        }
     }
 
     /// Truncates `text` to fit within `max_width`, appending `"..."` if truncated.
@@ -953,8 +1163,11 @@ impl TextEngine {
                 return (line1, w1, line2, w2);
             }
         }
-        for (byte_idx, ch) in text.char_indices() {
-            let w = if has_tt {
+        let set = (has_tt && is_set(text)).then(|| self.measure_char_offsets(text, face, size_px));
+        for (n, (byte_idx, ch)) in text.char_indices().enumerate() {
+            let w = if let Some(xs) = &set {
+                xs[n + 1] - xs[n]
+            } else if has_tt {
                 self.get_or_rasterize(face, ch, size_px)
                     .map_or(size_px * 0.5, |g| g.metrics.advance_width)
             } else {
@@ -1007,6 +1220,74 @@ impl TextEngine {
             return;
         }
 
+        if let Some(line) = self.line(text, face, size_px) {
+            for run in &line.runs {
+                let x = x0 + run.x;
+                if x > canvas.clip.x1 as f32 {
+                    break;
+                }
+                let Some(glyphs) = &run.glyphs else {
+                    self.draw_letters(canvas, &text[run.bytes.clone()], x, baseline_y, face, size_px, argb);
+                    continue;
+                };
+                if run.picture.get().is_none() {
+                    let px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() * 0.5;
+                    let mut picture = self.fallback().and_then(|fallback| fallback.picture(glyphs, is_bold(face), px));
+                    if let Some(picture) = &mut picture {
+                        self.set_pixels += picture.coverage.len();
+                        for part in &mut picture.coverage {
+                            *part = self.gamma_lut[usize::from(*part)];
+                        }
+                    }
+                    let _ = run.picture.set(picture);
+                }
+                if let Some(Some(picture)) = run.picture.get() {
+                    self.draw_picture(canvas, picture, x, baseline_y, argb);
+                }
+            }
+            return;
+        }
+        self.draw_letters(canvas, text, x0, baseline_y, face, size_px, argb);
+    }
+
+    /// Draws the picture of what the system set of a run, from `x0` on.
+    fn draw_picture(&mut self, canvas: &mut Canvas<'_>, picture: &FallbackGlyph, x0: f32, baseline_y: f32, argb: u32) {
+        let x = x0.round() as i32 + picture.left;
+        let y = baseline_y.round() as i32 - picture.bottom - picture.height as i32;
+        let clip = canvas.clip;
+        let (left, top) = (x.max(clip.x0), y.max(clip.y0));
+        let (right, bottom) = ((x + picture.width as i32).min(clip.x1), (y + picture.height as i32).min(clip.y1));
+        if left >= right || top >= bottom {
+            return;
+        }
+        // Only what is seen: a line in a field may be many times longer.
+        let curve = letter_curve(argb);
+        let mut strong = std::mem::take(&mut self.strong);
+        strong.clear();
+        for row in top..bottom {
+            let from = (row - y) as usize * picture.width;
+            let seen = &picture.coverage[from + (left - x) as usize..from + (right - x) as usize];
+            match curve {
+                Some(curve) => strong.extend(seen.iter().map(|&covered| curve[usize::from(covered)])),
+                None => strong.extend_from_slice(seen),
+            }
+        }
+        canvas.blit_alpha_mask(&strong, (right - left) as usize, (bottom - top) as usize, left, top, argb);
+        self.strong = strong;
+    }
+
+    /// Draws the letters of `text` one after another from `x0` on, in the interface's own font.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_letters(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        x0: f32,
+        baseline_y: f32,
+        face: FontFace,
+        size_px: f32,
+        argb: u32,
+    ) {
         let curve = letter_curve(argb);
         let mut strong = std::mem::take(&mut self.strong);
         if has_a_table(text) {

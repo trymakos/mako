@@ -1,6 +1,7 @@
 //! Platform-agnostic port traits and transfer models for Mako Finder.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use shell_core::IconBitmap;
@@ -106,10 +107,54 @@ pub struct FallbackGlyph {
     pub coverage: Vec<u8>,
 }
 
+/// One drawing of a line the system set, and where it goes: from the left of its run, and above the
+/// line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetGlyph {
+    /// For [`GlyphFallback::picture`].
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Letters of a line that go together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetRun {
+    /// Which they are, counted in the line.
+    pub letters: Range<usize>,
+    /// None when they go one after another from the left, in the interface's own font.
+    pub drawn: Option<SetLetters>,
+}
+
+/// The letters of a run as the system drew them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SetLetters {
+    pub glyphs: Vec<SetGlyph>,
+    pub width: f32,
+    /// From where each letter begins to where it ends: backwards in what runs from the right.
+    pub spans: Vec<(f32, f32)>,
+}
+
 /// Draws characters the interface's own fonts do not have, with whatever font the system has.
 pub trait GlyphFallback: Send {
     fn has(&self, ch: char) -> bool;
     fn glyph(&self, ch: char, bold: bool, px: f32) -> Option<FallbackGlyph>;
+
+    /// Whether it has `ch` for the lines it sets.
+    fn sets(&self, _ch: char) -> bool {
+        false
+    }
+
+    /// `line`, whose letters may join, stack or run from the right: its runs, from the left.
+    fn set(&self, _line: &str, _bold: bool, _px: f32) -> Option<Vec<SetRun>> {
+        None
+    }
+
+    /// The letters of a run it set in that weight and size, in one picture: where they join they
+    /// lie over each other.
+    fn picture(&self, _glyphs: &[SetGlyph], _bold: bool, _px: f32) -> Option<FallbackGlyph> {
+        None
+    }
 }
 
 /// OS abstraction for high-performance directory listing, file operations, clipboard, and previews.

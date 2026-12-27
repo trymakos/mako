@@ -18,6 +18,7 @@ use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::card::draw_card;
 use mako_ui::widgets::text_field::{SearchFieldLook, TextField, TextInputLook, draw_search_field, draw_text_input};
 use shell_core::i18n::{counted, fill};
+use shell_core::sonari::settings::place_name;
 use shell_core::sonari::site_list::Topic;
 use shell_core::{IconBitmap, SonariStrings};
 use tidal_glass::math::{Spring1D, SpringParams};
@@ -1029,7 +1030,7 @@ impl Scene {
             Some(icon) => canvas.blit_bitmap(icon, rect, 1.0),
             None => {
                 canvas.fill_rounded_rect(rect, (rect.height * 0.24).round(), super::history_page::tile_color(site));
-                let first: String = site.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                let first: String = place_name(site).chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                 self.text.draw_text_centered(canvas, &first, rect, FontFace::Semibold, (rect.height * 0.56).round(), 0xFF_FFFFFF);
             }
         }

@@ -5,7 +5,10 @@
 //!
 //! What goes together is on one card. A permission's symbol says at a glance how it stands: lit when
 //! the site may, red when it may not, plain while Sonari asks. Its choices are in a menu, as the
-//! page panel's zooms are.
+//! page panel's zooms are. Under the camera and the microphone of a page that uses them is which one
+//! it gets.
+//!
+//! A page that is a file of this PC has the same panel, with no connection, cookies nor ads to tell of.
 
 use std::time::Instant;
 
@@ -51,6 +54,9 @@ const CARD_RADIUS: f32 = 13.0;
 /// A card's line, the one of the cookies and the one that shows all the permissions.
 const ROW: f32 = 38.0;
 const DATA_ROW: f32 = 48.0;
+/// The line of the device a page gets, and how far under the permission's own words it stays.
+const DEVICE_ROW: f32 = 30.0;
+const DEVICE_UP: f32 = 4.0;
 const MORE_ROW: f32 = 34.0;
 /// From a card's sides to what is in it.
 const INSIDE: f32 = 9.0;
@@ -71,6 +77,12 @@ pub(super) struct SitePanel {
     pub url: String,
     pub site: String,
     pub secure: bool,
+    /// The page is a file of this PC: it is on no site.
+    pub file: bool,
+    /// What was chosen here is for the page once it loads again.
+    pub stale: bool,
+    /// The microphones and cameras there are; none until they were looked for.
+    pub devices: Option<super::devices::Devices>,
     /// How many cookies the site has, once counted.
     pub cookies: Option<usize>,
     pub expanded: bool,
@@ -132,6 +144,10 @@ pub(super) enum Part {
     Notices,
     /// What the site may do of one kind: its choices are in a menu.
     Choice(PermissionKind),
+    /// Which microphone or camera it gets, in a menu too.
+    Device(PermissionKind),
+    /// Loads the page again, with what was chosen.
+    Reload,
     /// All the permissions there are, or only the main ones again.
     ShowAll,
     Clear,
@@ -210,6 +226,17 @@ pub(super) fn shown_kinds(expanded: bool, asked: &[PermissionKind]) -> Vec<Permi
         .collect()
 }
 
+/// Whether the page has something to do with a device there may be several of: it asked for one, or
+/// may have it, and was not refused it.
+fn has_device(panel: &SitePanel, settings: &SonariSettings, asked: &[PermissionKind], kind: PermissionKind) -> bool {
+    settings.device(kind).is_some()
+        && match settings.permission_for(&panel.url, kind) {
+            Permission::Allow => true,
+            Permission::Ask => asked.contains(&kind),
+            Permission::Deny => false,
+        }
+}
+
 /// Whether the site has anything Reset Permissions takes back.
 fn can_reset(settings: &SonariSettings, url: &str) -> bool {
     settings.site(url).is_some_and(|site| !site.apps.is_empty() || PermissionKind::ALL.iter().any(|kind| site.permission(*kind).is_some()))
@@ -269,10 +296,11 @@ impl Geom {
         self.parts.iter().find(|(p, _)| *p == part).map(|(_, rect)| *rect)
     }
 
-    /// Where the menu of `kind`'s choices opens, in the window: its right corner.
-    pub(super) fn choices_at(&self, kind: PermissionKind, scroll: f32, s: f32) -> Option<(f32, f32)> {
-        let line = self.place(Part::Choice(kind))?;
-        Some((self.layer.x + line.right() - INSIDE * s, self.layer.y + line.center_y() + (CHOICE_H * 0.5 + 3.0) * s - scroll))
+    /// Where the menu of the line `part` opens, in the window: its right corner.
+    pub(super) fn choices_at(&self, part: Part, scroll: f32, s: f32) -> Option<(f32, f32)> {
+        let line = self.place(part)?;
+        let up = if matches!(part, Part::Device(_)) { DEVICE_UP } else { 0.0 };
+        Some((self.layer.x + line.right() - INSIDE * s, self.layer.y + line.center_y() + (CHOICE_H * 0.5 + 3.0 - up) * s - scroll))
     }
 
     /// The part `step` places from `from`, round and round; the first (or last) from none.
@@ -349,19 +377,31 @@ pub(super) fn geometry(
     for kind in shown_kinds(panel.expanded, asked) {
         geom.parts.push((Part::Choice(kind), at(pad, y, inner, r(ROW))));
         y += r(ROW);
+        if has_device(panel, settings, asked, kind) {
+            geom.parts.push((Part::Device(kind), at(pad, y, inner, r(DEVICE_ROW))));
+            y += r(DEVICE_ROW);
+        }
     }
     // Nothing more to show when the page asked for all of them.
-    if panel.expanded || y - first < r(ROW) * PermissionKind::ALL.len() as f32 {
+    if panel.expanded || shown_kinds(false, asked).len() < PermissionKind::ALL.len() {
         geom.parts.push((Part::ShowAll, at(pad, y, inner, r(MORE_ROW))));
         y += r(MORE_ROW);
     }
     geom.cards.push(at(pad, first, inner, y - first));
     y += r(12.0);
-    geom.data = at(pad, y, inner, r(DATA_ROW));
-    geom.cards.push(geom.data);
-    let clear_h = r(26.0);
-    geom.parts.push((Part::Clear, at(pad + inner - r(INSIDE + 1.0) - clear_w, y + ((geom.data.height - clear_h) * 0.5).round(), clear_w, clear_h)));
-    y += geom.data.height + r(12.0);
+    // Last, for nothing over it to move from under the mouse as it comes.
+    if panel.stale {
+        geom.parts.push((Part::Reload, at(pad, y, inner, r(BUTTON_H))));
+        y += r(BUTTON_H) + r(12.0);
+    }
+    // A file keeps no cookies.
+    if !panel.file {
+        geom.data = at(pad, y, inner, r(DATA_ROW));
+        geom.cards.push(geom.data);
+        let clear_h = r(26.0);
+        geom.parts.push((Part::Clear, at(pad + inner - r(INSIDE + 1.0) - clear_w, y + ((geom.data.height - clear_h) * 0.5).round(), clear_w, clear_h)));
+        y += geom.data.height + r(12.0);
+    }
     // The two buttons share what is left over.
     let spare = ((inner - between - buttons[0] - buttons[1]) * 0.5).floor();
     geom.reset = at(pad, y, buttons[0] + spare, r(BUTTON_H));
@@ -427,10 +467,19 @@ pub(super) fn draw(
 
     text.draw_text_in_rect(&mut list, &panel.site, up(geom.title), FontFace::Semibold, TITLE_FONT * s, ink);
     let line = up(geom.connection);
-    let (lock, words, color) =
-        if panel.secure { (WebIcon::Lock, t.site_secure, quiet) } else { (WebIcon::Unlock, t.site_not_secure, ink) };
-    symbols.draw(&mut list, lock, (line.x + 3.8 * s, line.center_y() - 1.2 * s), color, s);
-    let words_at = RectF::new(line.x + r(13.0), line.y, line.width - r(13.0), line.height);
+    // A file has no connection, and says what it is with no sign before it.
+    let (sign, words, color) = match (panel.file, panel.secure) {
+        (true, _) => (None, t.site_file, quiet),
+        (false, true) => (Some(WebIcon::Lock), t.site_secure, quiet),
+        (false, false) => (Some(WebIcon::Unlock), t.site_not_secure, ink),
+    };
+    let from = if let Some(sign) = sign {
+        symbols.draw(&mut list, sign, (line.x + 3.8 * s, line.center_y() - 1.2 * s), color, s);
+        r(13.0)
+    } else {
+        0.0
+    };
+    let words_at = RectF::new(line.x + from, line.y, line.width - from, line.height);
     text.draw_text_in_rect(&mut list, words, words_at, FontFace::Regular, 12.0 * s, color);
 
     let plate = with_alpha(palette.primary, if dark { 0.07 } else { 0.045 });
@@ -461,7 +510,7 @@ pub(super) fn draw(
         text.draw_text_in_rect(list, below, RectF::new(x, middle, wide, r(15.0)), FontFace::Regular, SMALL * s, color);
     };
 
-    let last = geom.parts.iter().rposition(|(part, _)| matches!(part, Part::Choice(_) | Part::ShowAll));
+    let last = geom.parts.iter().rposition(|(part, _)| matches!(part, Part::Choice(_) | Part::Device(_) | Part::ShowAll));
     let last_switch = geom.parts.iter().rposition(|(part, _)| SWITCHES.contains(part));
     for (n, &(part, rect)) in geom.parts.iter().enumerate() {
         let rect = up(rect);
@@ -509,6 +558,29 @@ pub(super) fn draw(
                 text.draw_text_in_rect(&mut list, words, at, FontFace::Regular, FONT * s, if now == Permission::Ask { quiet } else { ink });
                 symbols.draw(&mut list, WebIcon::Choose, (pill.right() - 10.0 * s, pill.center_y() - s), quiet, s);
             }
+            Part::Device(kind) => {
+                // Its words are under the permission's, and its chevrons under those of its choice.
+                let end = rect.right() - r(INSIDE) + r(2.0);
+                let x = rect.x + r(TEXT_X) - r(BEFORE);
+                let pill = RectF::new(x, (rect.center_y() - (CHOICE_H * 0.5 + DEVICE_UP) * s).round(), end - x, r(CHOICE_H));
+                if over || focused {
+                    list.fill_rounded_rect(pill, r(8.0), with_alpha(palette.primary, 0.08));
+                }
+                if focused {
+                    list.focus_ring(pill, r(8.0), ring, s);
+                }
+                let at = RectF::new(rect.x + r(TEXT_X), pill.y, pill.right() - AFTER * s - rect.x - r(TEXT_X), pill.height);
+                let had = super::devices::shown(kind, panel.devices.as_ref(), settings, t, &mut |words| text.measure_width(words, FontFace::Regular, 12.0 * s) <= at.width);
+                text.draw_text_in_rect(&mut list, &had, at, FontFace::Regular, 12.0 * s, quiet);
+                symbols.draw(&mut list, WebIcon::Choose, (pill.right() - 10.0 * s, pill.center_y() - s), quiet, s);
+            }
+            Part::Reload => {
+                list.fill_rounded_rect(rect, rect.height * 0.5, with_alpha(palette.blue, if over { 1.0 } else { 0.9 }));
+                text.draw_text_centered(&mut list, t.site_reload, rect, FontFace::Semibold, BUTTON_FONT * s, 0xFF_FFFFFF);
+                if focused {
+                    list.focus_ring(rect, rect.height * 0.5, ring, s);
+                }
+            }
             Part::ShowAll => {
                 let (inset, corner) = (r(4.0), r(CARD_RADIUS - 4.0));
                 let own = RectF::new(rect.x + inset, rect.y + inset, rect.width - inset * 2.0, rect.height - inset * 2.0);
@@ -530,17 +602,20 @@ pub(super) fn draw(
             }
             Part::Reset | Part::AllSettings => {}
         }
-        let line_under = matches!(part, Part::Choice(_)) && last != Some(n) || SWITCHES.contains(&part) && last_switch != Some(n);
+        // None between a permission and its device.
+        let parted = !matches!(geom.parts.get(n + 1), Some((Part::Device(_), _)));
+        let line_under = matches!(part, Part::Choice(_) | Part::Device(_)) && last != Some(n) && parted || SWITCHES.contains(&part) && last_switch != Some(n);
         if line_under {
             let x = rect.x + r(TEXT_X);
             list.fill_rect(RectF::new(x, rect.bottom() - rule, rect.right() - x - r(INSIDE), rule), with_alpha(palette.primary, 0.08));
         }
     }
 
-    let line = up(geom.data);
-    tile(&mut list, symbols, line, WebIcon::Cookie, Lit::Plain);
-    let end = geom.place(Part::Clear).map_or(line.right(), |clear| clear.x - 6.0 * s);
-    name(&mut list, text, line, end, t.site_data, Some((&data_words(t, panel), quiet)));
+    if let Some(clear) = geom.place(Part::Clear) {
+        let line = up(geom.data);
+        tile(&mut list, symbols, line, WebIcon::Cookie, Lit::Plain);
+        name(&mut list, text, line, clear.x - 6.0 * s, t.site_data, Some((&data_words(t, panel), quiet)));
+    }
 
     let all = geom.place(Part::AllSettings).unwrap_or_default();
     for (rect, words, part) in [(geom.reset, t.site_reset, Part::Reset), (all, t.site_all_settings, Part::AllSettings)] {
@@ -574,6 +649,9 @@ mod tests {
             url: "https://a.com/".into(),
             site: "a.com".into(),
             secure: true,
+            file: false,
+            stale: false,
+            devices: None,
             cookies: None,
             expanded,
             hover: None,
@@ -628,7 +706,7 @@ mod tests {
     fn nothing_overlaps_and_everything_is_inside_at_every_scale() {
         for s in [1.0, 1.25, 1.5, 2.0] {
             for expanded in [false, true] {
-                let g = lay(&sample(expanded), &Default::default(), &[PermissionKind::Midi], (1400.0 * s, 1000.0 * s), s);
+                let g = lay(&SitePanel { stale: expanded, ..sample(expanded) }, &Default::default(), &[PermissionKind::Midi, PermissionKind::Camera, PermissionKind::Microphone], (1400.0 * s, 1000.0 * s), s);
                 assert_eq!(g.most_scroll, 0.0);
                 for (n, (part, rect)) in g.parts.iter().enumerate() {
                     assert!(g.panel.x <= rect.x && rect.right() <= g.panel.right() && rect.bottom() <= g.panel.bottom(), "{part:?} at {s}");
@@ -678,6 +756,41 @@ mod tests {
         }
         assert!(steps > 2 && steps < 400, "it moved for {steps} frames");
         assert_eq!(panel.switch(Part::Clear), None);
+    }
+
+    #[test]
+    fn the_device_is_chosen_under_a_permission_the_page_uses() {
+        use PermissionKind::{Camera, Location, Microphone};
+        let mut set = SonariSettings::default();
+        let there = |set: &SonariSettings, asked: &[PermissionKind]| -> Vec<Part> {
+            lay(&sample(false), set, asked, ROOM, 1.0).parts.iter().map(|(part, _)| *part).filter(|part| matches!(part, Part::Device(_))).collect()
+        };
+        assert_eq!(there(&set, &[Location]), []);
+        assert_eq!(there(&set, &[Microphone]), [Part::Device(Microphone)]);
+        set.edit_site("https://a.com/", |site| site.set_permission(Camera, Some(Permission::Allow)));
+        assert_eq!(there(&set, &[Microphone]), [Part::Device(Camera), Part::Device(Microphone)]);
+        set.edit_site("https://a.com/", |site| site.set_permission(Microphone, Some(Permission::Deny)));
+        assert_eq!(there(&set, &[Microphone]), [Part::Device(Camera)], "one it is refused is not to be chosen");
+        let geom = lay(&sample(false), &set, &[], ROOM, 1.0);
+        let (own, device) = (geom.place(Part::Choice(Camera)).unwrap(), geom.place(Part::Device(Camera)).unwrap());
+        assert_eq!(device.y, own.bottom());
+        assert!(geom.choices_at(Part::Device(Camera), 0.0, 1.0).unwrap().1 > geom.choices_at(Part::Choice(Camera), 0.0, 1.0).unwrap().1);
+        assert_eq!(geom.choices_at(Part::Device(Microphone), 0.0, 1.0), None);
+    }
+
+    #[test]
+    fn a_file_has_its_permissions_and_no_cookies() {
+        let page = SitePanel { url: "file:///C:/a/Meu%20gravador.html".into(), site: "Meu gravador.html".into(), file: true, blocks: None, notices: None, ..sample(false) };
+        let mut set = SonariSettings::default();
+        let geom = lay(&page, &set, &[], ROOM, 1.0);
+        assert!(geom.place(Part::Clear).is_none() && geom.place(Part::Reload).is_none() && geom.place(Part::Choice(PermissionKind::Camera)).is_some());
+        assert!(geom.panel.height < lay(&sample(false), &set, &[], ROOM, 1.0).panel.height);
+        set.edit_site(&page.url, |site| site.set_permission(PermissionKind::Camera, Some(Permission::Deny)));
+        assert!(lay(&page, &set, &[], ROOM, 1.0).place(Part::Reset).is_some());
+        // What waits for the page to load again says so under all that can be chosen.
+        let stale = lay(&SitePanel { stale: true, ..page }, &set, &[], ROOM, 1.0);
+        let last = stale.place(Part::ShowAll).unwrap();
+        assert!(stale.place(Part::Reload).unwrap().y > last.bottom() && last.y == geom.place(Part::ShowAll).unwrap().y);
     }
 
     #[test]
@@ -734,15 +847,21 @@ mod tests {
         let fonts = shell_ports::FontSourcePort::load_ui_fonts(&crate::finder_fonts::Win32FontSource);
         let mut scene = super::super::scene::Scene::new(&fonts);
         let camera = [PermissionKind::Camera];
+        let uses = [PermissionKind::Camera, PermissionKind::Microphone];
+        let mut devices = SonariSettings::default();
+        devices.set_device(PermissionKind::Microphone, "Microfone de mesa com um nome bem comprido (USB Audio Device)".into());
+        devices.edit_site("file:///C:/a/Meu%20gravador.html", |site| site.set_permission(PermissionKind::Microphone, Some(Permission::Allow)));
         for (dark, s) in [(false, 1.0), (true, 1.0), (false, 2.0), (true, 2.0), (false, 1.5)] {
             let palette = super::super::glass_layer::inks(super::super::tokens(&shell_core::Appearance::default(), dark));
             let here = |expanded| SitePanel { url: "https://roblox.com/".into(), site: "roblox.com".into(), ..sample(expanded) };
             let own = SitePanel { cookies: Some(31), reads: Some(true), closed: Some(Closed::Refused), hover: Some(Part::Choice(PermissionKind::Location)), ..here(false) };
             let all = SitePanel { secure: false, cookies: Some(1), focus: Some(Part::Choice(PermissionKind::Microphone)), ..here(true) };
+            let file = SitePanel { url: "file:///C:/a/Meu%20gravador.html".into(), site: "Meu gravador.html".into(), file: true, stale: true, devices: Some(Default::default()), blocks: None, notices: None, ..sample(false) };
             for (name, panel, set, asked, tall) in [
                 ("plain", &SitePanel { cookies: Some(31), ..here(false) }, &SonariSettings::default(), &[][..], 760.0),
                 ("own", &own, &set, &camera[..], 760.0),
                 ("all", &all, &set, &camera[..], 760.0),
+                ("file", &file, &devices, &uses[..], 760.0),
                 ("short", &SitePanel { scroll: 90.0, ..here(true) }, &set, &[][..], 420.0),
             ] {
                 let room = (480.0 * s, tall * s);

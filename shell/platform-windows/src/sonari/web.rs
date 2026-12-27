@@ -14,7 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,7 +47,7 @@ use shell_core::sonari::extensions::base64;
 use shell_core::sonari::reader::ReaderFont;
 use shell_core::sonari::settings::{
     AutoPlay, CaptureKeys, MemorySaver, Permission, PermissionKind, PopUps, SonariSettings, ThemeChoice,
-    ThirdPartyCookies, TrackingLevel, site_key,
+    ThirdPartyCookies, TrackingLevel, file_key, place_name, site_key,
 };
 use shell_core::sonari::web_apps::{Going, WebApp, leaves};
 use shell_ports::FontFaceSlot;
@@ -69,8 +69,9 @@ use super::cloak::CloakWatch;
 use super::inspector::{self, Inspector, page_of, tab_of};
 use super::cursor::{self, CursorAsk, Said};
 use super::dialog::{Answer, Ask, AskKind};
-use super::engine_wait::Refusals;
+use super::engine_wait::{Leaving, Refusals};
 use super::block_lists;
+use super::breaks::Return;
 use super::guard::{self, Blocked, Guard, Heard, Instead, MAY_BE_A_FILE, Ready, Upset, Wanted};
 use super::page_looks::{self, Born, Given, Giver, Shared};
 use super::offline;
@@ -107,6 +108,8 @@ pub(super) enum Note {
     Engine(bool),
     /// A page could not be made.
     Failed { id: u64 },
+    /// The page waits for the engine of the Sonari before this one to end.
+    Awaits { id: u64 },
     Starting { id: u64 },
     /// The page finished loading, or failed to (`ok` false, with the engine's error status, and the
     /// server's answer in `http`, 0 when there was none).
@@ -176,6 +179,8 @@ pub(super) enum Note {
     FindCount { id: u64, count: i32, active: i32 },
     /// The extensions the engine has, after asking or changing them.
     Extensions(Vec<ExtensionInfo>),
+    /// The microphones and the cameras there are were looked for.
+    Devices(super::devices::Devices),
     /// An extension was added from `folder`, under the engine's `id`.
     ExtensionAdded { id: String, folder: PathBuf },
     /// The engine would not add an extension.
@@ -235,7 +240,7 @@ pub(super) enum Note {
     /// engine's own, to say that the one asked for did not come.
     Began { id: u64, failed: bool },
     /// The engine's page for what failed in `id` is no error Sonari has a page for, but a warning.
-    Warns { id: u64 },
+    Stands { id: u64, what: super::errors::Stands },
     /// The page asked for something of a tracker or for an ad, and it was stopped.
     Blocked { id: u64, what: Blocked },
     /// The page is built, its pictures and the rest may still be coming.
@@ -617,11 +622,20 @@ fn read_tint(view: &ICoreWebView2, tell: impl Fn(Note) + Clone + 'static, id: u6
 /// Takes away what the engine shows for a page that did not come: Sonari has a page of its own for
 /// that, and this one would be seen on the way to the next. False for a warning, left as it is.
 const FAILED_SCRIPT: &str = "(() => {
-    if (location.protocol !== 'chrome-error:') return true;
-    if (!document.getElementById('main-frame-error')) return false;
-    document.documentElement.style.display = 'none';
-    return true;
+    if (location.protocol !== 'chrome-error:') return null;
+    const gone = () => { document.documentElement.style.display = 'none'; };
+    if (document.getElementById('main-frame-error')) return gone(), true;
+    const said = window.loadTimeData && loadTimeData.data_;
+    if (!said || typeof certificateErrorPageController !== 'object') return false;
+    if (said.type !== 'HTTPS_ONLY' && said.type !== 'SSL') return false;
+    const is = (name) => String(said[name]) === 'true';
+    if (is('bad_clock')) return false;
+    gone();
+    return { kind: said.type, code: String(said.errorCode || ''), passable: is('overridable'), clock: false };
 })()";
+
+/// The person goes on past the engine's warning, by its own way.
+const GO_ON_SCRIPT: &str = "if (location.protocol === 'chrome-error:') certificateErrorPageController.proceed();";
 
 /// Takes a page out of full screen, if it is in.
 const EXIT_FULL_SCREEN_SCRIPT: &str = include_str!("exit_full_screen.js");
@@ -916,6 +930,14 @@ fn hung_from(from: (i32, i32), size: (i32, i32), pages: Bounds, s: f32) -> Bound
     Bounds { x, y: from.1, width, height }
 }
 
+/// Whether what a page's script says is for the window: AutoFill's and sign-in's from the web alone,
+/// and a `<select>`'s list from any page. Its script holds the engine's list back, so one not heard
+/// here would leave a file of this PC, or an extension's page, with none.
+fn is_for_window(source: &str, message: &str) -> bool {
+    let web = source.starts_with("https://") || source.starts_with("http://");
+    message.starts_with(if web { "{\"sonari\":" } else { "{\"sonari\":\"sel\"" })
+}
+
 /// The size a popup's page said it is, in CSS pixels.
 fn popup_size(json: &str) -> Option<(i32, i32)> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -953,6 +975,7 @@ pub(super) const OVERLAY: u64 = u64::MAX - 1;
 fn note_page(note: &Note) -> Option<u64> {
     match note {
         Note::Failed { id }
+        | Note::Awaits { id }
         | Note::Starting { id }
         | Note::Finished { id, .. }
         | Note::Upgrade { id, .. }
@@ -985,7 +1008,7 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::MediaBack { id }
         | Note::MediaKept { id, .. }
         | Note::Began { id, .. }
-        | Note::Warns { id }
+        | Note::Stands { id, .. }
         | Note::Blocked { id, .. }
         | Note::Built { id }
         | Note::Reader { id, .. }
@@ -1225,7 +1248,17 @@ fn switch(item: &ICoreWebView2BrowserExtension, on: bool, tell: impl Fn(bool) + 
 
 /// The site `url` is on, as a question names it.
 fn origin_of(url: &str) -> String {
-    site_key(url).unwrap_or_else(|| url.to_string())
+    site_key(url).unwrap_or_else(|| place_name(url))
+}
+
+/// Who asks for a permission: the engine says `file:///` for every file of this PC, and then it is
+/// the one its page is.
+fn asker(uri: String, page: impl FnOnce() -> String) -> String {
+    if !uri.trim_end_matches('/').eq_ignore_ascii_case("file:") {
+        return uri;
+    }
+    let page = page();
+    if file_key(&page).is_some() { page } else { uri }
 }
 
 /// What the pages of every window of one Sonari share, so that one can go to another window with
@@ -1263,6 +1296,10 @@ pub(super) struct Common {
     /// Those the private windows' own started with, and whether it is an engine of their own.
     started_private: Rc<RefCell<Option<SonariSettings>>>,
     private_apart: Rc<Cell<bool>>,
+    /// The ends of each engine by itself, of late.
+    breaks: Rc<RefCell<HashMap<bool, super::breaks::Breaks>>>,
+    /// The engine found in each folder before one was asked for there, if any.
+    left: Rc<RefCell<HashMap<PathBuf, Option<Arc<Leaving>>>>>,
     /// What each profile's pages were told to go by.
     rules: Rc<RefCell<HashMap<String, Rules>>>,
     /// The apps made of sites.
@@ -1273,6 +1310,22 @@ pub(super) struct Common {
     /// for it to go.
     translators: Rc<RefCell<HashMap<bool, super::translator::Translator>>>,
     rests: Rc<Cell<Option<Instant>>>,
+}
+
+impl Common {
+    /// From now on, until Sonari starts again, the engine (that of the private windows, `private`, when
+    /// it is one of its own) goes without the graphics card.
+    fn leave_the_card(&self, private: bool) {
+        let of = if private && self.private_apart.get() { &self.started_private } else { &self.started };
+        if let Some(started) = of.borrow_mut().as_mut() {
+            started.hardware_acceleration = false;
+        }
+    }
+
+    /// Whether the pages may use the graphics card.
+    pub(super) fn uses_the_card(&self) -> bool {
+        self.started.borrow().as_ref().is_none_or(|started| started.hardware_acceleration)
+    }
 }
 
 /// A page loaded before it was asked for: nobody sees or hears it, and what it says waits.
@@ -1524,6 +1577,8 @@ pub(super) struct Page {
     bare: Rc<Cell<bool>>,
     /// The user's own style sheet, which it is given.
     sheet: Option<Rc<Given>>,
+    /// What has it get the microphone and the camera chosen.
+    devices: Option<Rc<Given>>,
     /// Hears what it has, when it is asked whether it is at work.
     ear: work::Ear,
     /// Its frames of other sites, for what is asked of a film in one.
@@ -1865,6 +1920,8 @@ pub(super) struct Web {
     /// The times in a row that the engine refused, when it is asked again, and for which pages.
     refusals: Refusals,
     ask_at: Option<Instant>,
+    /// What this window's engine waits for before it is asked for.
+    after: RefCell<Option<Arc<Leaving>>>,
     refused: std::collections::HashSet<u64>,
     /// The page floating over the others (an extension's popup), and where it is.
     overlay: Option<Bounds>,
@@ -1901,6 +1958,9 @@ pub(super) struct Web {
     copying: Rc<RefCell<Option<Closing>>>,
     /// The script that dresses its pages in the user's own style sheet.
     sheet: Option<String>,
+    /// What has the pages get the microphone and the camera chosen, while one is.
+    devices: Option<String>,
+    devices_found: super::devices::Found,
     /// A page loaded before it was asked for.
     early: Option<Early>,
     /// What the engine calls the profile of its pages; none is its own.
@@ -1968,6 +2028,16 @@ pub(super) fn data_folder() -> PathBuf {
         .join("Sonari")
 }
 
+/// Writes down, for a report, that a process of the engine's ended: which, why and with what number.
+fn write_down(kind: COREWEBVIEW2_PROCESS_FAILED_KIND, args: &ICoreWebView2ProcessFailedEventArgs) {
+    let (mut why, mut number) = (COREWEBVIEW2_PROCESS_FAILED_REASON::default(), 0);
+    if let Ok(more) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+        // SAFETY: Reads two numbers of the event being told.
+        let _ = unsafe { more.Reason(&mut why).and_then(|()| more.ExitCode(&mut number)) };
+    }
+    crate::trouble::engine_ended(kind.0, why.0, number);
+}
+
 /// The engine's own options for what `set` says, as its command line has them.
 fn engine_flags(set: &SonariSettings, private: bool) -> String {
     let policy = match set.auto_play {
@@ -1992,16 +2062,16 @@ fn engine_flags(set: &SonariSettings, private: bool) -> String {
     }
     // Memory Saver: no renderer kept warm for the next site, and at its most, no page kept alive
     // behind the one in front for Back.
-    let mut off = Vec::new();
+    // The warning of a site without a secure connection as a page, which Sonari's stands for, and
+    // not as a box over an empty one, which takes no orders.
+    let mut off = vec!["HttpsFirstDialogUi"];
     if set.memory_saver != MemorySaver::Off {
         off.push("SpareRendererForSitePerProcess");
     }
     if set.memory_saver == MemorySaver::Maximum {
         off.push("BackForwardCache");
     }
-    if !off.is_empty() {
-        flags.push(format!("--disable-features={}", off.join(",")));
-    }
+    flags.push(format!("--disable-features={}", off.join(",")));
     flags.join(" ")
 }
 
@@ -2095,6 +2165,8 @@ impl Web {
             casts: 0,
             reader: None,
             sheet: page_style::read(&settings.style_sheet).map(|css| page_style::script(Some(&css))),
+            devices: super::devices::script(settings, false),
+            devices_found: Default::default(),
             profile,
             profiles_gone: Vec::new(),
             apps_to_empty: Vec::new(),
@@ -2102,6 +2174,7 @@ impl Web {
             extensions_on: true,
             refusals: Refusals::default(),
             ask_at: None,
+            after: RefCell::default(),
             refused: std::collections::HashSet::new(),
             extension_queue: Vec::new(),
             site_queue: Vec::new(),
@@ -2187,6 +2260,9 @@ impl Web {
             started.get_or_insert_with(|| set.clone());
         }
         drop(started);
+        if self.comes_after(&folder) {
+            return Ok(());
+        }
         let flags = if self.private && !self.common.private_apart.get() { engine_flags(&set, false) } else { engine_flags(&set, self.private) };
         // SAFETY: Plain settings on an options object nobody else holds yet.
         unsafe {
@@ -2221,6 +2297,30 @@ impl Web {
                 &options,
                 &handler,
             )
+        }
+    }
+
+    /// Whether the engine of the Sonari before this one is still in `folder`. This window's is asked
+    /// for once it is gone, by [`Self::ask_after`].
+    fn comes_after(&self, folder: &Path) -> bool {
+        let mut left = self.common.left.borrow_mut();
+        let there = left.entry(folder.to_path_buf()).or_insert_with(|| Leaving::of(folder));
+        let Some(leaving) = there.as_ref().filter(|leaving| !leaving.is_gone()) else {
+            return false;
+        };
+        leaving.tell(self.wake);
+        *self.after.borrow_mut() = Some(leaving.clone());
+        true
+    }
+
+    /// Asks for the engine that waited for another's end, once that came.
+    fn ask_after(&mut self) {
+        if self.after.borrow().as_ref().is_none_or(|leaving| !leaving.is_gone()) {
+            return;
+        }
+        self.after.take();
+        if self.create_environment().is_err() {
+            self.give_up();
         }
     }
 
@@ -3120,6 +3220,8 @@ impl Web {
         self.waiting.insert(id, start);
         if asked {
             self.create_page(id);
+        } else if self.after.borrow().is_some() {
+            self.push(Note::Awaits { id });
         }
     }
 
@@ -3392,9 +3494,11 @@ impl Web {
         self.start_chosen();
         self.start_offered();
         self.run_guard(None);
+        self.ask_after();
         self.ask_again();
         let mut out = Vec::new();
         self.take_own_news(&mut out);
+        out.extend(self.devices_found.take().map(Note::Devices));
         if let Ok(mut previews) = self.previews.lock() {
             out.extend(previews.drain(..).map(|(id, image)| Note::Preview { id, image: Some(image) }));
         }
@@ -3613,6 +3717,7 @@ impl Web {
         self.keep_rules(Some(&view));
         self.apply_to(&view);
         let sheet = self.sheet.as_deref().filter(|_| giver.is_some()).map(|js| page_looks::give(&view, String::new(), js));
+        let devices = self.devices.as_deref().filter(|_| giver.is_some()).map(|js| page_looks::give(&view, String::new(), js));
         self.block_images(&view);
         // Sound off for every site: new pages start muted. So does one nobody asked for yet.
         if (!self.policy.borrow().sound || self.is_early(id))
@@ -3653,6 +3758,7 @@ impl Web {
                 reading,
                 bare,
                 sheet,
+                devices,
                 ear: work::Ear::default(),
                 frames,
             },
@@ -3887,7 +3993,7 @@ impl Web {
             let asks = self.common.asks.clone();
             let tell = note.clone();
             view.add_PermissionRequested(
-                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                &PermissionRequestedEventHandler::create(Box::new(move |view, args| {
                     let Some(args) = args else {
                         return Ok(());
                     };
@@ -3909,7 +4015,7 @@ impl Web {
                         COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT => PermissionKind::WindowManagement,
                         _ => return Ok(()),
                     };
-                    let url = read(|out| args.Uri(out));
+                    let url = asker(read(|out| args.Uri(out)), || view.map(|view| read(|out| view.Source(out))).unwrap_or_default());
                     // Several files at once: each is asked about as it comes, if it has to be.
                     let each = which == PermissionKind::Downloads;
                     if !each {
@@ -4058,10 +4164,13 @@ impl Web {
                 &HSTRING::from(AUTOFILL_SCRIPT),
                 &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
             );
-            let _ = view.AddScriptToExecuteOnDocumentCreated(
-                &HSTRING::from(SELECT_SCRIPT),
-                &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
-            );
+            // An extension's popup keeps the engine's lists: a menu of Sonari's would put it away.
+            if id != OVERLAY {
+                let _ = view.AddScriptToExecuteOnDocumentCreated(
+                    &HSTRING::from(SELECT_SCRIPT),
+                    &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                );
+            }
             let _ = view.AddScriptToExecuteOnDocumentCreated(
                 &HSTRING::from(cursor::POINTER_SCRIPT),
                 &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
@@ -4109,8 +4218,7 @@ impl Web {
                         tell(note);
                         return Ok(());
                     }
-                    // AutoFill's and sign-in's script, from any web page.
-                    if id != OVERLAY && message.starts_with("{\"sonari\":") && (source.starts_with("https://") || source.starts_with("http://")) {
+                    if id != OVERLAY && is_for_window(&source, &message) {
                         tell(Note::Page { id, source, message });
                         return Ok(());
                     }
@@ -4202,6 +4310,7 @@ impl Web {
                     if args.ProcessFailedKind(&mut kind).is_err() {
                         return Ok(());
                     }
+                    write_down(kind, &args);
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                         || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     {
@@ -4701,7 +4810,8 @@ impl Web {
         }
     }
 
-    /// Sonari's own page stands for the failure of `id`: the engine's goes, unless it is a warning.
+    /// Sonari's own page stands for the failure of `id`: the engine's goes, unless it is a warning of
+    /// its own. `Note::Stands` says what it was.
     pub(super) fn clear_failed(&self, id: u64) {
         let Some(view) = self.view(id) else {
             return;
@@ -4712,13 +4822,21 @@ impl Web {
             view.ExecuteScript(
                 &HSTRING::from(FAILED_SCRIPT),
                 &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |result, said| {
-                    if result.is_ok() && said == "false" {
-                        tell(Note::Warns { id });
+                    if let Some(what) = result.ok().and_then(|()| super::errors::Stands::read(&said)) {
+                        tell(Note::Stands { id, what });
                     }
                     Ok(())
                 })),
             )
         };
+    }
+
+    /// On to the site that the engine warned of in tab `id`.
+    pub(super) fn go_on(&self, id: u64) {
+        if let Some(view) = self.view(id) {
+            // SAFETY: Runs a script on this thread's page.
+            let _ = unsafe { view.ExecuteScript(&HSTRING::from(GO_ON_SCRIPT), None) };
+        }
     }
 
     pub(super) fn back(&self, id: u64) {
@@ -4788,6 +4906,11 @@ impl Web {
         (self.pages.contains_key(&id) || self.waiting.contains_key(&id)) && !self.is_early(id)
     }
 
+    /// Whether the pages may use the graphics card.
+    pub(super) fn uses_the_card(&self) -> bool {
+        self.common.uses_the_card()
+    }
+
     /// Whether tab `id`'s page is made and alive in the engine (not one still on its way).
     pub(super) fn has_made_page(&self, id: u64) -> bool {
         self.pages.contains_key(&id)
@@ -4795,7 +4918,12 @@ impl Web {
 
     /// The engine's own process ended and every page with it: they are let go, and a new engine
     /// is asked for. Pages opened from now on wait for it.
-    pub(super) fn engine_lost(&mut self) {
+    pub(super) fn engine_lost(&mut self) -> Return {
+        let breaks = self.common.breaks.borrow_mut().entry(self.private).or_default().count(Instant::now());
+        let comes = Return::after(breaks);
+        if comes != Return::Same {
+            self.common.leave_the_card(self.private);
+        }
         self.overlay = None;
         self.on_overlay = false;
         self.lose_inspectors();
@@ -4822,6 +4950,7 @@ impl Web {
         if self.create_environment().is_err() {
             self.failed = true;
         }
+        comes
     }
 
     /// Takes page `id` out of full screen, as Esc in it does.
@@ -4837,6 +4966,11 @@ impl Web {
                 &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
             )
         };
+    }
+
+    /// Looks for the microphones and the cameras there are; they come as [`Note::Devices`].
+    pub(super) fn look_for_devices(&self) {
+        self.devices_found.look(self.wake);
     }
 
     pub(super) fn reload(&self, id: u64) {
@@ -4860,6 +4994,9 @@ impl Web {
         let changed = said != *self.says.borrow();
         let sheet = page_style::read(&settings.style_sheet).map(|css| page_style::script(Some(&css)));
         let dressed = std::mem::replace(&mut self.sheet, sheet.clone()) != sheet;
+        let devices = super::devices::script(settings, false);
+        let plugged = std::mem::replace(&mut self.devices, devices.clone()) != devices;
+        let to_live = plugged.then(|| super::devices::script(settings, true)).flatten().map(HSTRING::from);
         for page in self.pages.values_mut() {
             if dressed && page.giver.is_some() {
                 if let Some(old) = page.sheet.take() {
@@ -4870,6 +5007,15 @@ impl Web {
                 let js = sheet.clone().unwrap_or_else(|| page_style::script(None));
                 // SAFETY: Runs a script in this thread's page.
                 let _ = unsafe { page.view.ExecuteScript(&HSTRING::from(js), None) };
+            }
+            if let Some(to_live) = to_live.as_ref().filter(|_| page.giver.is_some()) {
+                if let Some(old) = page.devices.take() {
+                    page_looks::take_back(&page.view, &old);
+                }
+                page.devices = devices.as_deref().map(|js| page_looks::give(&page.view, String::new(), js));
+                // The page that is there asks for the new one from the next time on.
+                // SAFETY: Runs a script in this thread's page.
+                let _ = unsafe { page.view.ExecuteScript(to_live, None) };
             }
             if let Some(giver) = &page.giver {
                 // SAFETY: Reads this thread's page.
@@ -5901,6 +6047,20 @@ mod tests {
     }
 
     #[test]
+    fn a_list_is_heard_from_any_page_and_the_rest_from_the_web_alone() {
+        let (list, form) = (r#"{"sonari":"sel","k":"open"}"#, r#"{"sonari":"af","k":"focus"}"#);
+        for web in ["https://a.example/", "http://127.0.0.1:8080/x"] {
+            assert!(is_for_window(web, list) && is_for_window(web, form), "{web}");
+        }
+        for other in ["file:///C:/a/index.html", "blob:https://a.example/1", "about:blank", "chrome-extension://abc/options.html"] {
+            assert!(is_for_window(other, list), "its script held the engine's list back: {other}");
+            assert!(!is_for_window(other, form), "{other}");
+        }
+        assert!(!is_for_window("https://a.example/", r#"{"other":1}"#));
+        assert!(SELECT_SCRIPT.contains("Object.assign({ sonari: 'sel' }, m)"), "what it says begins as it is told by");
+    }
+
+    #[test]
     fn a_popup_hangs_from_the_middle_of_its_button_and_stays_in_the_window() {
         let pages = Bounds { x: 0, y: 52, width: 1200, height: 700 };
         let at = |x: i32, size: (i32, i32), s: f32| hung_from((x, 58), size, pages, s);
@@ -5995,6 +6155,24 @@ mod menu_tests {
         assert_eq!(plain_label("&Copiar"), "Copiar");
         assert_eq!(plain_label("Vo&ltar"), "Voltar");
         assert_eq!(plain_label("A && B"), "A & B");
+    }
+}
+
+#[cfg(test)]
+mod asker_tests {
+    use super::{asker, origin_of};
+
+    #[test]
+    fn a_file_that_asks_is_the_one_its_page_is() {
+        let page = "file:///C:/a/Meu%20gravador.html?x=1";
+        for said in ["file:///", "file://"] {
+            assert_eq!(asker(said.into(), || page.into()), page);
+        }
+        assert_eq!(origin_of(page), "Meu gravador.html");
+        // A site's frame in it asks for itself, and a page that is no file is not asked for its address.
+        assert_eq!(asker("https://a.com/".into(), || unreachable!()), "https://a.com/");
+        assert_eq!(asker("file:///".into(), || "https://a.com/".into()), "file:///");
+        assert_eq!(origin_of("https://www.a.com/b"), "a.com");
     }
 }
 

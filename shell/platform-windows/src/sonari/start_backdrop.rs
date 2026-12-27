@@ -22,6 +22,8 @@ use crate::glass_plate::{GlassPlate, PlateLook};
 
 /// The largest the picture is decoded, on a side.
 const MOST_SIDE: u32 = 3840;
+/// How far a page may outgrow the picture that stands in for its own, on each side, in DIPs.
+const OUTGROWN: f32 = 64.0;
 /// How long the decoded picture is kept for another size of the window, and the glass's pictures
 /// once the page is no longer shown.
 const SOURCE_KEPT: Duration = Duration::from_secs(10);
@@ -161,6 +163,11 @@ impl Maker {
     /// as soon as it is.
     pub(super) fn take(&self, key: &BackdropKey, wait: bool) -> Option<Option<Backdrop>> {
         self.shared.take(key, wait && self.started)
+    }
+
+    /// One that was made for a page other than that of `key`, if any was.
+    pub(super) fn take_other(&self, key: &BackdropKey) -> Option<(BackdropKey, Backdrop)> {
+        self.shared.take_other(key)
     }
 
     /// The page is shown, on `cover`, or not any more: what its glass is drawn with is kept at
@@ -317,6 +324,14 @@ impl Shared {
         }
     }
 
+    fn take_other(&self, key: &BackdropKey) -> Option<(BackdropKey, Backdrop)> {
+        let made = &mut self.lock().made;
+        if made.as_ref().is_none_or(|(k, made)| k == key || made.is_none()) {
+            return None;
+        }
+        made.take().and_then(|(k, made)| Some((k, made?)))
+    }
+
     fn take(&self, key: &BackdropKey, wait: bool) -> Option<Option<Backdrop>> {
         let mut state = self.lock();
         loop {
@@ -330,6 +345,64 @@ impl Shared {
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
+}
+
+/// `made`, of a page a little larger or smaller than that of `key`, on that page: the middle of its
+/// top stays where it is, as what is on the page does, and past its edges it is mirrored. It is for
+/// the moment its own takes to be made, while the window is dragged to another size. `None` when it
+/// would be seen: another picture, the glass elsewhere, or a page much larger.
+pub(super) fn stand_in(had: &BackdropKey, made: &Backdrop, key: &BackdropKey) -> Option<Backdrop> {
+    let (was, now) = (&had.cover, &key.cover);
+    let alike = was.source.is_same_picture(&now.source)
+        && (was.dark, was.deeper, was.blur, was.dim) == (now.dark, now.deeper, now.blur, now.dim)
+        && (had.glass.scale, had.glass.look) == (key.glass.scale, key.glass.look)
+        && had.glass.pieces.len() == key.glass.pieces.len();
+    // Two colours are over in no time, and end where the page does.
+    if !alike || !made.glassy || now.source.colors.is_some() {
+        return None;
+    }
+    let (w, h) = (was.page.0 as i32, was.page.1 as i32);
+    let (wide, tall) = (now.page.0 as i32, now.page.1 as i32);
+    let along = (wide - w) as f32 * 0.5;
+    let by = had.glass.pieces.first().zip(key.glass.pieces.first()).map_or(along, |(a, b)| b.rect.x - a.rect.x);
+    let left = by.round() as i32;
+    let (right, below) = (wide - w - left, tall - h);
+    let most = (OUTGROWN * key.glass.scale) as i32;
+    if (by - along).abs() > 1.0 || left.max(right).max(below) > most.min(w / 2).min(h / 2) {
+        return None;
+    }
+    // Where it is mirrored there is no glass.
+    let reach = GlassPlate::REACH * key.glass.scale;
+    let clear = |r: RectF| {
+        (left <= 0 || r.x - reach >= (left * 2) as f32)
+            && (right <= 0 || r.right() + reach <= (wide - right * 2) as f32)
+            && (below <= 0 || r.bottom() + reach <= (tall - below * 2) as f32)
+    };
+    let stays = had.glass.pieces.iter().zip(&key.glass.pieces).all(|(a, b)| {
+        let there = RectF::new(a.rect.x + by, a.rect.y, a.rect.width, a.rect.height);
+        let near = |p: f32, q: f32| (p - q).abs() < 0.6;
+        (a.radius, a.look, a.over) == (b.radius, b.look, b.over)
+            && near(there.x, b.rect.x)
+            && near(there.y, b.rect.y)
+            && near(there.width, b.rect.width)
+            && near(there.height, b.rect.height)
+            && (b.look.material() == Material::Bare || clear(b.rect))
+    });
+    if !stays || made.picture.bgra_premul.len() < (w * h) as usize {
+        return None;
+    }
+    let mirrored = |at: i32, len: i32| if at < 0 { -at - 1 } else if at >= len { 2 * len - 1 - at } else { at };
+    let mut pixels = Vec::with_capacity((wide * tall) as usize);
+    // The columns that are there, and those mirrored on each side.
+    let (first, last) = ((-left).max(0), (wide - left).min(w));
+    for y in 0..tall {
+        let at = (mirrored(y, h) * w) as usize;
+        let row = &made.picture.bgra_premul[at..at + w as usize];
+        pixels.extend((0..left.max(0)).map(|x| row[mirrored(x - left, w) as usize]));
+        pixels.extend_from_slice(&row[first as usize..last as usize]);
+        pixels.extend((left + last..wide).map(|x| row[mirrored(x - left, w) as usize]));
+    }
+    Some(Backdrop { picture: IconBitmap::new(wide as u32, tall as u32, pixels), glassy: true })
 }
 
 /// What the thread has to do next.
@@ -627,6 +700,81 @@ mod tests {
         let made = shared.take(&key(6), true).flatten().expect("made");
         assert_eq!((made.picture.width, made.picture.height, made.glassy), (6, 4, false));
         assert!(shared.take(&key(6), true).is_none(), "given once, and nothing is coming: no wait");
+        shared.lock().closed = true;
+        shared.changed.notify_all();
+    }
+
+    /// A page `wide` by `tall` with one widget, whose left edge is `x` from the middle.
+    fn page_of(wide: u32, tall: u32, x: f32) -> BackdropKey {
+        let source = SourceKey { background: Some(StartBackground::Wallpaper), stamp: i64::from(wide), ..SourceKey::default() };
+        let cover = CoverKey { source, width: wide, height: tall, page: (wide, tall), dark: true, deeper: false, blur: 0, dim: 0 };
+        let rect = RectF::new((wide as f32 * 0.5).round() + x, 90.0, 40.0, 30.0);
+        let piece = Piece { rect, radius: 8.0, look: WidgetLook::default(), over: false };
+        BackdropKey { cover, glass: Glass { pieces: vec![piece], scale: 1.0, look: Appearance::default() } }
+    }
+
+    fn drawn(key: &BackdropKey) -> Backdrop {
+        let (w, h) = key.cover.page;
+        // Each pixel says where it is, from the middle of the top.
+        let at = |n: u32| 0xFF00_0000 | (n / w) << 12 | (n % w + 1000 - w / 2);
+        Backdrop { picture: IconBitmap::new(w, h, (0..w * h).map(at).collect()), glassy: true }
+    }
+
+    #[test]
+    fn while_the_window_is_dragged_the_picture_before_stands_in() {
+        let had = page_of(600, 400, -20.0);
+        let made = drawn(&had);
+        for (wide, tall) in [(620, 410), (580, 390), (640, 380), (600, 400)] {
+            let key = page_of(wide, tall, -20.0);
+            let got = stand_in(&had, &made, &key).expect("as near as that it does");
+            assert_eq!((got.picture.width, got.picture.height, got.glassy), (wide, tall, true));
+            let own = drawn(&key).picture.bgra_premul;
+            let (left, foot) = ((wide.max(600) - 600) as usize / 2, tall.min(400) as usize);
+            for y in 0..tall as usize {
+                let row = |of: &[u32]| of[y * wide as usize..(y + 1) * wide as usize].to_vec();
+                let (have, want) = (row(&got.picture.bgra_premul), row(&own));
+                if y < foot {
+                    assert_eq!(have[left..wide as usize - left], want[left..wide as usize - left], "{wide}x{tall}, row {y}");
+                }
+                // Past its edges it goes back over itself: no seam.
+                (0..left).for_each(|n| assert_eq!(have[n], have[2 * left - 1 - n]));
+            }
+            if tall > 400 {
+                assert_eq!(got.picture.bgra_premul[400 * wide as usize + 300], got.picture.bgra_premul[399 * wide as usize + 300]);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_stands_in_where_it_would_be_seen() {
+        let had = page_of(600, 400, -20.0);
+        let made = drawn(&had);
+        let none = |key: &BackdropKey| stand_in(&had, &made, key).is_none();
+        assert!(none(&page_of(600 + 2 * OUTGROWN as u32 + 2, 400, -20.0)), "a page much larger");
+        assert!(none(&page_of(620, 400, 30.0)), "a widget elsewhere");
+        assert!(none(&page_of(600, 400 + OUTGROWN as u32 + 1, -20.0)));
+        let mut other = page_of(620, 400, -20.0);
+        other.cover.dark = false;
+        assert!(none(&other), "the other theme");
+        // One whose glass would be mirrored at the foot.
+        let (mut low, mut lower) = (page_of(600, 400, -20.0), page_of(600, 420, -20.0));
+        low.glass.pieces[0].rect.y = 350.0;
+        lower.glass.pieces[0].rect.y = 350.0;
+        assert!(stand_in(&low, &made, &lower).is_none());
+        let bare = Backdrop { glassy: false, ..drawn(&had) };
+        assert!(stand_in(&had, &bare, &page_of(620, 400, -20.0)).is_none(), "without its glass");
+    }
+
+    #[test]
+    fn one_made_for_another_size_is_there_to_stand_in() {
+        let shared = maker();
+        shared.ask(&key(4));
+        while shared.lock().made.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(shared.take_other(&key(4)).is_none(), "its own is taken as such");
+        assert_eq!(shared.take_other(&key(5)).map(|(k, _)| k), Some(key(4)));
+        assert!(shared.take_other(&key(5)).is_none());
         shared.lock().closed = true;
         shared.changed.notify_all();
     }

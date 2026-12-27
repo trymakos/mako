@@ -200,6 +200,11 @@ impl SonariApp {
             Key::UpdateNotes => self.send(Errand::News),
             Key::ExtStore => self.send(Errand::Page(STORE.to_string())),
             Key::Relaunch => self.ask_restart(window),
+            Key::Settle => self.ask_to_settle(window),
+            Key::Report => {
+                self.copy_report();
+                self.about.reported = true;
+            }
             Key::Proxy => open_external_url("ms-settings:network-proxy"),
             Key::Certificates => {
                 let _ = std::process::Command::new("rundll32.exe").args(["cryptui.dll,CryptUIStartCertMgr"]).spawn();

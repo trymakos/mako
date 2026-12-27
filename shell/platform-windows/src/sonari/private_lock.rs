@@ -77,7 +77,8 @@ impl SonariApp {
 
     /// Has Windows tell the window when it locks.
     pub(super) fn hear_locks(&mut self, window: &MakoAppWindow) {
-        self.lock.hears = if self.private { Hears::new(window.hwnd()) } else { None };
+        // The settings forget Windows' word about passwords then, too.
+        self.lock.hears = if self.private || self.is_settings() { Hears::new(window.hwnd()) } else { None };
     }
 
     /// Whether there is anything in the window to lock.
@@ -189,7 +190,7 @@ impl SonariApp {
 
 /// Whether the person there is the one of this Windows account: with Windows Hello, or its password
 /// where there is none. It waits for them, on a thread of its own.
-fn who_is_there(over: HWND, title: &str, says: &str) -> bool {
+pub(super) fn who_is_there(over: HWND, title: &str, says: &str) -> bool {
     // SAFETY: This thread's own apartment, for as long as it lasts.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     by_hello(over, says).unwrap_or_else(|| by_password(over, title, says))

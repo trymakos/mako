@@ -211,6 +211,9 @@ pub(super) enum Key {
     AutoPlay,
     Camera,
     Microphone,
+    /// Which of them the pages get.
+    CameraDevice,
+    MicrophoneDevice,
     Location,
     Notifications,
     Screen,
@@ -285,6 +288,13 @@ pub(super) enum Key {
     MorePrivacy,
     /// The list of passwords, from the section of them.
     PasswordsOpen,
+    /// On the page of a password.
+    LoginOpen,
+    LoginUser,
+    LoginShow,
+    LoginCopy,
+    LoginEdit,
+    LoginRemove,
     StartBackground,
     StartPicture,
     StartSoft,
@@ -292,6 +302,10 @@ pub(super) enum Key {
     ReduceMotion,
     /// The next step with a newer Sonari: look, bring, give up, start again.
     UpdateNow,
+    /// Installs Sonari, where it is only a file that was opened.
+    Settle,
+    /// Copies a report of what went wrong.
+    Report,
     AutoUpdate,
     /// What each version brought, on the page of the releases.
     UpdateNotes,
@@ -304,6 +318,13 @@ pub(super) enum Key {
     TranslateAgain(usize),
     /// Every command of Sonari's with the keys it came with again.
     KeysBack,
+}
+
+impl Key {
+    /// Whether it chooses the microphone or the camera of this PC that every site gets.
+    pub(super) fn is_device(self) -> bool {
+        matches!(self, Self::CameraDevice | Self::MicrophoneDevice)
+    }
 }
 
 /// What there is to change of an app, or to do with it.
@@ -553,6 +574,10 @@ pub(super) struct About {
     /// How Sonari is with newer versions of itself, and the time of the last look that worked.
     pub update: Stage,
     pub update_checked: String,
+    /// It is only a file that was opened: neither it nor another Sonari is installed on this PC.
+    pub loose: bool,
+    /// The report of what went wrong was copied, since the section about Sonari was opened.
+    pub reported: bool,
     /// What was chosen that waits for Sonari to start again.
     pub waiting: Waiting,
     /// A page is in front in a window of the browser, which the homepage can be set to.
@@ -564,6 +589,8 @@ pub(super) struct About {
     pub first_folders: Vec<(u64, String)>,
     /// The engine was asked which extensions it has, and did not say yet.
     pub listing: bool,
+    /// The microphones and the cameras there are; none until they were looked for.
+    pub devices: Option<super::devices::Devices>,
     /// The sites that are apps, how the choosing of the keys of the one shown goes, and whether those
     /// it has are another program's.
     pub apps: Vec<WebApp>,
@@ -766,6 +793,16 @@ pub(super) fn default_row(topic: Topic, set: &SonariSettings, t: &SonariStrings)
             choice(key, label, &[t.ask, t.deny, t.allow], index_of(&Permission::ALL, set.default_permission(kind)))
         }
     })
+}
+
+/// Which microphone or camera every site gets, for the page of that permission.
+pub(super) fn device_row(topic: Topic, set: &SonariSettings, about: &About, t: &SonariStrings) -> Option<Row> {
+    let (kind, key, label) = match topic {
+        Topic::Permission(kind @ PermissionKind::Camera) => (kind, Key::CameraDevice, t.device_camera),
+        Topic::Permission(kind @ PermissionKind::Microphone) => (kind, Key::MicrophoneDevice, t.device_microphone),
+        _ => return None,
+    };
+    Some(named(key, label, super::devices::choices(kind, about.devices.as_ref(), set, t)))
 }
 
 /// What `pane` shows, from the settings as they are: its rows, without the lists, which
@@ -983,9 +1020,10 @@ pub(super) fn groups(
                 // Trackers and the notices about cookies are found in the section of the privacy.
                 (!matches!(topic, Topic::Trackers | Topic::Notices)).then(|| of_topic(Row { label: super::prefs_lists::topic_label(t, topic).to_string(), ..row }, topic, set, t))
             });
+            let devices = Topic::ALL.into_iter().filter_map(|topic| Some(of_topic(device_row(topic, set, about, t)?, topic, set, t)));
             // What every other site gets of these is not to be chosen.
             let alone = [(t.topic_profile, Topic::Profile), (t.topic_hidden, Topic::Hidden), (t.site_apps, Topic::Apps)].into_iter().filter(|(_, topic)| *topic != Topic::Profile || set.profiles.several());
-            vec![group("", rows.chain(alone.map(|(label, topic)| of_topic(info(label, ""), topic, set, t))).collect())]
+            vec![group("", rows.chain(devices).chain(alone.map(|(label, topic)| of_topic(info(label, ""), topic, set, t))).collect())]
         }
         Pane::Profiles => vec![group("", vec![button(Key::ProfileStart, t.pane_profiles, t.profiles_start)])],
         Pane::Apps => vec![group("", vec![button(Key::App(AppKey::New), "", t.app_add).off_when(!about.page_open)])],
@@ -1073,8 +1111,12 @@ pub(super) fn groups(
         Pane::About => {
             let mut auto = group("", vec![toggle(Key::AutoUpdate, t.update_auto, set.auto_update)]);
             auto.note = t.update_auto_note.to_string();
+            let mut own = vec![update_row(t, about)];
+            if about.loose {
+                own.push(button(Key::Settle, t.settle_row, t.app_add_button).noted(t.settle_note));
+            }
             vec![
-                group("", vec![update_row(t, about)]),
+                group("", own),
                 auto,
                 group(
                     "",
@@ -1086,6 +1128,7 @@ pub(super) fn groups(
                         button(Key::Welcome, t.welcome_row, t.open_button),
                     ],
                 ),
+                group("", vec![button(Key::Report, t.report_row, if about.reported { t.report_copied } else { t.report_copy }).noted(t.report_note)]),
             ]
         }
     }
@@ -1384,6 +1427,28 @@ pub(super) mod tests {
             Key::Develop, Key::UserAgent, Key::Reset, Key::StartBackground, Key::StartSoft, Key::StartMonitor, Key::ReduceMotion, Key::UpdateNow, Key::AutoUpdate, Key::UpdateNotes,
         ] {
             assert!(keys.contains(&key), "{key:?} is nowhere");
+        }
+    }
+
+    #[test]
+    fn installing_sonari_is_there_only_where_it_is_not() {
+        let (t, set) = (sonari_strings_in(Language::PtBr), SonariSettings::default());
+        let found = |loose| {
+            let about = About { loose, ..About::default() };
+            search("instalar", &set, t, &about).into_iter().flat_map(|g| g.rows).any(|row| row.key == Key::Settle)
+        };
+        assert!(found(true) && !found(false));
+    }
+
+    #[test]
+    fn the_search_finds_the_microphone_and_the_camera_with_the_ones_there_are() {
+        let (t, mut set) = (sonari_strings_in(Language::PtBr), SonariSettings::default());
+        set.microphone_device = "Microfone (USB)".into();
+        let there = super::super::devices::Devices { microphones: vec!["Fone".into(), "Microfone (USB)".into()], cameras: Vec::new() };
+        let about = About { devices: Some(there), ..About::default() };
+        for (words, key, now) in [("microfone a usar", Key::MicrophoneDevice, 2), ("câmera a usar", Key::CameraDevice, 0)] {
+            let row = search(words, &set, t, &about).into_iter().flat_map(|g| g.rows).find(|row| row.key == key);
+            assert!(row.is_some_and(|row| matches!(row.control, Control::Choice(_, at) if at == now) && row.page.is_some()), "{words}");
         }
     }
 

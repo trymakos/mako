@@ -66,6 +66,11 @@ pub(crate) fn attach(owner: HWND, radius_dip: f32, dark: bool) -> bool {
     true
 }
 
+/// Whether `owner` has one, and none of the system's frame.
+pub(crate) fn is_attached(owner: HWND) -> bool {
+    ATTACHED.with(|cell| cell.try_borrow().is_ok_and(|list| list.iter().any(|a| a.owner == owner)))
+}
+
 pub(crate) fn set_dark(owner: HWND, dark: bool) {
     with_owner(owner, |a| a.dark = dark);
 }
@@ -154,6 +159,8 @@ pub(crate) struct SettingsShadow {
     visible: bool,
     /// The bitmap the shadow is painted into, kept from one size to the next.
     surface: Option<Surface>,
+    /// What the shadows of the window with the keyboard and without it are put together from.
+    casts: Vec<Cast>,
 }
 
 impl SettingsShadow {
@@ -190,6 +197,7 @@ impl SettingsShadow {
                 painted: None,
                 visible: false,
                 surface: None,
+                casts: Vec::new(),
             })
         }
     }
@@ -277,7 +285,15 @@ impl SettingsShadow {
             return false;
         };
         let stride = surface.width as usize;
-        render_into(surface.pixels(), stride, look, margin, w, h);
+        if !self.casts.iter().any(|cast| cast.is_of(look, margin)) {
+            // One with the keyboard and one without, of the look it has now.
+            self.casts.truncate(1);
+            self.casts.splice(0..0, Cast::of(look, margin));
+        }
+        match self.casts.iter().find(|cast| cast.is_of(look, margin)) {
+            Some(cast) => cast.lay(surface.pixels(), stride, w as usize, h as usize),
+            None => render_into(surface.pixels(), stride, look, margin, w, h),
+        }
         let ok = surface.present(self.hwnd, x, y, w, h);
         // `UpdateLayeredWindow` already copied the layered bitmap into DWM synchronously.
         // Outside an interactive resize drag, drop our CPU DIB section immediately to free 8–15 MiB.
@@ -434,6 +450,61 @@ fn render_into(pixels: &mut [u32], stride: usize, look: Look, margin: i32, w: i3
         }
         for (px, pixel) in row.iter_mut().enumerate().skip(right) {
             *pixel = shade.at(px as f32 + 0.5, fy);
+        }
+    }
+}
+
+/// The shadow of the smallest window whose corners are whole. That of any larger one of the same look
+/// is this with its middle drawn out: a window that is dragged larger or smaller has its corners
+/// shaded once and not at each step, which took longer than all else that is drawn in it.
+struct Cast {
+    look: Look,
+    margin: i32,
+    /// How many pixels at each side are a corner's; there is one more between them.
+    arm: usize,
+    pixels: Vec<u32>,
+}
+
+impl Cast {
+    /// `None` for a window smaller than that itself.
+    fn of(look: Look, margin: i32) -> Option<Self> {
+        // Past the corner's own curve and how far down the shadow falls.
+        let corner = (look.radius * 2.0 + 12.0 * look.dpi).ceil() as i32 + 1;
+        let side = corner * 2 + 1;
+        let small = Look { width: side, height: side, ..look };
+        let whole = side + margin * 2;
+        let mut cast = Self { look: small, margin, arm: (margin + corner) as usize, pixels: Vec::new() };
+        cast.is_of(look, margin).then(|| {
+            cast.pixels = vec![0; (whole * whole) as usize];
+            render_into(&mut cast.pixels, whole as usize, small, margin, whole, whole);
+            cast
+        })
+    }
+
+    fn is_of(&self, look: Look, margin: i32) -> bool {
+        let Look { width, height, .. } = self.look;
+        look.width >= width && look.height >= height && Look { width, height, ..look } == self.look && margin == self.margin
+    }
+
+    /// Puts it into the top-left `w` by `h` of `pixels`, whose rows are `stride` wide.
+    fn lay(&self, pixels: &mut [u32], stride: usize, w: usize, h: usize) {
+        let (arm, whole) = (self.arm, self.arm * 2 + 1);
+        for y in 0..h {
+            let start = y * stride;
+            let from = if y <= arm {
+                y
+            } else if y >= h - arm {
+                whole - (h - y)
+            } else {
+                // Beside the window, each row is as the one above.
+                pixels.copy_within(start - stride..start - stride + w, start);
+                continue;
+            };
+            let cast = &self.pixels[from * whole..(from + 1) * whole];
+            let row = &mut pixels[start..start + w];
+            row[..arm].copy_from_slice(&cast[..arm]);
+            row[arm..w - arm].fill(cast[arm]);
+            row[w - arm..].copy_from_slice(&cast[whole - arm..]);
         }
     }
 }
@@ -673,6 +744,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_shadow_put_together_is_as_one_shaded_whole() {
+        for (width, height, radius, dpi) in [(1200, 760, 26.0, 1.0), (611, 437, 39.0, 1.5), (801, 600, 52.0, 2.0), (333, 271, 32.5, 1.25)] {
+            for (active, dark) in [(true, true), (false, false)] {
+                let look = Look { width, height, radius, dpi, active, dark };
+                let margin = (MARGIN * dpi).round() as i32;
+                let (w, h) = (width + margin * 2, height + margin * 2);
+                let cast = Cast::of(look, margin).expect("it is large enough");
+                let stride = (w + 7) as usize;
+                let mut got = vec![0xDEAD_BEEFu32; stride * h as usize];
+                cast.lay(&mut got, stride, w as usize, h as usize);
+                let whole = render_every_pixel(look, margin, w, h);
+                for (y, row) in whole.chunks(w as usize).enumerate() {
+                    for (x, (&want, &have)) in row.iter().zip(&got[y * stride..]).enumerate() {
+                        // Rounded elsewhere, a corner may be one part in 255 off, which nobody sees.
+                        assert!((want >> 24).abs_diff(have >> 24) <= 1 && have << 8 == 0, "{width}x{height} at {x},{y}: {want:X} {have:X}");
+                    }
+                }
+                // Any size from there on, and no other look.
+                assert!(cast.is_of(Look { width: width + 301, height: height + 5, ..look }, margin));
+                assert!(!cast.is_of(Look { active: !active, ..look }, margin) && !cast.is_of(look, margin + 1));
+            }
+        }
+        assert!(Cast::of(Look { width: 90, height: 700, radius: 26.0, dpi: 1.0, active: true, dark: true }, 60).is_none());
     }
 
     #[test]

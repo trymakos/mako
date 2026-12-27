@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use mako_ui::color::with_alpha;
 use mako_ui::geom::RectF;
+use mako_ui::script;
 use mako_ui::text::FontFace;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
 use shell_core::sonari::start::{Todo, WidgetId, WidgetKind};
@@ -180,6 +181,14 @@ pub(super) fn note_face(text: &str, row: &Range<usize>) -> FontFace {
     }
 }
 
+/// What is drawn of `row`. The space it was broken at is left out of what the system sets: where the
+/// words run from the right, it would keep them from their place.
+pub(super) fn row_words<'t>(text: &'t str, row: &Range<usize>) -> &'t str {
+    let words = &text[row.clone()];
+    let goes_on = text[row.end..].chars().next().is_some_and(|next| next != '\n');
+    if goes_on && words.chars().any(script::is_set) { words.trim_end() } else { words }
+}
+
 impl Scene {
     pub(super) fn note_rows(&mut self, text: &str, width: f32, s: f32) -> Vec<Range<usize>> {
         let size = (NOTE_SIZE * s).round();
@@ -197,17 +206,11 @@ impl Scene {
     /// Which letter of `row` is `x` pixels from its beginning.
     fn letter_on(&mut self, text: &str, row: &Range<usize>, x: f32, s: f32) -> usize {
         let (face, size) = (note_face(text, row), (NOTE_SIZE * s).round());
-        let words = &text[row.clone()];
-        let mut best = (x.abs(), row.start);
-        for (n, c) in words.char_indices() {
-            let end = n + c.len_utf8();
-            let far = (self.text.measure_width(&words[..end], face, size) - x).abs();
-            if far < best.0 {
-                best = (far, row.start + end);
-            }
-        }
+        let words = row_words(text, row);
+        let letter = self.text.letter_edges(words, face, size).nearest(x);
+        let at = row.start + words.char_indices().nth(letter).map_or(words.len(), |(byte, _)| byte);
         // At the end of a row that goes on, the caret stays on it.
-        if best.1 == row.end && words.ends_with(' ') { row.end - 1 } else { best.1 }
+        if at == row.end && words.ends_with(' ') { row.end - 1 } else { at }
     }
 }
 
@@ -535,7 +538,10 @@ impl SonariApp {
         let mut clipboard = SystemClipboard;
         match key {
             vk::LEFT | vk::RIGHT => {
-                let on = key == vk::RIGHT;
+                // The way the line is read.
+                let from = pad.text[..pad.caret].rfind('\n').map_or(0, |n| n + 1);
+                let line = pad.text[from..].split('\n').next().unwrap_or_default();
+                let on = (key == vk::RIGHT) != script::reads_from_right(line);
                 let chosen = pad.chosen();
                 let to = if !mods.shift && !chosen.is_empty() {
                     if on { chosen.end } else { chosen.start }
@@ -561,7 +567,9 @@ impl SonariApp {
                     vk::DOWN | vk::PAGE_DOWN if at + 1 == rows.len() => pad.text.len(),
                     _ => {
                         let size = (NOTE_SIZE * s).round();
-                        let x = self.scene.text.measure_width(&pad.text[row.start..pad.caret], note_face(&pad.text, &row), size);
+                        let letters = pad.text[row.start..pad.caret].chars().count();
+                        let edges = self.scene.text.letter_edges(row_words(&pad.text, &row), note_face(&pad.text, &row), size);
+                        let x = edges.caret(letters);
                         let to = if matches!(key, vk::UP | vk::PAGE_UP) { at.saturating_sub(by) } else { (at + by).min(rows.len() - 1) };
                         self.scene.letter_on(&pad.text, &rows[to], x, s)
                     }

@@ -8,10 +8,10 @@ use std::collections::{BTreeSet, HashMap};
 use mako_ui::cupertino as cup;
 use shell_core::SonariStrings;
 use shell_core::i18n::{counted, fill};
-use shell_core::sonari::autofill::{AutoFillStore, Entry as Typed, Login, site_of};
+use shell_core::sonari::autofill::{AutoFillStore, Entry as Typed, Login, login_key, site_of};
 use shell_core::sonari::downloads::format_size;
 use shell_core::sonari::profiles::{self, Profile, Profiles, Symbol, Tint};
-use shell_core::sonari::settings::{AutoPlay, NewPage, Permission, PopUps, SiteSettings, SonariSettings, ZOOM_STEPS, site_key};
+use shell_core::sonari::settings::{AutoPlay, NewPage, Permission, PopUps, SiteSettings, SonariSettings, ZOOM_STEPS, file_key, place_name, site_key};
 use shell_core::sonari::site_list::Topic;
 use shell_ui::WebIcon;
 
@@ -63,6 +63,8 @@ pub(super) struct Facts<'a> {
     pub all_data: &'a AllData,
     /// The site of the page was just set back as every other, which can be undone.
     pub restored: bool,
+    /// What Windows said about passwords, on the page of one.
+    pub login: super::prefs_login::Seen<'a>,
     /// Whose the extensions and the sites' data are, when there are several profiles.
     pub whose: String,
 }
@@ -330,7 +332,7 @@ fn site_entry(site: &str, facts: &Facts<'_>) -> Entry {
         open_now: facts.open.contains(site),
         uses,
         last,
-        ..Entry::new(site, Mark::Site(site.to_string()), site)
+        ..Entry::new(site, Mark::Site(site.to_string()), place_name(site))
     }
 }
 
@@ -449,13 +451,14 @@ fn topic_words(t: &SonariStrings, topic: Topic) -> String {
 
 fn topic_page(topic: Topic, facts: &Facts<'_>) -> Page {
     let (t, set) = (facts.t, facts.set);
-    let first = group("", prefs::default_row(topic, set, t).into_iter().collect());
+    let device = prefs::device_row(topic, set, facts.about, t);
     let help = match topic {
+        _ if device.is_some() => format!("{}\n\n{}", t.device_note, t.help_websites),
         Topic::Darken => format!("{}\n\n{}", t.topic_darken_note, t.help_websites),
         Topic::Profile => t.topic_profile_note.to_string(),
         _ => String::new(),
     };
-    Page { title: topic_label(t, topic).to_string(), style: Style::Boxed, about: topic_words(t, topic), groups: vec![first], list: Some(sites_with(topic, facts)), help, ..Page::default() }
+    Page { title: topic_label(t, topic).to_string(), style: Style::Boxed, about: topic_words(t, topic), groups: vec![group("", device.into_iter().chain(prefs::default_row(topic, set, t)).collect())], list: Some(sites_with(topic, facts)), help, ..Page::default() }
 }
 
 /// What the question mark of a section tells.
@@ -505,7 +508,12 @@ fn site_page(site: &str, facts: &Facts<'_>) -> Page {
     if !set.block_trackers {
         trackers.note = t.site_trackers_all.to_string();
     }
-    let mut groups = vec![look, permissions, trackers];
+    let file = file_key(site).is_some();
+    let mut groups = vec![look, permissions];
+    // A file of this PC is let do as it likes, and keeps nothing.
+    if !file {
+        groups.push(trackers);
+    }
     if !own.hidden.is_empty() {
         let said = super::hide_items::counted(t, own.hidden.len());
         groups.push(group(t.topic_hidden, vec![button(Key::Own(Topic::Hidden), &said, t.hide_show_now)]));
@@ -527,19 +535,52 @@ fn site_page(site: &str, facts: &Facts<'_>) -> Page {
     };
     let mut data = group(t.site_data, vec![kept]);
     data.note = if facts.data == SiteData::Unknown { t.site_keeps_closed } else { t.site_keeps_note }.to_string();
-    groups.push(data);
-    let mut last = vec![button(Key::SiteOpen, t.site_visit, t.open_button_now)];
+    if !file {
+        groups.push(data);
+    }
+    let mut last = vec![button(Key::SiteOpen, if file { t.site_file } else { t.site_visit }, t.open_button_now)];
     if facts.restored {
         last.push(button(Key::SiteUndo, t.site_restored, t.ctx_undo));
     } else if *own != none {
         last.push(button(Key::SiteRestore, t.site_restore, t.site_restore_now));
     }
     groups.push(group("", last));
-    Page { title: site.to_string(), mark: Some(Mark::Site(site.to_string())), groups, ..Page::default() }
+    Page { title: place_name(site), mark: Some(Mark::Site(site.to_string())), groups, ..Page::default() }
 }
 
 pub(super) fn login_id(login: &Login) -> String {
     format!("{}\n{}", login.origin, login.username)
+}
+
+/// What a removal took from the AutoFill store: sign-ins, typed entries and sites never saved.
+pub(super) type Taken = (Vec<Login>, Vec<Typed>, Vec<String>);
+
+/// Takes the lines known by `ids` out of the store.
+pub(super) fn take_kept(store: &mut AutoFillStore, ids: &std::collections::HashSet<String>) -> Taken {
+    (
+        store.logins.extract_if(.., |login| ids.contains(&login_id(login))).collect(),
+        store.entries.extract_if(.., |typed| ids.contains(&typed_id(typed))).collect(),
+        store.never.extract_if(.., |origin| ids.contains(origin)).collect(),
+    )
+}
+
+/// Puts back what a removal took. One saved again since is not doubled.
+pub(super) fn put_back_kept(store: &mut AutoFillStore, (logins, entries, never): Taken) {
+    for login in logins {
+        if !store.logins.iter().any(|known| login_id(known) == login_id(&login)) {
+            store.logins.push(login);
+        }
+    }
+    for typed in entries {
+        if !store.entries.iter().any(|known| typed_id(known) == typed_id(&typed)) {
+            store.entries.push(typed);
+        }
+    }
+    for origin in never {
+        if !store.never.contains(&origin) {
+            store.never.push(origin);
+        }
+    }
 }
 
 pub(super) fn typed_id(typed: &Typed) -> String {
@@ -583,6 +624,7 @@ fn kept_page(kept: Kept, facts: &Facts<'_>) -> Page {
             let entry = |login: &Login| Entry {
                 detail: if login.username.is_empty() { t.password_no_user.to_string() } else { login.username.clone() },
                 goes: true,
+                opens: Opens::Place(Place::Login(login_key(&login.origin, &login.username))),
                 uses: login.uses,
                 last: login.last,
                 ..Entry::new(login_id(login), site_mark(&login.origin), site_of(&login.origin))
@@ -609,7 +651,8 @@ fn kept_page(kept: Kept, facts: &Facts<'_>) -> Page {
             (names, store.never.iter().map(entry).collect(), vec![Order::Name])
         }
     };
-    let list = List { orders, ..List::new(names, entries) };
+    let add = (kept == Kept::Passwords).then_some(t.password_add);
+    let list = List { orders, add, ..List::new(names, entries) };
     let title = if kept == Kept::Passwords { t.pane_passwords } else { kept_title(t, kept) };
     Page { title: title.to_string(), groups: vec![first], list: Some(list), ..Page::default() }
 }
@@ -910,6 +953,7 @@ pub(super) fn page(place: &Place, facts: &Facts<'_>) -> Page {
         Place::Topic(topic) => topic_page(*topic, facts),
         Place::Site(site) => site_page(site, facts),
         Place::Kept(kept) => kept_page(*kept, facts),
+        Place::Login(key) => super::prefs_login::page(key, facts),
         Place::Engines => engines(facts),
         Place::Quick => quick(facts),
         Place::Data => every_data(facts),
@@ -973,7 +1017,7 @@ pub(super) fn found(query: &str, facts: &Facts<'_>) -> Page {
             page.groups.push(group(title, rows));
         }
     };
-    let sites = facts.set.sites.iter().map(|(site, own)| (Place::Site(site.clone()), site.clone(), summary(t, own, &facts.set.profiles)));
+    let sites = facts.set.sites.iter().map(|(site, own)| (Place::Site(site.clone()), place_name(site), summary(t, own, &facts.set.profiles)));
     add(t.configured_websites, Some(Place::Sites), &mut sites.into_iter());
     add(t.translation, Some(Place::Translation), &mut super::prefs_translate::found(facts));
     add(t.keys_title, Some(Place::Keys), &mut super::shortcuts::found(facts));
@@ -981,7 +1025,12 @@ pub(super) fn found(query: &str, facts: &Facts<'_>) -> Page {
     add(t.engines_custom_title, Some(Place::Engines), &mut engines.into_iter());
     for kept in Kept::ALL {
         let list = kept_page(kept, facts).list.map(|list| list.entries).unwrap_or_default();
-        add(kept_title(t, kept), Some(Place::Kept(kept)), &mut list.into_iter().map(|e| (Place::Kept(kept), e.title, e.detail)));
+        // A password found is opened on its own page.
+        let leads_to = move |opens| match opens {
+            Opens::Place(place) => place,
+            _ => Place::Kept(kept),
+        };
+        add(kept_title(t, kept), Some(Place::Kept(kept)), &mut list.into_iter().map(|e| (leads_to(e.opens), e.title, e.detail)));
     }
     let extensions = facts.about.extensions.iter().map(|e| (Place::Extension(e.id.clone()), e.title.clone(), e.description.clone()));
     add(t.pane_extensions, None, &mut extensions.into_iter());
@@ -1012,12 +1061,13 @@ pub(super) mod tests {
         pub data: SiteData,
         pub all_data: AllData,
         pub restored: bool,
+        pub login: super::super::prefs_login::Seen<'static>,
         pub whose: String,
     }
 
     impl Sample {
         pub(in crate::sonari) fn facts<'a>(&'a self, t: &'a SonariStrings) -> Facts<'a> {
-            Facts { set: &self.set, t, about: &self.about, kept: &self.kept, visits: &self.visits, open: &self.open, data: self.data, all_data: &self.all_data, restored: self.restored, whose: self.whose.clone() }
+            Facts { set: &self.set, t, about: &self.about, kept: &self.kept, visits: &self.visits, open: &self.open, data: self.data, all_data: &self.all_data, restored: self.restored, login: self.login, whose: self.whose.clone() }
         }
 
         /// `count` sites, each set apart in one way or two.
@@ -1127,7 +1177,8 @@ pub(super) mod tests {
         assert_eq!(list.parts[line(&list, "c.example").part], t().list_open_now);
         let new = line(&list, "new.example");
         assert!(new.aside && !new.goes, "one open now can be given a choice, and has none to remove");
-        assert_eq!(page.groups[0].rows[0].key, Key::Camera, "what every other site gets is there to change");
+        let keys: Vec<Key> = page.groups[0].rows.iter().map(|row| row.key).collect();
+        assert_eq!(keys, [Key::CameraDevice, Key::Camera], "which camera there is, and what every other site gets of it");
         // The search says how many there are of each.
         let camera_row = found(t().site_camera, &sample.facts(t())).row(Key::Camera, t()).unwrap();
         assert_eq!(camera_row.page, Some((Place::Topic(camera), sites_named(t(), 3))));
@@ -1252,6 +1303,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_removed_password_comes_back_with_undo_and_never_twice() {
+        let mut sample = Sample::default().with_logins(3);
+        let id = login_id(&sample.kept.logins[1]);
+        let taken = take_kept(&mut sample.kept, &[id].into());
+        assert_eq!((sample.kept.logins.len(), taken.0.len()), (2, 1));
+        put_back_kept(&mut sample.kept, taken);
+        assert_eq!(sample.kept.logins.len(), 3);
+
+        // Saved again meanwhile: undoing does not make two of it, and keeps the newer one.
+        let id = login_id(&sample.kept.logins[0]);
+        let taken = take_kept(&mut sample.kept, &[id].into());
+        let again = Login { password: "newer".into(), ..taken.0[0].clone() };
+        sample.kept.logins.push(again);
+        put_back_kept(&mut sample.kept, taken);
+        assert_eq!(sample.kept.logins.len(), 3);
+        assert!(sample.kept.logins.iter().any(|login| login.password == "newer"));
+    }
+
+    #[test]
     fn the_search_of_the_settings_finds_what_is_inside_the_lists() {
         let mut sample = Sample::with_sites(60).with_logins(2);
         sample.set.custom_engines = vec![CustomEngine { name: "Enciclopedia".into(), address: "https://enc.example/?q=%s".into() }];
@@ -1261,7 +1331,8 @@ pub(super) mod tests {
             page.groups.iter().flat_map(|g| &g.rows).filter_map(|row| row.page.as_ref().map(|(place, _)| place.clone())).collect()
         };
         assert_eq!(places("receitas.example"), [Place::Site("receitas.example".into())]);
-        assert!(places("conta01").contains(&Place::Kept(Kept::Passwords)));
+        // A password found is opened on its own page.
+        assert_eq!(places("conta01"), [Place::Login(login_key("https://www.conta01.example", "ana1@correio.example"))]);
         assert!(places("tradutor").contains(&Place::Extension("a".repeat(32))));
         assert!(places("enciclopedia").contains(&Place::Engines));
         let many = places("receitas");

@@ -156,12 +156,30 @@ struct Listed {
 /// Sonari's process and its engine's.
 fn ours() -> Vec<u32> {
     // SAFETY: GetCurrentProcessId has no preconditions.
-    let me = unsafe { GetCurrentProcessId() };
+    with_engine(unsafe { GetCurrentProcessId() }, &listed(), born)
+}
+
+/// Whether process `pid` is an engine's, and the program that started it has ended.
+pub(super) fn is_engine_left(pid: u32) -> bool {
+    is_left(pid, &listed(), born)
+}
+
+/// See [`is_engine_left`]. A process with the parent's number that began after it is another; one
+/// that does not say when it began is taken for the parent.
+fn is_left(pid: u32, listed: &[Listed], born: impl Fn(u32) -> Option<u64>) -> bool {
+    let (Some(engine), Some(began)) = (listed.iter().find(|p| p.engine && p.pid == pid), born(pid)) else {
+        return false;
+    };
+    !listed.iter().any(|p| p.pid == engine.parent && born(p.pid).is_none_or(|parent| parent <= began))
+}
+
+/// Every process there is; none when Windows does not say.
+fn listed() -> Vec<Listed> {
     let mut listed: Vec<Listed> = Vec::new();
     // SAFETY: A process snapshot walked with a sized entry, then closed.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return vec![me];
+            return listed;
         };
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         if Process32FirstW(snap, &mut entry).is_ok() {
@@ -176,7 +194,7 @@ fn ours() -> Vec<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    with_engine(me, &listed, born)
+    listed
 }
 
 /// `root` and the engine's processes among `listed` that it started, and those that they did. Any
@@ -202,7 +220,7 @@ fn with_engine(root: u32, listed: &[Listed], born: impl Fn(u32) -> Option<u64>) 
 }
 
 /// When a process began (100 ns steps); none when it is gone.
-fn born(pid: u32) -> Option<u64> {
+pub(super) fn born(pid: u32) -> Option<u64> {
     // SAFETY: A handle opened for querying, read, then closed.
     unsafe {
         let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -243,7 +261,7 @@ fn of_process(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
-fn ticks(t: FILETIME) -> u64 {
+pub(super) fn ticks(t: FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }
 
@@ -281,6 +299,20 @@ mod tests {
         let listed = [(10, 1, false), (20, 10, true), (21, 10, true), (22, 20, true), (23, 20, true)];
         // 21 and 23 were there before the processes that have their parents' numbers now; 22 ended.
         assert_eq!(counted(&listed, &[(10, 100), (20, 101), (21, 50), (23, 100)]), [10, 20]);
+    }
+
+    #[test]
+    fn an_engine_is_left_only_when_the_one_that_started_it_is_no_more() {
+        let of = |listed: &[(u32, u32, bool)], born: &[(u32, u64)]| {
+            let listed: Vec<Listed> = listed.iter().map(|&(pid, parent, engine)| Listed { pid, parent, engine }).collect();
+            is_left(20, &listed, |pid| born.iter().find(|(p, _)| *p == pid).map(|(_, at)| *at))
+        };
+        assert!(of(&[(20, 10, true)], &[(20, 5)]), "10 ended");
+        assert!(!of(&[(10, 1, false), (20, 10, true)], &[(10, 4), (20, 5)]), "10 has it");
+        assert!(of(&[(10, 1, false), (20, 10, true)], &[(10, 9), (20, 5)]), "10 is another by now");
+        assert!(!of(&[(10, 1, false), (20, 10, true)], &[(20, 5)]), "10 does not say when it began");
+        assert!(!of(&[(20, 10, false)], &[(20, 5)]), "it is no engine");
+        assert!(!of(&[], &[]), "it ended");
     }
 
     #[test]

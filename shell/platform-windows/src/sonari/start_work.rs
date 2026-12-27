@@ -36,6 +36,15 @@ pub(super) struct SourceKey {
     pub pattern: Option<Pattern>,
 }
 
+impl SourceKey {
+    /// Whether the two are one picture, if of another size: how large the wallpaper is wanted is all
+    /// that is told of it.
+    pub(super) fn is_same_picture(&self, other: &Self) -> bool {
+        let sized = self.background == Some(StartBackground::Wallpaper);
+        self == other || sized && *self == Self { stamp: self.stamp, ..other.clone() }
+    }
+}
+
 /// The symbol of a profile all over its Start Page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Pattern {
@@ -320,6 +329,8 @@ impl SonariApp {
                 return Behind::Same;
             }
             if does
+                // One that stands in for its own is not drawn on: it goes as soon as that comes.
+                && self.start_near.is_none()
                 && let Some(parts) = self.backdrops.redraw(&mut made.picture, &had.cover, &had.glass, &key.glass)
             {
                 had.glass = key.glass;
@@ -328,6 +339,11 @@ impl SonariApp {
             wait &= same || !does;
         }
         self.backdrops.ask(&key);
+        // The window is dragged to another size: it goes on with what there is, and does not wait.
+        if wait && !self.backdrops.has(&key) && self.stand_in(&key) {
+            self.start_wanted = Some(key);
+            return Behind::New;
+        }
         match self.backdrops.take(&key, wait) {
             Some(Some(made)) => self.put_backdrop(key, made),
             // Not known yet: the wallpaper is still read.
@@ -339,7 +355,24 @@ impl SonariApp {
         }
     }
 
+    /// Shows the backdrop made last, for a page of about the size, as that of `key`. Whether it does.
+    fn stand_in(&mut self, key: &BackdropKey) -> bool {
+        let near = self.backdrops.take_other(key).or_else(|| self.start_near.take()).or_else(|| self.start_backdrop.take());
+        let Some((had, made)) = near else {
+            return false;
+        };
+        let Some(instead) = super::start_backdrop::stand_in(&had, &made, key) else {
+            self.start_backdrop.get_or_insert((had, made));
+            return false;
+        };
+        self.start_backdrop = Some((key.clone(), instead));
+        self.start_near = Some((had, made));
+        self.start_pictures += 1;
+        true
+    }
+
     fn put_backdrop(&mut self, key: BackdropKey, made: super::start_backdrop::Backdrop) -> Behind {
+        self.start_near = None;
         // One without the glass is followed by one with it.
         self.start_wanted = (!made.glassy).then(|| key.clone());
         self.start_backdrop = Some((key, made));

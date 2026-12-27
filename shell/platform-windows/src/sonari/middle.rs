@@ -156,7 +156,7 @@ impl SonariApp {
                     self.open_beside(window, &entry.url, front);
                 }
             }
-            PageHit::StartPage(_) | PageHit::Download(_) | PageHit::StartSearch | PageHit::StartCustomize | PageHit::StartAddShortcut | PageHit::Retry | PageHit::Unlock => {}
+            PageHit::StartPage(_) | PageHit::Download(_) | PageHit::StartSearch | PageHit::StartCustomize | PageHit::StartAddShortcut | PageHit::Failure(_) | PageHit::Unlock => {}
         }
     }
 }

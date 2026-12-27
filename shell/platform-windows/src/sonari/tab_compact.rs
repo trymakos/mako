@@ -13,7 +13,7 @@ use mako_ui::icons::{ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::text::FontFace;
 use mako_ui::tokens::ThemeTokens as Palette;
-use shell_core::sonari::settings::TabLayout;
+use shell_core::sonari::settings::{TabLayout, file_key};
 use shell_core::sonari::{OwnPage, Tab, display_address, is_own_page, is_secure, own_page};
 
 use super::SonariApp;
@@ -403,7 +403,7 @@ impl Scene {
             self.draw_typing(canvas, view, line, cy, &style, s);
             return;
         }
-        if view.notice.is_none() && tab.url.starts_with("http") {
+        if view.notice.is_none() && (tab.url.starts_with("http") || file_key(&tab.url).is_some()) {
             let end = room.right() + 2.0 * s;
             let ink = look.ink | 0xFF00_0000;
             let mut from = self.draw_permits(canvas, view, end, cy, ink, s);
@@ -420,7 +420,7 @@ impl Scene {
             (None, None) if tab.url.is_empty() || is_own_page(&tab.url) => (false, placeholder(view).to_string(), style.placeholder),
             (None, None) => {
                 let shown = if view.full_address { tab.url.clone() } else { host_alone(&display_address(&tab.url)).to_string() };
-                let open = tab.url.starts_with("http") && !is_secure(&tab.url) && !is_here(&tab.url);
+                let open = tab.url.starts_with("http") && (!is_secure(&tab.url) || view.doubted) && !is_here(&tab.url);
                 (true, if open { format!("{} \u{2014} {shown}", view.strings.not_secure) } else { shown }, look.ink)
             }
         };

@@ -21,6 +21,7 @@ use shell_core::sonari::settings::TabLayout;
 use shell_core::sonari::{OwnPage, START_URL, own_page};
 use shell_ui::AnchorPlacement;
 
+use super::choosing::Place;
 use super::glass;
 use super::glide::Scrolls;
 use super::layout::Hit;
@@ -29,7 +30,7 @@ use super::pages::{Entry, PageHit, SideLine, SideRow, SidebarGeom, SidebarList, 
 use super::scene::{Badge, Scene, field_style};
 use super::tab_groups::State;
 use super::toolbar_marks::{Icon, ROOM};
-use super::{Damage, SonariApp, command_for, group_marks, tokens};
+use super::{Damage, SonariApp, command_for, group_marks};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
@@ -421,20 +422,12 @@ impl SonariApp {
             let n = lines.iter().position(|l| l.row == SideRow::Set(Some(id)))?;
             geom.rows.get(n).copied()
         });
-        let field = line.map(field_rect).filter(|r| r.contains(x, y));
-        let (Some(rect), Some((_, name))) = (field, self.groups.naming.as_mut()) else {
+        if !line.map(field_rect).is_some_and(|r| r.contains(x, y)) {
             self.end_naming(true);
             return false;
-        };
-        let palette = tokens(&self.appearance, self.host_dark);
-        let at = name.index_at(&mut self.scene.text, rect, x, &name_style(&palette, self.scale));
-        if double {
-            name.select_word(at);
-        } else {
-            name.move_to(at, shift);
         }
         window.take_keyboard_focus();
-        self.damage.mark(Damage::Full);
+        self.press_field(window, Place::GroupName, (x, y), shift, double);
         true
     }
 
@@ -1128,6 +1121,7 @@ mod tests {
                         show_icons: true,
                         always_titles: false,
                         full_address: false,
+                        doubted: false,
                         add_extension: false,
                         site_panel_open: false,
                         translate_open: false,

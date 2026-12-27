@@ -154,7 +154,7 @@ fn command(exe: &Path, id: &str) -> String {
 }
 
 /// The user's own Start Menu.
-fn menu() -> PathBuf {
+pub(super) fn menu() -> PathBuf {
     data_dir().parent().unwrap_or(Path::new(".")).join(r"Microsoft\Windows\Start Menu\Programs")
 }
 
@@ -255,7 +255,7 @@ fn write_keys(root: &str, app: &WebApp, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn set_hkcu_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
+pub(super) fn set_hkcu_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
     let (key, named) = (HSTRING::from(subkey), HSTRING::from(name));
     // SAFETY: Four bytes that outlive the call, in a key of this user's.

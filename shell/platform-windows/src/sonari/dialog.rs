@@ -44,7 +44,7 @@ const ASIDE_W: f32 = 288.0;
 const ASIDE_LOW_W: f32 = 396.0;
 const ASIDE_WORDS: f32 = 22.0;
 const ASIDE_BUTTONS: f32 = 16.0;
-const ASIDE_ICON: f32 = 64.0;
+pub(super) const ASIDE_ICON: f32 = 64.0;
 const ASIDE_TITLE: (f32, f32) = (13.0, 16.0);
 const ASIDE_TEXT: (f32, f32) = (11.0, 14.0);
 /// Past these many lines a page's message is cut.
@@ -83,6 +83,12 @@ pub(super) enum AskKind {
     /// Sonari's own: whether to start again for its new version, with what that costs: files still
     /// coming, private windows.
     Restart { files: bool, private: bool },
+    /// Sonari's own: whether to install itself on this PC, starting again there, with what that costs.
+    Settle { files: bool, private: bool },
+    /// Sonari's own: whether to leave this PC, and whether what was kept in it goes too.
+    Unsettle { files: bool },
+    /// Sonari's own: it broke the last time, and whether to copy a report of that.
+    Broke,
     /// Sonari's own: whether to keep the password just sent, in the middle of the page as a Mac's
     /// alert.
     Password(Login),
@@ -90,6 +96,8 @@ pub(super) enum AskKind {
     Profile(NewProfile),
     /// Sonari's own: what the app to be made of a site is like.
     App(Box<NewApp>),
+    /// Sonari's own: a sign-in to add to the saved ones, or one to change.
+    Login(TypedLogin),
     /// Sonari's own, and only to be read: what a section of the settings is, `origin` its name and
     /// `message` what there is to know.
     Help,
@@ -108,6 +116,24 @@ pub(super) struct Login {
 impl std::fmt::Debug for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(Login)).field("origin", &self.origin).field("update", &self.update).finish_non_exhaustive()
+    }
+}
+
+/// A sign-in typed into a sheet: a new one, or `key`'s, as it was.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct TypedLogin {
+    pub key: Option<String>,
+    pub site: String,
+    pub username: String,
+    pub password: String,
+    /// Why the last one typed was not kept.
+    pub message: String,
+}
+
+/// The password never gets into a log.
+impl std::fmt::Debug for TypedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(TypedLogin)).field("key", &self.key).finish_non_exhaustive()
     }
 }
 
@@ -200,6 +226,7 @@ impl Sheet {
             AskKind::Shortcut | AskKind::Engine(None) => vec![TextField::new("", FIELD_MOST), TextField::new("", 200)],
             AskKind::Profile(_) => vec![TextField::new("", shell_core::sonari::profiles::LONGEST)],
             AskKind::App(new) => vec![TextField::new(&new.name, shell_core::sonari::web_apps::LONGEST), TextField::new(&new.start, FIELD_MOST)],
+            AskKind::Login(typed) => vec![TextField::new(&typed.site, FIELD_MOST), TextField::new(&typed.username, 200), TextField::new(&typed.password, FIELD_MOST)],
             AskKind::Favorite(what) => what.fields().iter().map(|text| TextField::new(text, FIELD_MOST)).collect(),
             _ => Vec::new(),
         };
@@ -212,8 +239,12 @@ impl Sheet {
             checked: false,
             shown: now,
         };
-        if let Some(Part::Field(_)) = sheet.focus {
-            sheet.fields[0].select_all();
+        // What is changed of a saved one is its password, as a rule.
+        if matches!(&sheet.ask.kind, AskKind::Login(typed) if typed.key.is_some()) {
+            sheet.focus = Some(Part::Field(2));
+        }
+        if let Some(Part::Field(n)) = sheet.focus {
+            sheet.fields[n].select_all();
         }
         sheet
     }
@@ -224,9 +255,10 @@ impl Sheet {
         !(self.grants() || self.is_alert()) || now.duration_since(self.shown) >= ARM
     }
 
-    /// Saying yes does away with a profile and all that is in it.
+    /// Saying yes does away with a profile and all that is in it, or with Sonari.
     fn is_for_good(&self) -> bool {
-        matches!(&self.ask.kind, AskKind::Remove(asked) if matches!(asked.what, Gone::Profile | Gone::LastProfile | Gone::App { own: true } | Gone::AppData { .. }))
+        matches!(&self.ask.kind, AskKind::Unsettle { .. })
+            || matches!(&self.ask.kind, AskKind::Remove(asked) if matches!(asked.what, Gone::Profile | Gone::LastProfile | Gone::App { own: true } | Gone::AppData { .. }))
     }
 
     /// Saying yes gives something away: a permission, an extension's reach, a program run.
@@ -236,18 +268,54 @@ impl Sheet {
 
     /// Whether it is laid out as a Mac's alert: in the middle of the page, its icon over its words.
     pub(super) fn is_alert(&self) -> bool {
-        matches!(self.ask.kind, AskKind::Password(_) | AskKind::Files)
+        matches!(self.ask.kind, AskKind::Password(_)) || self.is_aside()
     }
 
     /// Whether it is an alert with its words on the left; the others have them on one axis with the
-    /// icon. Both have three answers, one under the other.
+    /// icon.
     fn is_aside(&self) -> bool {
-        matches!(self.ask.kind, AskKind::Files)
+        matches!(self.ask.kind, AskKind::Files | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke)
+    }
+
+    /// Whether it is an alert with three answers, one under the other. The two of another are side by
+    /// side, as in every sheet.
+    fn is_stacked(&self) -> bool {
+        self.is_alert() && !matches!(self.ask.kind, AskKind::Settle { .. } | AskKind::Broke)
     }
 
     /// Whether the sheet has a box to tick.
     pub(super) fn has_check(&self) -> bool {
-        matches!(self.ask.kind, AskKind::OpenApp { .. })
+        matches!(self.ask.kind, AskKind::OpenApp { .. } | AskKind::Login(_))
+    }
+
+    /// Windows' word about passwords is no longer held: what is typed is hidden again, and a
+    /// saved password nobody changed leaves the sheet.
+    pub(super) fn forget_password(&mut self) {
+        let AskKind::Login(typed) = &mut self.ask.kind else {
+            return;
+        };
+        self.checked = false;
+        if typed.key.is_some() && self.fields.get(2).is_some_and(|field| field.text() == typed.password) {
+            typed.password.clear();
+            // A new field: nothing to undo back into it.
+            self.fields[2] = TextField::new("", FIELD_MOST);
+        }
+    }
+
+    /// Whether what is in field `n` may be copied or cut out of it: nothing hidden, and no saved
+    /// password even when seen, for the clipboard would keep it in its history.
+    pub(super) fn copies_out(&self, n: usize) -> bool {
+        !(self.hides(n) || matches!(self.ask.kind, AskKind::Login(_)) && n == 2)
+    }
+
+    /// Whether field `n` shows dots for what is typed.
+    pub(super) fn hides(&self, n: usize) -> bool {
+        match self.ask.kind {
+            AskKind::SignIn => n == 1,
+            // Its box shows the password as typed.
+            AskKind::Login(_) => n == 2 && !self.checked,
+            _ => false,
+        }
     }
 
     pub(super) fn has_secondary(&self) -> bool {
@@ -262,6 +330,13 @@ impl Sheet {
             AskKind::Shortcut | AskKind::Engine(_) => 0,
             AskKind::Favorite(FavoriteAsk::Add { .. } | FavoriteAsk::Edit { .. }) => 1,
             AskKind::Favorite(FavoriteAsk::Rename { .. }) | AskKind::Profile(_) => 0,
+            // A saved one may be changed with its password left as it was.
+            AskKind::Login(typed) => {
+                return match shell_core::sonari::autofill::typed_origin(&self.text(0)) {
+                    None => Some(0),
+                    Some(_) => (typed.key.is_none() && self.text(2).is_empty()).then_some(2),
+                };
+            }
             _ => return None,
         };
         self.text(needed).trim().is_empty().then_some(needed)
@@ -272,7 +347,7 @@ impl Sheet {
         match part {
             Part::Primary if self.missing().is_some() => None,
             Part::Primary => Some(match &self.ask.kind {
-                AskKind::Permission(_) | AskKind::Install | AskKind::Group(_) | AskKind::Remove(_) | AskKind::OpenApp { .. } | AskKind::Password(_) | AskKind::Files => Answer::Allow,
+                AskKind::Permission(_) | AskKind::Install | AskKind::Group(_) | AskKind::Remove(_) | AskKind::OpenApp { .. } | AskKind::Password(_) | AskKind::Files | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke | AskKind::Login(_) => Answer::Allow,
                 AskKind::Prompt { .. } => Answer::Accept(self.text(0)),
                 AskKind::SignIn => Answer::SignIn {
                     user: self.text(0),
@@ -300,7 +375,7 @@ impl Sheet {
             }),
             Part::Third => match self.ask.kind {
                 AskKind::Files => Some(Answer::Once),
-                AskKind::Password(_) => Some(Answer::Block),
+                AskKind::Password(_) | AskKind::Unsettle { .. } => Some(Answer::Block),
                 _ => None,
             },
             Part::Field(_) | Part::Check | Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_) | Part::Folder | Part::Login | Part::Picture | Part::SitePicture => None,
@@ -342,7 +417,7 @@ impl Sheet {
         if let AskKind::App(new) = &self.ask.kind {
             order.extend(new.stops());
         }
-        let stacked = self.is_alert();
+        let stacked = self.is_stacked();
         if stacked {
             order.extend([Part::Primary, Part::Third]);
         }
@@ -371,7 +446,7 @@ impl Sheet {
         }
     }
 
-    fn text(&self, n: usize) -> String {
+    pub(super) fn text(&self, n: usize) -> String {
         self.fields.get(n).map(|f| f.text().to_string()).unwrap_or_default()
     }
 }
@@ -460,6 +535,13 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
         AskKind::Profile(_) => (String::new(), String::new(), Vec::new(), t.profile_create, t.ask_cancel),
         AskKind::App(_) => (t.app_sheet_title.to_string(), t.app_sheet_text.to_string(), Vec::new(), t.app_add_button, t.ask_cancel),
         AskKind::Help => (ask.origin.clone(), ask.message.clone(), Vec::new(), t.ask_ok, t.ask_cancel),
+        AskKind::Login(typed) => (
+            if typed.key.is_some() { t.password_edit_title } else { t.password_add_title }.to_string(),
+            typed.message.clone(),
+            vec![t.password_site, t.ask_user, t.ask_password],
+            if typed.key.is_some() { t.engine_save } else { t.ext_add },
+            t.ask_cancel,
+        ),
         AskKind::Favorite(what) => {
             let (title, message, primary) = what.words(t);
             let labels = [t.shortcut_name, t.shortcut_address].into_iter().take(what.fields().len()).collect();
@@ -508,6 +590,27 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
                 t.ask_cancel,
             )
         }
+        AskKind::Settle { files, private } => {
+            let said = [Some(t.settle_message), files.then_some(t.update_restart_files), private.then_some(t.update_restart_private)];
+            (
+                t.settle_title.to_string(),
+                said.into_iter().flatten().collect::<Vec<_>>().join("\n"),
+                Vec::new(),
+                t.app_add_button,
+                t.password_not_now,
+            )
+        }
+        AskKind::Unsettle { files } => {
+            let said = [Some(t.unsettle_message), files.then_some(t.update_restart_files)];
+            (
+                t.unsettle_title.to_string(),
+                said.into_iter().flatten().collect::<Vec<_>>().join("\n"),
+                Vec::new(),
+                t.unsettle_button,
+                t.ask_cancel,
+            )
+        }
+        AskKind::Broke => (t.broke_title.to_string(), t.broke_message.to_string(), Vec::new(), t.report_copy, t.password_not_now),
         AskKind::SignIn => (
             fill(t.ask_sign_in_title, &[origin]),
             t.ask_sign_in_message.to_string(),
@@ -523,7 +626,11 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
             t.ask_cancel,
         ),
     };
-    let check = matches!(ask.kind, AskKind::OpenApp { .. }).then_some(t.app_always);
+    let check = match ask.kind {
+        AskKind::OpenApp { .. } => Some(t.app_always),
+        AskKind::Login(_) => Some(t.password_show_typed),
+        _ => None,
+    };
     Words {
         title,
         message,
@@ -532,6 +639,7 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
         secondary,
         third: match ask.kind {
             AskKind::Files => t.ask_allow_once,
+            AskKind::Unsettle { .. } => t.unsettle_erase,
             _ => t.password_never,
         },
         check,
@@ -670,22 +778,24 @@ fn alert_geometry(text: &mut TextEngine, words: &Words, page_w: f32, page_h: f32
     geom
 }
 
-/// Lays an alert out as macOS 26 does one with three answers: its icon, its title and its message
-/// down the left, and the answers one under the other below them, the main one first.
-fn aside_geometry(text: &mut TextEngine, words: &Words, icon: f32, page_w: f32, page_h: f32, s: f32) -> Geom {
+/// Lays an alert out as macOS 26 does: its icon, its title and its message down the left, and the
+/// answers below them: three one under the other (`stacked`), the main one first, or two side by side,
+/// the main one last.
+fn aside_geometry(text: &mut TextEngine, words: &Words, stacked: bool, page_w: f32, page_h: f32, s: f32) -> Geom {
     let px = |v: f32| (v * s).round();
     let edge = px(12.0);
     let (title_px, title_h) = (px(ASIDE_TITLE.0), px(ASIDE_TITLE.1));
     let (text_px, text_h) = (px(ASIDE_TEXT.0), px(ASIDE_TEXT.1));
     let button_h = px(28.0);
+    let rows = if stacked { 3.0 } else { 1.0 };
     // The room over the words, under the title, over the answers, between them and under them.
     let mut lay = |most: f32, [top, under, over, between, foot]: [f32; 5]| {
         let width = px(most).min(page_w - edge * 2.0).max(180.0 * s);
         let inner = width - px(ASIDE_WORDS) * 2.0;
         let title = wrap(&words.title, inner, 4, &mut |t| text.measure_width(t, FontFace::Semibold, title_px));
-        let message = wrap(&words.message, inner, 5, &mut |t| text.measure_width(t, FontFace::Regular, text_px));
+        let message = wrap(&words.message, inner, 9, &mut |t| text.measure_width(t, FontFace::Regular, text_px));
         let words_h = title.len() as f32 * title_h + px(under) + message.len() as f32 * text_h;
-        let rest = px(top) + words_h + px(over) + button_h * 3.0 + px(between) * 2.0 + px(foot);
+        let rest = px(top) + words_h + px(over) + button_h * rows + px(between) * (rows - 1.0) + px(foot);
         (width, inner, title, message, rest, [top, under, over, between, foot].map(px))
     };
     let mut laid = lay(ASIDE_W, [20.0, 10.0, 16.0, GAP, ASIDE_BUTTONS]);
@@ -695,7 +805,7 @@ fn aside_geometry(text: &mut TextEngine, words: &Words, icon: f32, page_w: f32, 
     }
     let (width, inner, title, message, rest, [top, under, over, between, foot]) = laid;
     // The icon gives way before anything the person has to read or press.
-    let icon = px(icon).min((page_h - edge * 2.0 - rest - px(16.0)).max(0.0));
+    let icon = px(ASIDE_ICON).min((page_h - edge * 2.0 - rest - px(16.0)).max(0.0));
     let icon = if icon < 32.0 * s { 0.0 } else { icon };
     let height = rest + if icon > 0.0 { icon + px(16.0) } else { 0.0 };
     let x = ((page_w - width) * 0.5).round();
@@ -717,11 +827,18 @@ fn aside_geometry(text: &mut TextEngine, words: &Words, icon: f32, page_w: f32, 
         cursor += text_h;
     }
     cursor += over;
-    let button = |n: f32| RectF::new(x + px(ASIDE_BUTTONS), cursor + (button_h + between) * n, width - px(ASIDE_BUTTONS) * 2.0, button_h);
-    geom.primary = button(0.0);
-    geom.third = Some(button(1.0));
-    geom.secondary = Some(button(2.0));
-    debug_assert!(geom.panel.bottom() - button(2.0).bottom() - foot < 1.0);
+    let (left, whole) = (x + px(ASIDE_BUTTONS), width - px(ASIDE_BUTTONS) * 2.0);
+    if stacked {
+        let button = |n: f32| RectF::new(left, cursor + (button_h + between) * n, whole, button_h);
+        geom.primary = button(0.0);
+        geom.third = Some(button(1.0));
+        geom.secondary = Some(button(2.0));
+    } else {
+        let half = ((whole - px(GAP)) * 0.5).floor();
+        geom.secondary = Some(RectF::new(left, cursor, half, button_h));
+        geom.primary = RectF::new(left + whole - half, cursor, half, button_h);
+    }
+    debug_assert!(geom.panel.bottom() - geom.primary.bottom().max(geom.secondary.map_or(0.0, |r| r.bottom())) - foot < 1.0);
     geom
 }
 
@@ -735,9 +852,7 @@ pub(super) fn geometry(
     s: f32,
 ) -> Geom {
     if sheet.is_aside() {
-        // A site is asked about beside the browser's icon; a language with its words alone, as on a Mac.
-        let icon = if sheet.ask.kind == AskKind::Files { ASIDE_ICON } else { 0.0 };
-        return aside_geometry(text, words, icon, page_w, page_h, s);
+        return aside_geometry(text, words, sheet.is_stacked(), page_w, page_h, s);
     }
     if sheet.is_alert() {
         return alert_geometry(text, words, page_w, page_h, s);
@@ -806,7 +921,9 @@ pub(super) fn geometry(
             cursor += body_h;
         }
     }
-    if words.check.is_some() {
+    // The box of a password shows what is typed: under the fields.
+    let late = matches!(sheet.ask.kind, AskKind::Login(_));
+    if words.check.is_some() && !late {
         cursor += gap;
         geom.check = Some(RectF::new(left - 4.0 * s, cursor, inner + 8.0 * s, check_h));
         cursor += check_h;
@@ -819,6 +936,11 @@ pub(super) fn geometry(
         }
         geom.fields.push(RectF::new(left, cursor, inner, field_h));
         cursor += field_h;
+    }
+    if words.check.is_some() && late {
+        cursor += gap;
+        geom.check = Some(RectF::new(left - 4.0 * s, cursor, inner + 8.0 * s, check_h));
+        cursor += check_h;
     }
     cursor += gap * 2.0;
     // Two of one width, wide enough for the longer caption.
@@ -918,15 +1040,11 @@ pub(super) fn draw(
         if focused {
             canvas.focus_ring(*rect, radius, with_alpha(palette.blue, 0.75), s);
         }
-        let secret = sheet.ask.kind == AskKind::SignIn && n == 1;
+        let secret = sheet.hides(n);
         let inner = RectF::new(rect.x + 4.0 * s, rect.y, rect.width - 8.0 * s, rect.height);
         let style = field_style(palette, s);
         if secret {
-            // The password is drawn as dots; the caret sits after them.
-            let dots: String = std::iter::repeat_n('•', field.len()).collect();
-            let mut shown = TextField::new(&dots, FIELD_MOST);
-            shown.move_to(usize::MAX, false);
-            shown.draw(text, canvas, inner, &style, focused, "");
+            field.draw_hidden(text, canvas, inner, &style, focused);
         } else {
             field.draw(text, canvas, inner, &style, focused, "");
         }
@@ -1085,6 +1203,58 @@ mod tests {
     }
 
     #[test]
+    fn installing_and_leaving_are_asked_in_every_language_in_a_low_window_too() {
+        use crate::finder_fonts::Win32FontSource;
+        use shell_core::i18n::sonari_strings_in;
+        use shell_ports::FontSourcePort;
+        let mut text = TextEngine::from_system_fonts(&Win32FontSource.load_ui_fonts());
+        let fits = |text: &mut TextEngine, caption: &str, button: RectF, scale: f32| {
+            assert!(text.measure_width(caption, FontFace::Semibold, (Typography::CAPTION * scale).round()) < button.width - 16.0 * scale, "{caption}");
+        };
+        for lang in shell_core::Language::ALL {
+            for kind in [AskKind::Settle { files: true, private: true }, AskKind::Unsettle { files: true }, AskKind::Broke] {
+                let s = sheet(kind);
+                let words = words(sonari_strings_in(lang), &s.ask);
+                for scale in [1.0, 1.5, 2.0] {
+                    for (w, h) in [(1280.0, 720.0), (480.0, 320.0)] {
+                        let g = geometry(&mut text, &words, &s, w * scale, h * scale, scale);
+                        assert!(g.panel.y >= 0.0 && g.panel.bottom() <= h * scale, "{lang:?} {scale} {:?}", g.panel);
+                        assert!(g.message.iter().all(|(line, _)| !line.ends_with('…')), "{lang:?} {:?}", g.message);
+                        assert!(g.message.last().unwrap().1.bottom() < g.primary.y);
+                        let no = g.secondary.unwrap();
+                        fits(&mut text, words.primary, g.primary, scale);
+                        fits(&mut text, words.secondary, no, scale);
+                        match g.third {
+                            Some(erase) => {
+                                assert!(g.primary.bottom() < erase.y && erase.bottom() < no.y);
+                                fits(&mut text, words.third, erase, scale);
+                            }
+                            None => assert!(no.x > g.panel.x && no.right() < g.primary.x && g.primary.right() < g.panel.right() && no.y == g.primary.y),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enter_installs_and_never_takes_sonari_away() {
+        let mut s = sheet(AskKind::Settle { files: false, private: false });
+        assert!(!s.armed(s.shown) && s.armed(s.shown + ARM), "not under a key meant for something else");
+        assert_eq!((s.enter(), s.escape(), s.answer(Part::Third)), (Some(Answer::Allow), Answer::Cancel, None));
+        s.cycle(false);
+        assert_eq!((s.focus, s.enter()), (Some(Part::Secondary), Some(Answer::Cancel)));
+        s.cycle(false);
+        assert_eq!((s.focus, s.enter()), (Some(Part::Primary), Some(Answer::Allow)));
+        let mut s = sheet(AskKind::Unsettle { files: false });
+        assert_eq!((s.enter(), s.escape()), (None, Answer::Cancel));
+        for (part, answer) in [(Part::Primary, Answer::Allow), (Part::Third, Answer::Block), (Part::Secondary, Answer::Cancel)] {
+            s.cycle(false);
+            assert_eq!((s.focus, s.enter()), (Some(part), Some(answer)));
+        }
+    }
+
+    #[test]
     fn starting_again_is_asked_in_every_language_in_a_low_window_too() {
         use crate::finder_fonts::Win32FontSource;
         use shell_core::i18n::sonari_strings_in;
@@ -1192,7 +1362,7 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let t = sonari_strings_in(Language::PtBr);
-        let (w, h) = (900usize, 460usize);
+        let (w, h) = (900usize, 520usize);
         let asks = [
             ("permission", AskKind::Permission(PermissionKind::Location), ""),
             ("confirm", AskKind::Confirm, "Tem certeza de que quer excluir este arquivo? Esta ação não pode ser desfeita e o conteúdo se perde para sempre."),
@@ -1201,10 +1371,17 @@ mod tests {
             ("password", AskKind::Password(login()), ""),
             ("files", AskKind::Files, ""),
             ("restart", AskKind::Restart { files: true, private: true }, ""),
+            ("settle", AskKind::Settle { files: false, private: false }, ""),
+            ("unsettle", AskKind::Unsettle { files: false }, ""),
+            ("broke", AskKind::Broke, ""),
             ("forgood", AskKind::Remove(RemoveAsk { what: Gone::Profile, ids: vec!["p1".into()], name: "Escola".into() }), t.profile_delete_message),
             ("openapp", AskKind::OpenApp { app: "Roblox Game Client".into(), site: "https://www.roblox.com/".into() }, ""),
         ];
-        for (name, kind, message) in asks {
+        let typed = |key: Option<&str>, message: &str| {
+            AskKind::Login(TypedLogin { key: key.map(str::to_string), site: "https://loja.example".into(), username: "ana@correio.example".into(), password: "Cofre-de-Teste-9".into(), message: message.into() })
+        };
+        let logins = [("login-add", typed(None, ""), ""), ("login-edit", typed(Some("0123456789abcdef"), ""), ""), ("login-taken", typed(None, t.password_exists), ""), ("login-seen", typed(Some("0123456789abcdef"), ""), "")];
+        for (name, kind, message) in asks.into_iter().chain(logins) {
             for dark in [true, false] {
                 let mut text = TextEngine::from_system_fonts(&Win32FontSource.load_ui_fonts());
                 let mut sheet = sheet(kind.clone());
@@ -1217,11 +1394,14 @@ mod tests {
                     sheet.checked = !dark;
                     sheet.hover = Some(Part::Primary);
                 }
-                if let Some(field) = sheet.fields.get_mut(0) {
-                    field.set_text("maria");
-                }
-                if let Some(field) = sheet.fields.get_mut(1) {
-                    field.set_text("segredo");
+                sheet.checked |= name == "login-seen";
+                if !name.starts_with("login-") {
+                    if let Some(field) = sheet.fields.get_mut(0) {
+                        field.set_text("maria");
+                    }
+                    if let Some(field) = sheet.fields.get_mut(1) {
+                        field.set_text("segredo");
+                    }
                 }
                 let words = words(t, &sheet.ask);
                 let geom = geometry(&mut text, &words, &sheet, w as f32, h as f32, 1.0);
@@ -1239,6 +1419,33 @@ mod tests {
                 std::fs::write(dir.join(file), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_sign_in_needs_a_site_and_a_password_and_a_saved_one_forgets_its_own() {
+        let typed = |key: Option<&str>, password: &str| {
+            AskKind::Login(TypedLogin { key: key.map(str::to_string), site: "a.example".into(), username: String::new(), password: password.into(), message: String::new() })
+        };
+        let mut new = sheet(typed(None, ""));
+        assert_eq!(new.missing(), Some(2), "a new one has a password");
+        new.fields[2].set_text("abc");
+        assert_eq!(new.missing(), None);
+        assert!(new.hides(2) && !new.hides(1));
+        new.checked = true;
+        assert!(!new.hides(2), "its box shows what is typed");
+        assert!(!new.copies_out(2) && new.copies_out(0), "a password is not copied out, seen or not");
+        new.fields[0].set_text("not a site");
+        assert_eq!(new.missing(), Some(0));
+
+        let mut saved = sheet(typed(Some("0123456789abcdef"), "old-one"));
+        saved.checked = true;
+        saved.forget_password();
+        assert!(!saved.checked && saved.text(2).is_empty(), "the saved password leaves");
+        assert_eq!(saved.missing(), None, "and stays as it was if nothing is typed");
+        let mut changed = sheet(typed(Some("0123456789abcdef"), "old-one"));
+        changed.fields[2].set_text("newer");
+        changed.forget_password();
+        assert_eq!(changed.text(2), "newer", "what was typed is not lost");
     }
 
     #[test]
