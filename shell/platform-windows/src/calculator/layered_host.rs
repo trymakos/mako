@@ -23,8 +23,8 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromRect, ReleaseDC,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetDC, GetMonitorInfoW, GetWindowRgnBox,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -36,6 +36,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_THEMECHANGED: u32 = 0x031A;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
@@ -229,6 +230,30 @@ pub(crate) fn integrated_shadow_alpha(
     };
     let contact = contact_peak * (-0.5 * (body_d / contact_sigma).powi(2)).exp();
     (ambient + contact).clamp(0.0, 0.90)
+}
+
+/// Removes any OS-attached GDI clipping region (such as `uxtheme`'s rounded-top `WS_CAPTION`
+/// `HRGN`). `UpdateLayeredWindowIndirect` resizes the layered surface without updating that
+/// region, so a stale `HRGN` from an earlier size would clip any larger mode/sidebar/DPI frame.
+#[inline]
+fn clear_window_region(hwnd: HWND) {
+    let mut rc = RECT::default();
+    // SAFETY: Queries and clears any GDI window region on our own top-level layered HWND.
+    unsafe {
+        if GetWindowRgnBox(hwnd, &mut rc).0 != 0 {
+            let _ = SetWindowRgn(hwnd, None, false);
+        }
+    }
+}
+
+/// True when a resize, restore, DPI, or theme message requires verifying the HWND has no stale
+/// OS clipping region before the next present.
+#[inline]
+const fn message_may_attach_region(msg: u32, size_wparam: usize) -> bool {
+    matches!(
+        msg,
+        WM_DPICHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED
+    ) || (msg == WM_SIZE && size_wparam == SIZE_RESTORED_CODE)
 }
 
 /// Unions and clamps dirty pixel rectangles into a Win32 `RECT` for `UpdateLayeredWindowIndirect`.
@@ -494,6 +519,9 @@ struct HostState<H: CalcHostHandler> {
     anim_clock: AnimClock,
     /// True while this host itself is updating window position/size.
     updating_window: bool,
+    /// Set by window messages where Windows (`uxtheme`) may attach a `WS_CAPTION` clipping `HRGN`,
+    /// drained outside `calc_wnd_proc` to avoid re-entrant `&mut HostState` aliasing.
+    needs_region_clear: bool,
 }
 
 impl<H: CalcHostHandler> HostState<H> {
@@ -572,6 +600,12 @@ impl<H: CalcHostHandler> HostState<H> {
         let recreated = self.ensure_dib(new_w, new_h);
         let full = force_full || resized || recreated || self.full_redraw;
         self.full_redraw = false;
+        if resized || self.needs_region_clear {
+            self.updating_window = true;
+            clear_window_region(self.hwnd);
+            self.updating_window = false;
+            self.needs_region_clear = false;
+        }
 
         let margin = shadow_margin_px(scale);
         let dirty = if full {
@@ -641,6 +675,7 @@ impl<H: CalcHostHandler> HostState<H> {
                     size.cy,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                clear_window_region(self.hwnd);
                 let retry = UPDATELAYEREDWINDOWINFO {
                     prcDirty: std::ptr::null(),
                     ..info
@@ -711,6 +746,7 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
     }
+    clear_window_region(hwnd);
 
     let now = Instant::now();
     let mut state = Box::new(HostState {
@@ -730,6 +766,7 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         anchor_right_px: None,
         anim_clock: AnimClock::default(),
         updating_window: false,
+        needs_region_clear: true,
     });
     let state_ptr = (&mut *state) as *mut HostState<H>;
     // SAFETY: `state` outlives the message loop and is cleared in `WM_DESTROY`/cleanup.
@@ -779,6 +816,8 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
+    clear_window_region(hwnd);
+    state.needs_region_clear = false;
 
     // High-resolution waitable timer used only while animating or waiting for idle trim.
     // Zero extra threads in the process!
@@ -826,6 +865,9 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         }
         if state.needs_present && !state.idle.minimized {
             state.present(false);
+        } else if state.needs_region_clear && !state.idle.minimized {
+            clear_window_region(hwnd);
+            state.needs_region_clear = false;
         }
         let now = Instant::now();
         if state.idle.should_startup_trim(now) {
@@ -1078,6 +1120,9 @@ unsafe extern "system" fn calc_wnd_proc<H: CalcHostHandler + 'static>(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SIZE => {
+            if message_may_attach_region(msg, wparam.0) {
+                state.needs_region_clear = true;
+            }
             match wparam.0 {
                 SIZE_MINIMIZED_CODE => {
                     state.idle.minimized = true;
@@ -1124,6 +1169,7 @@ unsafe extern "system" fn calc_wnd_proc<H: CalcHostHandler + 'static>(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            state.needs_region_clear = true;
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             if new_dpi >= 48 {
                 let new_scale = new_dpi as f32 / 96.0;
@@ -1150,8 +1196,11 @@ unsafe extern "system" fn calc_wnd_proc<H: CalcHostHandler + 'static>(
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
-            state.with_handler(|h, ctx| h.on_settings_changed(ctx));
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            state.needs_region_clear = true;
+            if msg != WM_THEMECHANGED {
+                state.with_handler(|h, ctx| h.on_settings_changed(ctx));
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1272,5 +1321,16 @@ mod tests {
         assert!(clock.is_due(t0 + Duration::from_millis(8)));
         clock.clear();
         assert_eq!(clock.remaining(t0 + Duration::from_millis(20)), None);
+    }
+
+    #[test]
+    fn region_clear_triggers_on_any_frame_style_or_restore_event() {
+        assert!(message_may_attach_region(WM_DPICHANGED, 0));
+        assert!(message_may_attach_region(WM_SETTINGCHANGE, 0));
+        assert!(message_may_attach_region(WM_SYSCOLORCHANGE, 0));
+        assert!(message_may_attach_region(WM_THEMECHANGED, 0));
+        assert!(message_may_attach_region(WM_SIZE, SIZE_RESTORED_CODE));
+        assert!(!message_may_attach_region(WM_SIZE, SIZE_MINIMIZED_CODE));
+        assert!(!message_may_attach_region(WM_MOUSEMOVE, 0));
     }
 }
