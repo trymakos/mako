@@ -17,7 +17,6 @@
 //! - `language.rs`: the language Sonari speaks.
 //! - `menus.rs`: the glass menus and what they do.
 //! - `input.rs`: mouse, keyboard and the window's events.
-//! - `devices.rs`: which microphone and which camera the pages get.
 //! - `picture.rs`: a picture looked up with Google Lens, or put on the desktop.
 //! - `web.rs` and `image.rs`: the pages, on the WebView2 runtime Windows keeps up to date.
 
@@ -31,14 +30,11 @@ mod app_notices;
 mod app_prefs;
 mod app_sheet;
 mod autofill;
-mod breaks;
 mod block_lists;
 mod carry;
-mod choosing;
 mod cloak;
 mod cursor;
 mod desk;
-mod devices;
 pub(crate) mod dialog;
 mod dialogs;
 mod engine_wait;
@@ -109,7 +105,6 @@ mod prefs;
 mod prefs_form;
 mod prefs_list;
 mod prefs_lists;
-mod prefs_login;
 #[cfg(test)]
 mod prefs_page_tests;
 mod prefs_place;
@@ -126,7 +121,6 @@ mod profile_sheet;
 mod profile_work;
 mod privacy_panel;
 mod private_face;
-mod password_work;
 mod private_lock;
 mod private_page;
 mod privacy_sheet;
@@ -135,10 +129,8 @@ mod put_away;
 pub(crate) mod reader_marks;
 mod reader_ui;
 mod voice;
-mod warnings;
 mod responsive;
 mod scene;
-mod settle;
 mod sheets;
 mod shortcuts;
 mod site_data;
@@ -228,7 +220,6 @@ use crate::pointer_rest::PointerRest;
 use crate::settings::dock_config_path;
 use crate::system_ui_language;
 
-use self::breaks::Return;
 use self::layout::{Hit, Layout, LayoutInput};
 use self::menus::{Action, PendingMenu};
 use self::pages::{
@@ -258,9 +249,6 @@ const MIN_SIZE: (i32, i32) = (560, 380);
 /// The least of an app's: a player or a chat is well in a corner.
 const APP_MIN: (i32, i32) = (360, 260);
 const PRESENT_ATTEMPTS: u8 = 3;
-/// How often another window is asked for in place of one that was lost, and how long between.
-const WINDOW_ATTEMPTS: u8 = 10;
-const WINDOW_AGAIN: Duration = Duration::from_millis(200);
 /// Characters the address field takes.
 const ADDRESS_MOST: usize = 8192;
 /// The argument that makes a window private.
@@ -1079,9 +1067,6 @@ struct SonariApp {
     aloft: Option<aloft::Aloft>,
     pending_menu: Option<PendingMenu>,
     chosen: Rc<Cell<Option<Option<Action>>>>,
-    /// The microphones and cameras found while a menu was open, whose lines may be of those there
-    /// were before: they wait for it.
-    devices_late: Option<devices::Devices>,
     /// Whether the window is left, or gave the front to its menu.
     front: put_away::Front,
     notice: Option<(&'static str, Instant)>,
@@ -1122,8 +1107,6 @@ struct SonariApp {
     /// The tab that was in front when one last came there, and when old ones were last looked for.
     looked_at: Option<u64>,
     lock: private_lock::Lock,
-    /// What Windows said about saved passwords, in the settings.
-    secrets: password_work::Secrets,
     /// The Top Hit that rests, to be loaded before it is chosen, and since when.
     top_rests: Option<(String, Instant)>,
     old_looked: Option<Instant>,
@@ -1195,9 +1178,6 @@ struct SonariApp {
     asked: HashMap<u64, Vec<shell_core::sonari::settings::PermissionKind>>,
     /// What each page was told this time, when it is not remembered (a private window).
     told: HashMap<u64, Vec<(shell_core::sonari::settings::PermissionKind, shell_core::sonari::settings::Permission)>>,
-    /// What a page of a private window was told of a camera or a microphone, by the place that asked:
-    /// it is not asked again until the page changes.
-    given: HashMap<u64, Vec<(String, shell_core::sonari::settings::PermissionKind, dialog::Answer)>>,
     /// Find on Page: its search, where its parts are, and the layer it is drawn in.
     find: Option<find::FindBar>,
     find_geom: Option<find::Geom>,
@@ -1218,8 +1198,6 @@ struct SonariApp {
     cover: whole_page::Cover,
     /// The keyboard is in the search field.
     find_focused: bool,
-    /// The button is down on what is written in a field.
-    hand: choosing::Hand,
     responsive: responsive::Responsive,
     /// When the reload arrow began its turn.
     reload_spun: Option<Instant>,
@@ -1246,8 +1224,6 @@ struct SonariApp {
     ahead: Option<crate::glass_menu::ThreadPriorityGuard>,
     /// The tabs whose page failed to load, and why, until another page comes there.
     errors: HashMap<u64, errors::Failed>,
-    /// The tabs whose page broke of late.
-    page_breaks: HashMap<u64, breaks::Breaks>,
     /// The tabs that show a copy of an article in the place of its page.
     copies_shown: HashMap<u64, offline::Shown>,
     /// The Reading List or what is kept of it changed: the copies follow.
@@ -1281,8 +1257,6 @@ struct SonariApp {
     backdrops: start_backdrop::Maker,
     /// The one asked for and not there yet.
     start_wanted: Option<start_backdrop::BackdropKey>,
-    /// The last one made, for a page of about the size, while it stands in for that one.
-    start_near: Option<(start_backdrop::BackdropKey, start_backdrop::Backdrop)>,
     /// What the widgets show besides the page's own data, and whether some of it changed.
     live: widgets::live::Live,
     widgets_due: bool,
@@ -1451,8 +1425,6 @@ impl SonariApp {
                 self.set_failed(id, Some(errors::Failed::of(&url, Some(why))));
                 self.web.clear_failed(id);
             }
-            // Its page says it (`Note::Stands`); what stands there meanwhile stays.
-            errors::Ended::Unsaid => self.web.clear_failed(id),
             errors::Ended::AsItWas => {}
         }
     }
@@ -1734,55 +1706,16 @@ impl SonariApp {
     }
 
     /// The engine's own process ended: a new one starts, the tab in front loads in it, and the
-    /// others when they are looked at. One that ends again and again takes no page with it any more:
-    /// the one in front says so, until it is asked for.
+    /// others when they are looked at.
     fn engine_lost(&mut self) {
-        let web = self.surface() == Surface::Web;
         self.reader.engine_lost();
         self.translation.engine_lost();
         self.tips.lose_engine();
-        let comes = self.web.engine_lost();
+        self.web.engine_lost();
         self.files_lost();
         self.all_asleep();
-        match comes {
-            Return::Same if web => self.say(self.strings().page_crashed),
-            Return::Plain => {
-                crate::trouble::left_the_card();
-                if web {
-                    self.say(self.strings().pages_plain);
-                }
-            }
-            Return::Empty => {
-                crate::trouble::left_alone(true);
-                for id in [self.tabs.active_id(), self.beside_tab()].into_iter().flatten() {
-                    self.leave_broken(id);
-                }
-            }
-            Return::Same => {}
-        }
         self.sync_front();
         self.damage.mark(Damage::Full);
-    }
-
-    /// The page of tab `id` ended by itself: it is loaded again, once.
-    fn page_broke(&mut self, id: u64) {
-        let now = Instant::now();
-        self.page_breaks.retain(|_, breaks| breaks.is_recent(now));
-        if self.page_breaks.entry(id).or_default().count(now) > 1 {
-            crate::trouble::left_alone(false);
-            return self.leave_broken(id);
-        }
-        self.reload_tab(id);
-        if self.tabs.active_id() == Some(id) {
-            self.say(self.strings().page_crashed);
-        }
-    }
-
-    /// The page of tab `id`, which breaks each time it comes, does not come by itself any more.
-    fn leave_broken(&mut self, id: u64) {
-        if let Some(url) = self.engine_url(id) {
-            self.set_failed(id, Some(errors::Failed::of(&url, Some(errors::PageError::Broke))));
-        }
     }
 
     /// The swell of the drops follows the pointer while it is over the island (`None`: it left).
@@ -4046,7 +3979,6 @@ impl SonariApp {
             Action::SiteSettings => self.toggle_site_panel(window),
             Action::PrivacyReport => self.open_report(window),
             Action::SitePermission(kind, value) => self.permit_site(window, kind, value),
-            Action::Device(kind, n) => self.take_device(window, kind, n),
             Action::Settings => self.open_settings_at(window, None),
             Action::Extension(action) => self.extension_act(window, action),
             Action::ToggleSidebar => self.turn_sidebar(window, None),
@@ -4160,7 +4092,6 @@ impl SonariApp {
         self.sleep_idle_tabs();
         self.close_old_tabs(window);
         self.lock_answered(window);
-        self.secret_answered(window);
         self.preload_top();
         self.keep_articles();
         self.waited_enough(window);
@@ -4218,22 +4149,12 @@ impl SonariApp {
                         self.mark_chrome();
                     }
                 }
-                Note::Awaits { id } => {
-                    if let Some(tab) = self.tabs.get_mut(id) {
-                        tab.loading = true;
-                    }
-                    if Some(id) == front {
-                        self.progress.start();
-                        self.mark_chrome();
-                    }
-                }
                 Note::Starting { id } => {
                     self.drop_sheets(id);
                     self.forms_page_changed(id);
                     self.identity_tab_closed(id);
                     self.asked.remove(&id);
                     self.told.remove(&id);
-                    self.given.remove(&id);
                     if self.site_panel.as_ref().is_some_and(|p| p.tab == id) {
                         self.close_site_panel();
                     }
@@ -4326,7 +4247,6 @@ impl SonariApp {
                     self.mark_chrome();
                 }
                 Note::Title { id, title } => {
-                    let title = self.title_said(id, title);
                     if Some(id) == front {
                         self.title_counts(window, &title);
                     }
@@ -4505,18 +4425,11 @@ impl SonariApp {
                 Note::Ask(ask) if self.retries.contains_key(&ask.tab) => self.web.answer(ask.request, dialog::Answer::Cancel),
                 Note::Ask(ask) => self.ask(window, ask),
                 Note::Extensions(list) => self.extensions_listed(list),
-                Note::Devices(there) => self.devices_found(there),
-                Note::Stands { id, what } => {
-                    let before = self.surface();
-                    self.failure_told(id, what);
-                    self.keyboard_after(window, before);
-                }
+                Note::Warns { id } => self.set_failed(id, None),
                 Note::Began { id, failed } => {
                     let url = self.engine_url(id).filter(|_| failed);
                     let failed = url.map(|url| errors::Failed::coming(&url, self.errors.get(&id)));
-                    let before = self.surface();
                     self.set_failed(id, failed);
-                    self.keyboard_after(window, before);
                     self.privacy_page_began(id);
                     self.reader_page_began(id);
                     self.translation_page_began(id);
@@ -4571,9 +4484,10 @@ impl SonariApp {
                     } else if self.retries.contains_key(&id) {
                         self.retry_failed(window, id, shell_core::sonari::downloads::Stopped::Unknown);
                     } else {
-                        let before = self.surface();
-                        self.page_broke(id);
-                        self.keyboard_after(window, before);
+                        self.reload_tab(id);
+                    }
+                    if Some(id) == front {
+                        self.say(self.strings().page_crashed);
                     }
                 }
                 Note::DownloadStarted { key, page, url, path, total } => self.download_started(window, key, page, &url, &path, total),
@@ -4647,7 +4561,6 @@ impl SonariApp {
             || self.reload_spun.is_some()
             || self.star_at.is_some()
             || self.drag_scroll().is_some()
-            || self.hand.pulls()
             || self.spinning()
             || self.chrome_anim.is_animating()
             || self.progress.shown
@@ -4671,7 +4584,6 @@ impl SonariApp {
             || self.privacy.moving()
             || self.welcome.moving()
             || self.private_page.moving()
-            || self.failure_moving()
             || self.editing.as_ref().is_some_and(widgets::editing::Editing::moving)
     }
 
@@ -4679,9 +4591,6 @@ impl SonariApp {
         let dt = self
             .last_tick
             .map_or(1.0 / 120.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
-        if let Some(last) = self.last_tick {
-            crate::trouble::moved(now.duration_since(last));
-        }
         self.last_tick = Some(now);
         if self.prefs_nav.moving() {
             self.step_prefs(dt);
@@ -4706,7 +4615,6 @@ impl SonariApp {
             }
         }
         self.step_half();
-        self.step_choosing(dt);
         self.step_glide(dt);
         self.step_bar(dt);
         self.step_extension_buttons(dt);
@@ -4720,7 +4628,6 @@ impl SonariApp {
             self.private_page.step(dt);
             self.damage.mark(Damage::Widgets);
         }
-        self.step_failure(dt);
         if self.pill.moving() {
             self.pill.step(dt);
             self.list_dirty = true;
@@ -5155,7 +5062,8 @@ impl SonariApp {
         let favorites = (surface == Surface::Favorites).then(|| self.favorites_page_geom());
         let error = self.front_error().cloned().map(|failed| {
             let t = self.strings();
-            errors::geometry(&mut self.scene.text, t, &failed, self.layout.page, self.scale)
+            // While why is not known there is nothing to say.
+            failed.why.map(|why| errors::geometry(&mut self.scene.text, t, why, &failed.what, self.layout.page, self.scale)).unwrap_or_default()
         });
         Surfaces {
             error,
@@ -5186,7 +5094,9 @@ impl SonariApp {
         };
         let drag_torn = self.torn_off();
         let len = self.width.max(1) as usize * self.height.max(1) as usize;
-        resize_picture(&mut self.frame, len);
+        if self.frame.len() != len {
+            self.frame.resize(len, 0);
+        }
         let palette = self.palette();
         let dark = self.dark();
         let s = self.scale;
@@ -5250,17 +5160,6 @@ impl SonariApp {
         });
         let (face, tone, side_tone) = (self.face(dark), self.page_tone(dark), self.side_tone(dark));
         let app_title = self.app_title();
-        let doubted = self.tabs.active().is_some_and(|tab| self.is_doubted(&tab.url));
-        let failure = {
-            let press = |hit: Option<PageHit>| hit.and_then(|hit| if let PageHit::Failure(press) = hit { Some(press) } else { None });
-            let front = self.front_error();
-            errors::Look {
-                hovered: press(self.page_hover),
-                pressed: press(self.page_pressed),
-                ring: front.and_then(|failed| failed.ring),
-                more: front.map_or(0.0, |failed| failed.more.value),
-            }
-        };
         let beside = self.beside_tab().map(|id| (id, self.surface_of(id) == Surface::Web, self.beside_name(id)));
         let mut root = Canvas::new(&mut self.frame, self.width as usize, self.height as usize);
         let mut canvas = root.with_clip(ClipRect {
@@ -5343,10 +5242,10 @@ impl SonariApp {
                     errors::draw(
                         &mut canvas,
                         &mut self.scene.text,
-                        &mut self.scene.large,
+                        strings,
                         geom,
                         page,
-                        failure,
+                        self.page_hover == Some(PageHit::Retry),
                         &palette,
                         self.appearance.glass,
                         s,
@@ -5562,7 +5461,6 @@ impl SonariApp {
             show_icons: self.prefs.settings.website_icons_in_tabs,
             always_titles: self.prefs.settings.always_show_titles,
             full_address: self.prefs.settings.show_full_address,
-            doubted,
             add_extension,
             site_panel_open: self.site_panel.is_some(),
             permits,
@@ -5689,7 +5587,6 @@ impl SonariApp {
         if self.layout.cut.is_some() != self.pair_shown().is_some() {
             self.relayout();
         }
-        let began = Instant::now();
         let damage = std::mem::take(&mut self.damage);
         self.start_due |= damage == Damage::Full;
         let (w, h) = (self.width as i32, self.height as i32);
@@ -5734,22 +5631,16 @@ impl SonariApp {
         // The glass of a page that is shown is kept ready for its widgets to move.
         let shown = self.start_backdrop.as_ref().filter(|_| self.surface() == Surface::Start);
         self.backdrops.set_shown(shown.map(|(key, _)| &key.cover));
-        window.set_glass_width(self.layout.seen_through());
         match window.present_rects(self.width, self.height, &self.frame, &rects) {
             Ok(()) => {
-                crate::trouble::drew(began.elapsed());
                 self.present_failures = 0;
                 self.frames_drawn = self.frames_drawn.saturating_add(1);
             }
             Err(_) => {
                 self.damage = Damage::Full;
                 self.present_failures = self.present_failures.saturating_add(1);
-                // Drawn without the glass there is nothing simpler left to turn to: the window stays, and
-                // goes on trying, as whatever it lacks (memory) comes back.
-                if self.present_failures >= PRESENT_ATTEMPTS && window.has_glass_backdrop() {
+                if self.present_failures >= PRESENT_ATTEMPTS {
                     window.request_close();
-                } else {
-                    window.paint_soon();
                 }
             }
         }
@@ -5764,17 +5655,6 @@ impl SonariApp {
             window.wake_handle().wake();
         }
     }
-}
-
-/// `pixels` has `len` from now on. What a much larger window needed is given back.
-fn resize_picture(pixels: &mut Vec<u32>, len: usize) {
-    if pixels.len() == len {
-        return;
-    }
-    if pixels.capacity() > len.saturating_mul(2) {
-        *pixels = Vec::new();
-    }
-    pixels.resize(len, 0);
 }
 
 /// The whole pixels of `r` in a window of `w` by `h`.
@@ -5832,6 +5712,11 @@ fn pins_after(kept: &[String], known: &[String], now: &[String]) -> Vec<String> 
         }
     }
     pins
+}
+
+/// Whether a new window brings its profile's pinned tabs with it.
+fn opens_with_pins(private: bool, settings: bool, app: bool, moved: bool, popup: bool) -> bool {
+    !(private || settings || app || moved || popup)
 }
 
 /// The layer of `rank` over the pages of `window`; the settings' window, which has none, does without.
@@ -5932,8 +5817,12 @@ fn open_window(
         ((!private).then_some(profile.as_str()), site.as_ref().map(|(app, _)| app)),
         &autofill::engine_settings(&prefs.settings, forms_layer.is_some() || own, appearance.interface),
     );
-    // A tab that leaves its window for a new one goes alone.
-    let pinned = if private || own || site.is_some() || !tabs.is_empty() { Vec::new() } else { prefs.pins(&profile).to_vec() };
+    // A tab that leaves its window for a new one, or a popup a page opened, goes alone.
+    let pinned = if opens_with_pins(private, own, site.is_some(), !tabs.is_empty(), popup.is_some()) {
+        prefs.pins(&profile).to_vec()
+    } else {
+        Vec::new()
+    };
     // The last session is told by the windows that were left ([`left`]), not by the settings.
     prefs.session.clear();
     prefs.session_stacks.clear();
@@ -6066,7 +5955,6 @@ fn open_window(
         drag: None,
         pending_menu: None,
         chosen: Rc::new(Cell::new(None)),
-        devices_late: None,
         front: put_away::Front::default(),
         notice: None,
         favorite_widths: Vec::new(),
@@ -6082,7 +5970,6 @@ fn open_window(
         site_geom: None,
         asked: HashMap::new(),
         told: HashMap::new(),
-        given: HashMap::new(),
         find: None,
         find_geom: None,
         find_layer: layer_of(&mut window, shared, Rank::Find, own),
@@ -6099,7 +5986,6 @@ fn open_window(
         copied: dialogs::Reply::default(),
         cover: None,
         find_focused: false,
-        hand: choosing::Hand::default(),
         responsive: responsive::Responsive::default(),
         top_layer: GlassLayer::new(&mut window, shared, Rank::Top),
         picks: profile_picks::Picks::default(),
@@ -6123,7 +6009,6 @@ fn open_window(
             sonari: shared.updates.version(),
             engine: web::engine_version(),
             update: update.stage,
-            loose: settle::is_loose(),
             ..prefs::About::default()
         },
         update_seen,
@@ -6132,7 +6017,6 @@ fn open_window(
         rest: work::Rest::default(),
         looked_at: None,
         lock: private_lock::Lock::default(),
-        secrets: password_work::Secrets::default(),
         top_rests: None,
         old_looked: None,
         drop_list: Vec::new(),
@@ -6176,7 +6060,6 @@ fn open_window(
         hold: None,
         ahead: None,
         errors: HashMap::new(),
-        page_breaks: HashMap::new(),
         copies_shown: HashMap::new(),
         articles_due: true,
         page_menu: None,
@@ -6193,7 +6076,6 @@ fn open_window(
         start_backdrop: None,
         backdrops: start_backdrop::Maker::new(wallpaper.clone(), window.wake_handle()),
         start_wanted: None,
-        start_near: None,
         live: widgets::live::Live::new(window.wake_handle()),
         widgets_due: false,
         pages_dirty: false,
@@ -6319,10 +6201,7 @@ fn open_window(
     }
     app.web.extensions(web::ExtensionOp::List);
     app.about.listing = true;
-    if greets && app.offers_to_settle() {
-        // The rest is told once that is answered.
-        app.ask_to_settle(&mut window);
-    } else if greets && !app.settings().welcomed {
+    if greets && !app.private && !app.settings().welcomed {
         app.open_welcome(&mut window, welcome_ui::Greet::New);
     }
     Ok((window, app))
@@ -6395,23 +6274,10 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
     // None of them in full screen.
     app.full_screen = None;
     let rect = window.placed_rect().unwrap_or_else(|| window.window_rect());
-    // Its tabs are kept, should there be no other window for them.
-    app.persist(&window);
     app.take_off();
     drop(window);
     let least = if app.is_settings() { PREFS_MIN } else if app.is_app() { APP_MIN } else { MIN_SIZE };
-    let config = window_config(rect, app.host_dark, false, window_title(app.lang, app.private), app.is_settings(), least);
-    // What Windows lacks to make one now it may have in a moment.
-    let mut asked = 1;
-    let mut window = loop {
-        match MakoAppWindow::create(&config) {
-            Err(_) if asked < WINDOW_ATTEMPTS => {
-                asked += 1;
-                std::thread::sleep(WINDOW_AGAIN);
-            }
-            made => break made?,
-        }
-    };
+    let mut window = MakoAppWindow::create(&window_config(rect, app.host_dark, false, window_title(app.lang, app.private), app.is_settings(), least))?;
     app.put_on(&window);
     if !app.is_settings() {
         app._alive = wake_each_minute(window.wake_handle());
@@ -6482,17 +6348,6 @@ mod drag_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_window_made_small_gives_back_what_a_large_one_needed() {
-        let mut pixels = vec![7u32; 4_000];
-        resize_picture(&mut pixels, 3_000);
-        assert_eq!((pixels.len(), pixels.capacity()), (3_000, 4_000), "a little smaller, it is kept");
-        resize_picture(&mut pixels, 500);
-        assert!(pixels.len() == 500 && pixels.capacity() < 1_000);
-        resize_picture(&mut pixels, 600);
-        assert_eq!(pixels.len(), 600);
-    }
 
     #[test]
     fn a_file_another_program_holds_is_never_written_over() {
@@ -6595,6 +6450,16 @@ mod tests {
         assert_eq!(pins_after(&list("a b"), &[], &list("a")), list("a b"));
         // What it no longer has goes, and only that.
         assert_eq!(pins_after(&list("a b c"), &list("a b"), &list("b")), list("b c"));
+    }
+
+    #[test]
+    fn a_popup_window_opens_without_pinned_tabs() {
+        assert!(opens_with_pins(false, false, false, false, false));
+        assert!(!opens_with_pins(true, false, false, false, false));
+        assert!(!opens_with_pins(false, true, false, false, false));
+        assert!(!opens_with_pins(false, false, true, false, false));
+        assert!(!opens_with_pins(false, false, false, true, false));
+        assert!(!opens_with_pins(false, false, false, false, true));
     }
 
     #[test]
