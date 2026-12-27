@@ -9,6 +9,7 @@ pub(crate) mod scene;
 mod snapshots;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,11 +37,16 @@ use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_menus::Actions;
 use crate::app_window::{current_modifiers, vk, windows_apps_use_dark_theme};
+use crate::dcomp::DCompContext;
+use crate::dock_capture::CaptureSource;
 use crate::dpi::{all_monitors_metrics, monitor_metrics_at, pointer_monitor_metrics, system_ui_language};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_fs::local_utc_offset_secs;
 use crate::finder_ipc::CalculatorIpcServer;
-use crate::glass_menu::GlassBackdropContext;
+use crate::finder_window::{
+    MenuCapture, refresh_menu_capture_wallpaper, start_menu_capture, wait_for_menu_capture,
+};
+use crate::glass_menu::{AnchorPlacement, GlassBackdropContext};
 use crate::glass_panels::{show_confirm_dialog_styled, show_info_card_dialog};
 use crate::settings::{default_dock_config_path, dock_config_path};
 
@@ -236,6 +242,10 @@ pub(crate) struct CalculatorApp {
     rates_rx: Receiver<CachedRates>,
     rates_loaded: bool,
     rates_inflight: bool,
+    /// Lazily created on the first menu/dialog open so startup stays zero-D3D11.
+    dcomp_ctx: Option<Arc<DCompContext>>,
+    /// On-demand desktop visual capture (`rests_unused = true`, 0% GPU at idle).
+    menu_capture: Option<MenuCapture>,
 }
 
 impl CalculatorApp {
@@ -379,6 +389,8 @@ impl CalculatorApp {
             rates_rx,
             rates_loaded: false,
             rates_inflight: false,
+            dcomp_ctx: None,
+            menu_capture: None,
         };
         if app.prefs.history_open {
             app.ensure_history_loaded();
@@ -393,6 +405,19 @@ impl CalculatorApp {
 
     fn dock_theme(&self) -> DockTheme {
         DockTheme::from_appearance(self.appearance, self.os_dark)
+    }
+
+    /// Lazily initializes the shared GPU composition context and on-demand desktop capture used
+    /// by Mako's Liquid Glass popup menus and dialogs (`CaptureSource::for_menus` rests at 0% GPU).
+    fn ensure_menu_glass(&mut self) -> (Option<Arc<DCompContext>>, Option<CaptureSource>) {
+        if self.dcomp_ctx.is_none() {
+            self.dcomp_ctx = DCompContext::new().map(Arc::new);
+        }
+        if self.menu_capture.is_none() {
+            self.menu_capture = self.dcomp_ctx.as_deref().map(start_menu_capture);
+        }
+        let capture = self.menu_capture.as_ref().and_then(wait_for_menu_capture);
+        (self.dcomp_ctx.clone(), capture)
     }
 
     fn ensure_history_loaded(&mut self) {
@@ -947,6 +972,9 @@ impl CalculatorApp {
                     self.buttons.set_reduced_motion(reduced);
                     self.sidebar_physics.set_reduced_motion(reduced);
                     self.scene.release_glass();
+                    if let Some(capture) = &self.menu_capture {
+                        refresh_menu_capture_wallpaper(capture);
+                    }
                     self.recompute_layout();
                     ctx.request_full_redraw();
                 }
@@ -967,6 +995,12 @@ impl CalculatorApp {
         let theme = self.dock_theme();
         let t = calculator_strings_in(self.lang);
         let palette = CalcPalette::from_tokens(&self.tokens());
+        let (dcomp_ctx, capture) = if matches!(action.kind, PendingModalKind::ExportHistory) {
+            (None, None)
+        } else {
+            self.ensure_menu_glass()
+        };
+        let backdrop = calc_menu_backdrop(dcomp_ctx.as_deref(), capture.as_ref());
         self.modal_open = true;
         ctx.request_full_redraw();
 
@@ -982,7 +1016,15 @@ impl CalculatorApp {
                     self.prefs.convert_enabled,
                     self.engine.rpn_enabled,
                 );
-                match open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
+                match open_calc_menu(
+                    anchor,
+                    mon,
+                    AnchorPlacement::Below,
+                    &theme,
+                    self.scale,
+                    &entries,
+                    backdrop,
+                ) {
                     Some(CMD_MODE_BASIC) => self.set_mode(CalcMode::Basic, ctx),
                     Some(CMD_MODE_SCIENTIFIC) => self.set_mode(CalcMode::Scientific, ctx),
                     Some(CMD_MODE_PROGRAMMER) => self.set_mode(CalcMode::Programmer, ctx),
@@ -999,7 +1041,15 @@ impl CalculatorApp {
                         self.window_rect.y + cl.category_btn.bottom().round() as i32 + 4,
                     );
                     let entries = convert_category_entries(self.lang, self.engine.convert.category);
-                    match open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
+                    match open_calc_menu(
+                        anchor,
+                        mon,
+                        AnchorPlacement::Below,
+                        &theme,
+                        self.scale,
+                        &entries,
+                        backdrop,
+                    ) {
                         Some(CMD_CONV_REFRESH) => self.ensure_currency_rates(true, ctx.wake),
                         Some(id) if (CMD_CONV_CAT_BASE..CMD_CONV_CAT_BASE + 15).contains(&id) => {
                             let cat = UnitCategory::from_index((id - CMD_CONV_CAT_BASE) as u8);
@@ -1027,8 +1077,15 @@ impl CalculatorApp {
                         self.window_rect.y + btn.bottom().round() as i32 + 4,
                     );
                     let entries = convert_unit_entries(self.engine.convert.category, active_idx);
-                    if let Some(id) = open_calc_menu(anchor, mon, &theme, self.scale, &entries)
-                        && id >= CMD_CONV_UNIT_BASE
+                    if let Some(id) = open_calc_menu(
+                        anchor,
+                        mon,
+                        AnchorPlacement::Below,
+                        &theme,
+                        self.scale,
+                        &entries,
+                        backdrop,
+                    ) && id >= CMD_CONV_UNIT_BASE
                     {
                         let idx = (id - CMD_CONV_UNIT_BASE) as usize;
                         if is_from {
@@ -1049,7 +1106,15 @@ impl CalculatorApp {
                     self.window_rect.y + rect.bottom().round() as i32 + 4,
                 );
                 let entries = overflow_menu_entries(self.lang, !self.engine.history.is_empty());
-                match open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
+                match open_calc_menu(
+                    anchor,
+                    mon,
+                    AnchorPlacement::Below,
+                    &theme,
+                    self.scale,
+                    &entries,
+                    backdrop,
+                ) {
                     Some(CMD_OVERFLOW_HISTORY) => self.set_history_open(!self.prefs.history_open, ctx),
                     Some(CMD_OVERFLOW_CLEAR_ALL) if !self.engine.history.is_empty() => {
                         self.pending_modal = Some(PendingAction {
@@ -1061,7 +1126,15 @@ impl CalculatorApp {
             }
             PendingModalKind::HistoryMenu { id, anchor } => {
                 let entries = history_context_entries(self.lang);
-                match open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
+                match open_calc_menu(
+                    anchor,
+                    mon,
+                    AnchorPlacement::Cursor,
+                    &theme,
+                    self.scale,
+                    &entries,
+                    backdrop,
+                ) {
                     Some(CMD_HIST_COPY_EXPR) => {
                         if let Some(entry) = self.engine.history.get(id) {
                             SystemClipboard.set_text(&entry.expr_plain);
@@ -1098,7 +1171,7 @@ impl CalculatorApp {
                     t.delete_confirm,
                     t.cancel,
                     palette.alert_accent,
-                    GlassBackdropContext::default(),
+                    backdrop,
                 );
                 if confirmed && self.engine.history.remove(id) {
                     self.selected_history = self.engine.history.entries().first().map(|e| e.id);
@@ -1116,7 +1189,7 @@ impl CalculatorApp {
                     t.delete_confirm,
                     t.cancel,
                     palette.alert_accent,
-                    GlassBackdropContext::default(),
+                    backdrop,
                 );
                 if confirmed {
                     self.engine.history.clear();
@@ -1153,7 +1226,7 @@ impl CalculatorApp {
                     t.shortcuts_title.to_string(),
                     shortcut_card_lines(self.lang),
                     self.lang,
-                    GlassBackdropContext::default(),
+                    backdrop,
                 );
             }
             PendingModalKind::ShowAbout => {
@@ -1164,7 +1237,7 @@ impl CalculatorApp {
                     t.about_calc.to_string(),
                     vec![(t.app_name.to_string(), env!("CARGO_PKG_VERSION").to_string())],
                     self.lang,
-                    GlassBackdropContext::default(),
+                    backdrop,
                 );
             }
         }
@@ -1844,6 +1917,9 @@ impl CalcHostHandler for CalculatorApp {
         self.buttons.set_reduced_motion(reduced);
         self.sidebar_physics.set_reduced_motion(reduced);
         self.scene.release_glass();
+        if let Some(capture) = &self.menu_capture {
+            refresh_menu_capture_wallpaper(capture);
+        }
         self.recompute_layout();
         ctx.request_full_redraw();
     }
@@ -2148,6 +2224,19 @@ impl CalcHostHandler for CalculatorApp {
     }
 }
 
+/// Builds the shared Dock-material backdrop context used by all Calculator glass menus and dialogs.
+fn calc_menu_backdrop<'a>(
+    dcomp_ctx: Option<&'a DCompContext>,
+    capture_source: Option<&'a CaptureSource>,
+) -> GlassBackdropContext<'a> {
+    GlassBackdropContext {
+        dcomp_ctx,
+        capture_source,
+        dock_material: true,
+        ..Default::default()
+    }
+}
+
 /// Launches the zero-D3D11 Mako Calculator window and runs until closed.
 pub fn run_calculator_app() -> Result<(), String> {
     let prefs_path = default_calculator_prefs_path();
@@ -2195,5 +2284,16 @@ mod tests {
         assert_eq!(VK_OEM_MINUS, 0xBD);
         assert_eq!(VK_NUMPAD0, 0x60);
         assert_eq!(VK_NUMPAD9, 0x69);
+    }
+
+    #[test]
+    fn calc_menu_backdrop_enables_dock_material() {
+        let backdrop = calc_menu_backdrop(None, None);
+        assert!(backdrop.dock_material);
+        assert!(!backdrop.liquid_droplet);
+        assert!(!backdrop.hands_back_foreground);
+        assert!(!backdrop.instant_open);
+        assert!(backdrop.dcomp_ctx.is_none());
+        assert!(backdrop.capture_source.is_none());
     }
 }

@@ -1,8 +1,8 @@
 //! Mako Calculator glass popup menus (*One menu, Mako's*).
 //!
-//! Every command list (Mode picker, History item context menu, Overflow menu) routes through
-//! [`show_glass_menu`] with [`GlassMenuEntry`] and [`GlassBackdropContext::default()`] so it
-//! shares the Dock's `tidal-glass` material with zero D3D11 overhead.
+//! Every command list (Mode picker, Converter pickers, History item context menu, Overflow menu)
+//! routes through [`show_glass_menu`] with [`GlassMenuEntry`] and the shared Dock
+//! [`GlassBackdropContext`] (`DCompContext`, `CaptureSource`, `dock_material: true`).
 
 use calc_core::CalcMode;
 use shell_core::app_menus::{AppMenu, AppMenuRow};
@@ -251,22 +251,24 @@ pub(crate) fn overflow_menu_entries(lang: Language, has_history: bool) -> Vec<Gl
     ]
 }
 
-/// Opens a CPU `tidal-glass` popup menu (`PanelPresenter::Layered`, zero D3D11).
+/// Opens a Mako Liquid Glass popup menu using the caller's Dock `tidal-glass` backdrop.
 pub(crate) fn open_calc_menu(
     anchor: (i32, i32),
     monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
     theme: &DockTheme,
     dpi_scale: f32,
     entries: &[GlassMenuEntry],
+    backdrop: GlassBackdropContext<'_>,
 ) -> Option<u32> {
     show_glass_menu(
         anchor,
         monitor_rect,
-        AnchorPlacement::Below,
+        placement,
         theme,
         dpi_scale,
         entries,
-        GlassBackdropContext::default(),
+        backdrop,
     )
 }
 
