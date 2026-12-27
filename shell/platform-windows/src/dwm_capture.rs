@@ -4281,13 +4281,23 @@ mod tests {
         assert_eq!(wait_for_center(&glass, reader, red, Duration::from_secs(3)), Some(red));
         pump(800);
 
-        // Every crop the frames take turns in.
+        // Every crop the frames take turns in. Alternate on each round (not `crops.len()`) and
+        // wait until each painted color actually lands in a frame, so a slow compositor can never
+        // leave the loop repainting the same color until timeout.
+        let blue = (0, 0, 255);
         let mut crops = Vec::<Arc<crate::dock_capture::SharedCrop>>::new();
         let asked = Instant::now();
+        let mut round = 0usize;
         while crops.len() < crate::dock_capture::CROP_SLOTS {
             assert!(asked.elapsed() < Duration::from_secs(5) * slower(), "{} crops", crops.len());
-            paint(if crops.len().is_multiple_of(2) { 0x00FF_0000 } else { 0x0000_00FF });
-            pump(60);
+            let (raw, rgb) = if round.is_multiple_of(2) {
+                (0x00FF_0000, blue)
+            } else {
+                (0x0000_00FF, red)
+            };
+            round += 1;
+            paint(raw);
+            assert_eq!(wait_for_center(&glass, reader, rgb, Duration::from_secs(3)), Some(rgb));
             glass.with_frame(false, |frame| {
                 if let Some(frame) = frame
                     && !crops.iter().any(|crop| Arc::ptr_eq(crop, &frame.crop))
