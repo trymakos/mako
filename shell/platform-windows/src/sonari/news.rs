@@ -20,36 +20,41 @@ use shell_core::{IconBitmap, Language, SonariStrings};
 use shell_ui::WebIcon;
 
 use super::glass::{SHADOW_PAD, panel_body, panel_shadow};
-use super::listen_bar;
 use super::menu_marks::{self, Weight};
 
 /// The version the page tells of. One that has nothing to tell leaves it as it is.
-pub(super) const OF: Version = Version { major: 1, minor: 0, patch: 6 };
+pub(super) const OF: Version = Version { major: 1, minor: 0, patch: 7 };
 
 /// What has a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Art {
-    Halves,
-    Hide,
-    Under,
-    Listen,
-    Cookies,
-    Whole,
+    Lighter,
+    Warnings,
+    Passwords,
+    Devices,
+    Select,
+    Scripts,
 }
 
 impl Art {
-    pub(super) const ALL: [Self; 6] = [Self::Halves, Self::Hide, Self::Under, Self::Listen, Self::Cookies, Self::Whole];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Lighter,
+        Self::Warnings,
+        Self::Passwords,
+        Self::Devices,
+        Self::Select,
+        Self::Scripts,
+    ];
 
     /// What it is called, and what there is to know of it.
     pub(super) fn words(self, t: &SonariStrings) -> (&'static str, &'static str) {
         match self {
-            Self::Halves => (t.news_halves, t.news_halves_text),
-            // As the menu has them, which is where they are.
-            Self::Hide => (t.hide_items.trim_end_matches([' ', '…']), t.news_hide_text),
-            Self::Under => (t.news_under, t.news_under_text),
-            Self::Listen => (t.listen, t.news_listen_text),
-            Self::Cookies => (t.news_cookies, t.news_cookies_text),
-            Self::Whole => (t.news_whole, t.news_whole_text),
+            Self::Lighter => (t.news_lighter, t.news_lighter_text),
+            Self::Warnings => (t.news_warnings, t.news_warnings_text),
+            Self::Passwords => (t.news_passwords, t.news_passwords_text),
+            Self::Devices => (t.news_devices, t.news_devices_text),
+            Self::Select => (t.news_select, t.news_select_text),
+            Self::Scripts => (t.news_scripts, t.news_scripts_text),
         }
     }
 
@@ -57,7 +62,7 @@ impl Art {
     /// larger or smaller.
     pub(super) const fn size(self) -> (f32, f32) {
         match self {
-            Self::Halves | Self::Listen => (624.0, 280.0),
+            Self::Lighter | Self::Devices => (624.0, 280.0),
             _ => (306.0, 176.0),
         }
     }
@@ -76,12 +81,12 @@ pub(super) const STILL: f32 = 1.9;
 /// The rest, each a line with a symbol before it.
 pub(super) fn rest(t: &SonariStrings) -> [(Sign, &'static str); 6] {
     [
-        (Sign::Mark(WebIcon::Sliders), t.news_keys),
-        (Sign::Symbol(cup::RECTANGLE_DOCK), t.news_taskbar),
-        (Sign::Symbol(cup::PLUS_SQUARE_ON_SQUARE), t.news_order),
-        (Sign::Symbol(cup::LIST_BULLET), t.news_short),
-        (Sign::Symbol(cup::PHOTO), t.news_once),
-        (Sign::Symbol(cup::MACWINDOW), t.news_press),
+        (Sign::Symbol(cup::ARROW_DOWN_CIRCLE), t.news_install),
+        (Sign::Symbol(cup::MACWINDOW), t.news_empty),
+        (Sign::Symbol(cup::ARROW_CLOCKWISE), t.news_crash),
+        (Sign::Symbol(cup::DOC_ON_CLIPBOARD), t.news_report),
+        (Sign::Symbol(cup::LIST_BULLET), t.news_lists),
+        (Sign::Mark(WebIcon::Sliders), t.news_files),
     ]
 }
 
@@ -104,52 +109,44 @@ impl Sign {
 /// A picture, or a piece of one that comes to its place by itself. Each has two pixels to a DIP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plate {
-    /// A window with one page, and with another beside it.
-    One,
-    Two,
-    /// A page, and the same with an advertisement over it.
-    Bare,
-    Ad,
-    /// The top of a page, and what is there once it scrolled.
-    Above,
-    Below,
-    /// A window over a wall, with room under its toolbar for the bar and in its sky for what is read.
-    Cape,
-    Oven,
-    Reef,
-    /// A window with the top of a page, and all of that page.
-    Seen,
-    Saved,
+    /// A narrower window, and the same window resized smoothly wider.
+    LightNarrow,
+    LightWide,
+    /// A real toolbar over sunlit sailboats, for the security warning card.
+    WarnBg,
+    /// A real toolbar over sunlit succulents, for the saved passwords card.
+    PassBg,
+    /// A window with a studio microphone over a warm backdrop, for mic & camera selection.
+    Studio,
+    /// A real toolbar over the Amalfi coast, for mouse text selection.
+    SelectBg,
+    /// A real window with Arabic and styled Unicode tabs over a Moroccan courtyard, plus the shaped card.
+    ScriptsBg,
+    ScriptsCard,
 }
 
 impl Plate {
-    const ALL: [Self; 11] = [
-        Self::One,
-        Self::Two,
-        Self::Bare,
-        Self::Ad,
-        Self::Above,
-        Self::Below,
-        Self::Cape,
-        Self::Oven,
-        Self::Reef,
-        Self::Seen,
-        Self::Saved,
+    const ALL: [Self; 8] = [
+        Self::LightNarrow,
+        Self::LightWide,
+        Self::WarnBg,
+        Self::PassBg,
+        Self::Studio,
+        Self::SelectBg,
+        Self::ScriptsBg,
+        Self::ScriptsCard,
     ];
 
     const fn bytes(self) -> &'static [u8] {
         match self {
-            Self::One => include_bytes!("news/split-one.jpg"),
-            Self::Two => include_bytes!("news/split-two.jpg"),
-            Self::Bare => include_bytes!("news/hide-bare.jpg"),
-            Self::Ad => include_bytes!("news/hide-ad.jpg"),
-            Self::Above => include_bytes!("news/under-above.jpg"),
-            Self::Below => include_bytes!("news/under-below.jpg"),
-            Self::Cape => include_bytes!("news/cape.jpg"),
-            Self::Oven => include_bytes!("news/cookies.jpg"),
-            Self::Reef => include_bytes!("news/reef.jpg"),
-            Self::Seen => include_bytes!("news/page-seen.jpg"),
-            Self::Saved => include_bytes!("news/page-saved.jpg"),
+            Self::LightNarrow => include_bytes!("news/lighter-narrow.jpg"),
+            Self::LightWide => include_bytes!("news/lighter-wide.jpg"),
+            Self::WarnBg => include_bytes!("news/warn-bg.jpg"),
+            Self::PassBg => include_bytes!("news/pass-bg.jpg"),
+            Self::Studio => include_bytes!("news/studio.jpg"),
+            Self::SelectBg => include_bytes!("news/select-bg.jpg"),
+            Self::ScriptsBg => include_bytes!("news/scripts-bg.jpg"),
+            Self::ScriptsCard => include_bytes!("news/scripts-card.jpg"),
         }
     }
 }
@@ -253,21 +250,21 @@ pub(super) fn draw(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, art: Art, stage
     // Under a picture that could not be read, a clear sky.
     canvas.fill_rect(stage, SKY);
     let whole = match art {
-        Art::Halves => Plate::One,
-        Art::Hide => Plate::Bare,
-        Art::Under => Plate::Above,
-        Art::Listen => Plate::Cape,
-        Art::Cookies => Plate::Oven,
-        Art::Whole => Plate::Reef,
+        Art::Lighter => Plate::LightNarrow,
+        Art::Warnings => Plate::WarnBg,
+        Art::Passwords => Plate::PassBg,
+        Art::Devices => Plate::Studio,
+        Art::Select => Plate::SelectBg,
+        Art::Scripts => Plate::ScriptsBg,
     };
     set.put(canvas, whole, set.all(art), 0.0, 1.0);
     match art {
-        Art::Halves => halves(canvas, &set, at),
-        Art::Hide => hide(canvas, pens, &set, at),
-        Art::Under => under(canvas, &set, at),
-        Art::Listen => listen(canvas, pens, &set, at),
-        Art::Cookies => cookies(canvas, pens, &set, at),
-        Art::Whole => whole_page(canvas, &set, at),
+        Art::Lighter => lighter(canvas, &set, at),
+        Art::Warnings => warnings(canvas, pens, &set, at),
+        Art::Passwords => passwords(canvas, pens, &set, at),
+        Art::Devices => devices(canvas, pens, &set, at),
+        Art::Select => select_text(canvas, pens, &set, at),
+        Art::Scripts => scripts(canvas, &set, at),
     }
 }
 
@@ -348,207 +345,205 @@ fn lay(canvas: &mut Canvas<'_>, set: &Set<'_>, plate: Plate, rect: RectF, (round
     });
 }
 
-// ----- Two pages side by side -----
-
-/// Where the page that comes in is, in the picture.
-const BESIDE: (f32, f32, f32, f32) = (313.0, 81.0, 278.0, 199.0);
-
-/// A page opens in the other half of the window, and the one there makes room.
-fn halves(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
-    let whole = set.all(Art::Halves);
-    let left = (BESIDE.2 * set.k * (1.0 - ease(along(at, 0.35, 0.65)))).round();
-    // Of the one that comes only its own half, and what it did not reach yet is the page there was.
-    let half = set.rect((BESIDE.0, BESIDE.1), (BESIDE.2, BESIDE.3));
-    let mut inside = canvas.with_clip(ClipRect::from_rect_f(RectF::new(half.x + left, half.y, (half.width - left).max(0.0), half.height)));
-    set.put(&mut inside, Plate::Two, RectF::new(whole.x + left, whole.y, whole.width, whole.height), 0.0, ease(along(at, 0.35, 0.12)));
-    set.put(canvas, Plate::Two, whole, 0.0, ease(along(at, 0.8, 0.35)));
+fn fit_centered(canvas: &mut Canvas<'_>, text: &mut TextEngine, say: &str, middle: (f32, f32), (room, size): (f32, f32), (face, ink): (FontFace, u32)) {
+    let scaled = size * (room / text.measure_width(say, face, size).max(1.0)).min(1.0);
+    text.draw_text_centered(canvas, say, RectF::new(middle.0 - room, middle.1 - scaled, room * 2.0, scaled * 2.0), face, scaled, ink);
 }
 
-// ----- What is hidden goes in dust -----
+// ----- Lighter and smoother resizing -----
 
-/// Where the advertisement is, and how round its corners are.
-const AD: (f32, f32, f32, f32) = (47.5, 51.6, 211.0, 111.4);
-/// How far into going, in milliseconds, the picture stays.
-const HELD: f32 = 270.0;
-/// How large a bit of dust is, and what the page's points are there.
-const BIT: f32 = 1.5;
-const AD_SIZE: f32 = 306.0 / 522.0;
+/// Where the window grows from (narrow right edge -> wide right edge), in DIPs.
+const GROW_FROM: f32 = 434.0;
+const GROW_TO: f32 = 602.0;
 
-/// A number for `v` that says nothing of it, as in `hide_items.js`.
-fn mixed(v: u32) -> u32 {
-    let s = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
-    (w >> 22) ^ w
+/// The window glides smoothly wider from its narrower size into its full width.
+fn lighter(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
+    let whole = set.all(Art::Lighter);
+    let p = ease(along(at, 0.30, 0.78));
+    let edge = set.at(mix(GROW_FROM, GROW_TO, p), 0.0).0.round();
+    let shift = ((GROW_TO - GROW_FROM) * set.k * (1.0 - p)).round();
+    let clip = RectF::new(whole.x, whole.y, (edge - whole.x).max(0.0), whole.height);
+    let mut inside = canvas.with_clip(ClipRect::from_rect_f(clip));
+    set.put(&mut inside, Plate::LightWide, RectF::new(whole.x - shift, whole.y, whole.width, whole.height), 0.0, ease(along(at, 0.30, 0.14)));
+    set.put(canvas, Plate::LightWide, whole, 0.0, ease(along(at, 0.85, 0.35)));
 }
 
-/// It is marked, and goes in the dust it goes in for real, held half gone.
-fn hide(canvas: &mut Canvas<'_>, pens: &Pens<'_>, set: &Set<'_>, at: f32) {
-    let (whole, ad) = (set.all(Art::Hide), set.rect((AD.0, AD.1), (AD.2, AD.3)));
-    let t = HELD * ease(along(at, 0.75, 1.1));
-    if t <= 0.0 {
-        set.put(canvas, Plate::Ad, whole, 0.0, 1.0);
-        let (layer, inner) = padded(ad, (4.0 * set.k).ceil());
-        let (line, round) = ((1.5 * set.k).round().max(1.0), 9.0 * AD_SIZE * set.k);
-        let pose = Pose { seen: ease(along(at, 0.2, 0.18)), size: 1.0, from: (0.0, 0.0), off: (0.0, 0.0) };
-        let blue = pens.palette.blue;
-        return piece(canvas, layer, &pose, |canvas| {
-            canvas.fill_rounded_rect(inner, round, blue);
-            let within = RectF::new(inner.x + line, inner.y + line, inner.width - line * 2.0, inner.height - line * 2.0);
-            canvas.clear_rounded_rect(within, round - line);
-            canvas.fill_rounded_rect(within, round - line, with_alpha(blue, 0.16));
-        });
-    }
-    let Some(picture) = set.plate(Plate::Ad, whole) else {
-        return;
-    };
-    let step = (BIT * set.k).round().max(2.0);
-    let (wide, tall) = ((ad.width / step).ceil() as u32, (ad.height / step).ceil() as u32);
-    let k = AD_SIZE * set.k;
-    let (left, top) = ((ad.x - whole.x) as i32, (ad.y - whole.y) as i32);
-    for n in 0..wide * tall {
-        let any = |of: u32| (mixed(n * 4 + of) >> 8) as f32 / 16_777_216.0;
-        let from = ((n % wide) as f32 * step, (n / wide) as f32 * step);
-        let p = ((t - from.0 / ad.width * 240.0 - any(0) * 140.0) / 480.0).clamp(0.0, 1.0);
-        let gone = p * p;
-        let side = (step * (1.0 - p * 0.6)).round().max(1.0) as i32;
-        let x = ad.x + from.0 + k * ((14.0 + any(1) * 64.0) * gone + (any(3) * 6.0 + p * 5.0).sin() * 5.0 * p);
-        let y = ad.y + from.1 - k * (8.0 + any(2) * 52.0) * gone;
-        let kept = ((1.0 - gone) * 256.0) as u32;
-        for (dy, dx) in (0..side).flat_map(|dy| (0..side).map(move |dx| (dy, dx))) {
-            let (px, py) = (from.0 as i32 + dx * step as i32 / side, from.1 as i32 + dy * step as i32 / side);
-            if px as f32 >= ad.width || py as f32 >= ad.height {
-                continue;
-            }
-            let (px, py) = ((left + px).clamp(0, picture.width as i32 - 1), (top + py).clamp(0, picture.height as i32 - 1));
-            let pixel = picture.bgra_premul[(py * picture.width as i32 + px) as usize];
-            let premul = [24, 16, 8, 0].into_iter().fold(0, |all, shift| all | ((((pixel >> shift) & 0xFF) * kept) >> 8) << shift);
-            canvas.blend_pixel(x.round() as i32 + dx, y.round() as i32 + dy, premul);
-        }
-    }
-}
+// ----- Own security warning page -----
 
-// ----- The page under the toolbar -----
+const WARN_CARD: (f32, f32, f32, f32) = (44.0, 58.0, 218.0, 96.0);
 
-/// Where the page begins in the picture, and how far it goes up.
-const PAGE: (f32, f32) = (18.0, 60.72);
-const ROLLED: f32 = 111.8;
-
-/// The page scrolls, and is seen through the toolbar it goes under.
-fn under(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
-    let whole = set.all(Art::Under);
-    let p = along(at, 0.3, 1.3);
-    let far = (ROLLED * set.k).round();
-    let up = (far * p * p * (3.0 - 2.0 * p)).round();
-    let (x, top) = (set.at(PAGE.0, 0.0).0.round(), set.at(0.0, PAGE.1).1.round());
-    for (plate, off) in [(Plate::Above, -up), (Plate::Below, far - up)] {
-        // Of the one that comes only its page, below what is still seen of the other.
-        let from = top + off.max(0.0);
-        let mut page = canvas.with_clip(ClipRect::from_rect_f(RectF::new(x, from, whole.right() - x, (whole.bottom() - from).max(0.0))));
-        set.put(&mut page, plate, RectF::new(whole.x, whole.y + off, whole.width, whole.height), 0.0, 1.0);
-    }
-    let mut bar = canvas.with_clip(ClipRect::from_rect_f(RectF::new(whole.x, whole.y, whole.width, top - whole.y)));
-    set.put(&mut bar, Plate::Below, whole, 0.0, ease(along(at, 0.45, 0.7)));
-}
-
-// ----- A page read out loud -----
-
-/// How large the window of the picture is, and where its page is.
-const WINDOW: f32 = 0.74;
-const CAPE: (f32, f32, f32, f32) = (23.4, 58.5, 577.2, 221.5);
-/// Where what is read is, a line's height, and how large its letters are.
-const STORY: (f32, f32, f32, f32) = (48.0, 120.0, 416.0, 38.0);
-const STORY_FONT: f32 = 32.0;
-
-/// The bar comes, and the words are marked as they are said.
-fn listen(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
-    let t = sonari_strings_in(pens.lang);
-    let lines: Vec<&str> = t.news_story.split('\n').collect();
-    let widest = lines.iter().map(|line| pens.text.measure_width(line, FontFace::Bold, STORY_FONT * set.k)).fold(1.0, f32::max);
-    let font = STORY_FONT * set.k * (STORY.2 * set.k / widest).min(1.0);
-    let words = lines.iter().map(|line| line.split(' ').count()).sum::<usize>();
-    let said = (at > 0.55).then(|| ((along(at, 0.55, 1.25) * words as f32) as usize).min(words - 1));
-    let mut nth = 0;
-    for (n, line) in lines.iter().enumerate() {
-        let (left, top) = set.at(STORY.0, STORY.1 + STORY.3 * n as f32);
-        let mut from = 0;
-        for word in line.split(' ') {
-            if said == Some(nth) {
-                let spoken = word.trim_end_matches(['.', ',']);
-                let x = pens.text.measure_width(&line[..from], FontFace::Bold, font);
-                let wide = pens.text.measure_width(spoken, FontFace::Bold, font);
-                let mark = RectF::new((left + x - 5.0 * set.k).round(), top.round(), (wide + 10.0 * set.k).round(), (STORY.3 * set.k).round());
-                canvas.fill_rounded_rect(mark, 7.0 * set.k, with_alpha(ThemeTokens::light().blue, 0.92));
-            }
-            from += word.len() + 1;
-            nth += 1;
-        }
-        let rect = RectF::new(left, top, STORY.2 * set.k + 4.0, STORY.3 * set.k);
-        pens.text.draw_text_in_rect(canvas, line, rect, FontFace::Bold, font, 0xFF_FFFFFF);
-    }
-    // The window is by day whatever the theme is.
-    let (palette, s) = (ThemeTokens::light(), WINDOW * set.k);
-    let geom = listen_bar::geometry(pens.text, t, set.rect((CAPE.0, CAPE.1), (CAPE.2, CAPE.3)), s);
-    let top = (geom.layer.center_x(), geom.layer.y);
-    piece(canvas, geom.layer, &Pose::opening(at, 0.2, top), |canvas| {
-        panel_body(canvas, geom.bar, (geom.bar.height * 0.5).round(), false, s);
-        listen_bar::draw(canvas, pens.text, t, (false, 100), None, &geom, &palette, s);
-    });
-}
-
-// ----- A notice about cookies -----
-
-/// Where it is, and in it its words and its two buttons.
-const NOTICE: (f32, f32, f32, f32) = (87.0, 92.0, 206.0, 74.0);
-const NOTICE_WORDS: (f32, f32) = (21.0, 13.0);
-const NOTICE_BUTTON: (f32, f32, f32) = (38.0, 88.0, 25.0);
-
-/// It comes up, and is refused.
-fn cookies(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
+/// Sonari's own security warning card rises in and highlights Go Back.
+fn warnings(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
     let (t, k) = (sonari_strings_in(pens.lang), set.k);
-    let rect = set.rect((NOTICE.0, NOTICE.1), (NOTICE.2, NOTICE.3));
+    let rect = set.rect((WARN_CARD.0, WARN_CARD.1), (WARN_CARD.2, WARN_CARD.3));
     let (layer, inner) = padded(rect, (SHADOW_PAD * 0.5 * k).ceil());
-    let pose = Pose { seen: ease(along(at, 0.15, 0.25)), size: 1.0, from: (0.0, 0.0), off: (0.0, 50.0 * k * (1.0 - spring(along(at, 0.15, 0.6)))) };
-    let (palette, pressed) = (ThemeTokens::light(), ease(along(at, 1.0, 0.2)));
-    // It gives a little under the press.
+    let pose = Pose {
+        seen: ease(along(at, 0.15, 0.25)),
+        size: 1.0,
+        from: (0.0, 0.0),
+        off: (0.0, 44.0 * k * (1.0 - spring(along(at, 0.15, 0.58)))),
+    };
+    let blue = pens.palette.blue;
     let give = 1.0 - 0.05 * (along(at, 0.95, 0.35) * std::f32::consts::PI).sin();
+    let lit = ease(along(at, 0.90, 0.25));
     piece(canvas, layer, &pose, |canvas| {
         panel_shadow(canvas, inner, 16.0 * k, false, k);
         canvas.fill_rounded_rect(inner, 16.0 * k, 0xFF_FFFFFF);
-        let mut words = |canvas: &mut Canvas<'_>, say: &str, middle: (f32, f32), room: f32, size: f32, ink: u32| {
-            let size = size * k;
-            let size = size * (room / pens.text.measure_width(say, FontFace::Semibold, size).max(1.0)).min(1.0);
-            pens.text.draw_text_centered(canvas, say, RectF::new(middle.0 - room, middle.1 - size, room * 2.0, size * 2.0), FontFace::Semibold, size, ink);
-        };
-        words(canvas, t.news_notice, (inner.center_x(), inner.y + NOTICE_WORDS.0 * k), (NOTICE.2 - 24.0) * k, NOTICE_WORDS.1, 0xFF_1C1C1E);
-        let (y, wide, high) = NOTICE_BUTTON;
-        for (say, side, lit, size) in [(t.news_accept, -1.0, 0.0, 1.0), (t.news_refuse, 1.0, pressed, give)] {
-            let middle = (inner.center_x() + side * (wide + 9.0) * 0.5 * k, inner.y + (y + high * 0.5) * k);
-            let (w, h) = (wide * k * size, high * k * size);
-            let button = RectF::new(middle.0 - w * 0.5, middle.1 - h * 0.5, w, h);
-            canvas.fill_rounded_rect(button, 8.0 * k * size, 0xFF_ECECF0);
-            canvas.fill_rounded_rect(button, 8.0 * k * size, with_alpha(palette.blue, lit));
-            for (ink, seen) in [(0xFF_3C3C42, 1.0 - lit), (0xFF_FFFFFF, lit)] {
-                if seen > 0.0 {
-                    words(canvas, say, middle, (wide - 12.0) * k, 12.0 * size, with_alpha(ink, seen));
-                }
+        // Amber warning circle badge at top center
+        let badge = RectF::new(inner.center_x() - 12.0 * k, inner.y + 11.0 * k, 24.0 * k, 24.0 * k);
+        canvas.fill_rounded_rect(badge, 12.0 * k, 0xFF_FF9500);
+        fit_centered(canvas, pens.text, "!", (badge.center_x(), badge.center_y() + 0.5 * k), (16.0 * k, 15.0 * k), (FontFace::Bold, 0xFF_FFFFFF));
+        fit_centered(canvas, pens.text, t.news_warn_card, (inner.center_x(), inner.y + 49.0 * k), ((WARN_CARD.2 - 24.0) * k, 12.5 * k), (FontFace::Semibold, 0xFF_1C1C1E));
+        // Prominent Go Back button
+        let (bw, bh) = (116.0 * k * give, 25.0 * k * give);
+        let btn = RectF::new(inner.center_x() - bw * 0.5, inner.y + 74.0 * k - bh * 0.5, bw, bh);
+        let bg = if lit > 0.0 { blue } else { 0xFF_ECECF0 };
+        canvas.fill_rounded_rect(btn, 8.0 * k * give, 0xFF_E6E8EE);
+        canvas.fill_rounded_rect(btn, 8.0 * k * give, with_alpha(bg, 0.72 + 0.28 * lit));
+        fit_centered(canvas, pens.text, t.news_warn_back, (btn.center_x(), btn.center_y()), ((bw - 14.0 * k).max(1.0), 11.5 * k * give), (FontFace::Semibold, 0xFF_FFFFFF));
+    });
+}
+
+// ----- Saved passwords, one by one -----
+
+const PASS_CARD: (f32, f32, f32, f32) = (40.0, 58.0, 226.0, 96.0);
+
+/// A saved-password card opens, reveals the password cleanly, and highlights Copy.
+fn passwords(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
+    let (t, k) = (sonari_strings_in(pens.lang), set.k);
+    let rect = set.rect((PASS_CARD.0, PASS_CARD.1), (PASS_CARD.2, PASS_CARD.3));
+    let (layer, inner) = padded(rect, (SHADOW_PAD * 0.5 * k).ceil());
+    let pose = Pose {
+        seen: ease(along(at, 0.18, 0.25)),
+        size: 1.0,
+        from: (0.0, 0.0),
+        off: (0.0, 42.0 * k * (1.0 - spring(along(at, 0.18, 0.58)))),
+    };
+    let blue = pens.palette.blue;
+    let reveal = ease(along(at, 0.78, 0.34));
+    let give = 1.0 - 0.05 * (along(at, 1.05, 0.35) * std::f32::consts::PI).sin();
+    piece(canvas, layer, &pose, |canvas| {
+        panel_shadow(canvas, inner, 16.0 * k, false, k);
+        canvas.fill_rounded_rect(inner, 16.0 * k, 0xFF_FFFFFF);
+        // Header row: colored icon tile + site name
+        let tile = RectF::new(inner.x + 14.0 * k, inner.y + 13.0 * k, 22.0 * k, 22.0 * k);
+        canvas.fill_rounded_rect(tile, 6.0 * k, blue);
+        fit_centered(canvas, pens.text, "C", (tile.center_x(), tile.center_y()), (16.0 * k, 12.0 * k), (FontFace::Bold, 0xFF_FFFFFF));
+        let site_r = RectF::new(tile.right() + 9.0 * k, inner.y + 13.0 * k, (PASS_CARD.2 - 58.0) * k, 22.0 * k);
+        pens.text.draw_text_in_rect(canvas, t.news_pass_site, site_r, FontFace::Semibold, 12.5 * k, 0xFF_1C1C1E);
+        // Password field + Copy pill
+        let field = RectF::new(inner.x + 14.0 * k, inner.y + 48.0 * k, 124.0 * k, 32.0 * k);
+        canvas.fill_rounded_rect(field, 9.0 * k, 0xFF_F2F3F7);
+        if reveal < 1.0 {
+            fit_centered(canvas, pens.text, t.news_pass_dots, (field.center_x(), field.center_y()), (108.0 * k, 13.0 * k), (FontFace::Semibold, with_alpha(0xFF_3C3C42, 1.0 - reveal)));
+        }
+        if reveal > 0.0 {
+            fit_centered(canvas, pens.text, t.news_pass_sample, (field.center_x(), field.center_y()), (108.0 * k, 12.0 * k), (FontFace::Semibold, with_alpha(0xFF_1C1C1E, reveal)));
+        }
+        let (bw, bh) = (66.0 * k * give, 32.0 * k * give);
+        let btn = RectF::new(field.right() + 8.0 * k + (66.0 * k - bw) * 0.5, field.center_y() - bh * 0.5, bw, bh);
+        canvas.fill_rounded_rect(btn, 9.0 * k * give, 0xFF_ECECF0);
+        canvas.fill_rounded_rect(btn, 9.0 * k * give, with_alpha(blue, reveal));
+        for (ink, a) in [(0xFF_3C3C42, 1.0 - reveal), (0xFF_FFFFFF, reveal)] {
+            if a > 0.0 {
+                fit_centered(canvas, pens.text, t.news_pass_copy, (btn.center_x(), btn.center_y()), ((bw - 10.0 * k).max(1.0), 11.5 * k * give), (FontFace::Semibold, with_alpha(ink, a)));
             }
         }
     });
 }
 
-// ----- The whole of a page -----
+// ----- Microphone and Camera chooser -----
 
-/// The window with the top of a page, and the page as it is saved.
-const SEEN: (f32, f32, f32, f32) = (20.0, 33.0, 172.0, 110.25);
-const SAVED: (f32, f32, f32, f32) = (210.0, 5.0, 74.5, 166.0);
+const DEV_PANEL: (f32, f32, f32, f32) = (156.0, 62.0, 266.0, 148.0);
 
-/// All of the page comes out from under the window that shows its top.
-fn whole_page(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
-    let out = spring(along(at, 0.35, 0.8));
-    let pose = Pose { seen: ease(along(at, 0.35, 0.2)), size: 1.0, from: (0.0, 0.0), off: ((SEEN.0 + 60.0 - SAVED.0) * set.k * (1.0 - out), 0.0) };
-    lay(canvas, set, Plate::Saved, set.rect((SAVED.0, SAVED.1), (SAVED.2, SAVED.3)), (4.0, 0.7), &pose);
-    let still = Pose { seen: 1.0, size: 1.0, from: (0.0, 0.0), off: (0.0, 0.0) };
-    lay(canvas, set, Plate::Seen, set.rect((SEEN.0, SEEN.1), (SEEN.2, SEEN.3)), (6.5, 0.7), &still);
+/// Floating Sonari site panel opens from the button before the address and selects the studio mic.
+fn devices(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
+    let (t, k) = (sonari_strings_in(pens.lang), set.k);
+    let rect = set.rect((DEV_PANEL.0, DEV_PANEL.1), (DEV_PANEL.2, DEV_PANEL.3));
+    let (layer, inner) = padded(rect, (SHADOW_PAD * 0.74 * k).ceil());
+    let anchor = set.at(198.0, 56.0);
+    let blue = pens.palette.blue;
+    let pick = ease(along(at, 0.78, 0.42));
+    piece(canvas, layer, &Pose::opening(at, 0.22, anchor), |canvas| {
+        panel_body(canvas, inner, 16.0 * k, false, 0.74 * k);
+        let pad = 16.0 * k;
+        let row_w = inner.width - pad * 2.0;
+        // Row 1: Microphone + selectable device pill
+        let mic_lbl = RectF::new(inner.x + pad, inner.y + 14.0 * k, row_w, 16.0 * k);
+        pens.text.draw_text_in_rect(canvas, t.news_mic_label, mic_lbl, FontFace::Semibold, 11.5 * k, 0xFF_6E6E73);
+        let r1 = RectF::new(inner.x + pad, inner.y + 34.0 * k, row_w, 34.0 * k);
+        canvas.fill_rounded_rect(r1, 10.0 * k, 0xFF_F0F1F5);
+        canvas.fill_rounded_rect(r1, 10.0 * k, with_alpha(blue, 0.14 * pick));
+        let dot1 = RectF::new(r1.x + 11.0 * k, r1.center_y() - 5.0 * k, 10.0 * k, 10.0 * k);
+        canvas.fill_rounded_rect(dot1, 5.0 * k, if pick > 0.4 { blue } else { 0xFF_AEAEB2 });
+        let txt1 = RectF::new(dot1.right() + 9.0 * k, r1.y + 8.0 * k, row_w - 58.0 * k, 18.0 * k);
+        pens.text.draw_text_in_rect(canvas, t.news_dev_studio, txt1, FontFace::Semibold, 12.5 * k, 0xFF_1C1C1E);
+        if pick > 0.0 {
+            let chk = RectF::new(r1.right() - 28.0 * k, r1.center_y() - 9.0 * k, 18.0 * k, 18.0 * k);
+            canvas.fill_rounded_rect(chk, 9.0 * k, with_alpha(blue, pick));
+            fit_centered(canvas, pens.text, "✓", (chk.center_x(), chk.center_y()), (14.0 * k, 11.0 * k), (FontFace::Bold, with_alpha(0xFF_FFFFFF, pick)));
+        }
+        // Row 2: Camera + device pill
+        let cam_lbl = RectF::new(inner.x + pad, inner.y + 80.0 * k, row_w, 16.0 * k);
+        pens.text.draw_text_in_rect(canvas, t.news_cam_label, cam_lbl, FontFace::Semibold, 11.5 * k, 0xFF_6E6E73);
+        let r2 = RectF::new(inner.x + pad, inner.y + 100.0 * k, row_w, 34.0 * k);
+        canvas.fill_rounded_rect(r2, 10.0 * k, 0xFF_F0F1F5);
+        let dot2 = RectF::new(r2.x + 11.0 * k, r2.center_y() - 5.0 * k, 10.0 * k, 10.0 * k);
+        canvas.fill_rounded_rect(dot2, 5.0 * k, 0xFF_34C759);
+        let txt2 = RectF::new(dot2.right() + 9.0 * k, r2.y + 8.0 * k, row_w - 40.0 * k, 18.0 * k);
+        pens.text.draw_text_in_rect(canvas, t.news_dev_cam, txt2, FontFace::Semibold, 12.5 * k, 0xFF_1C1C1E);
+    });
+}
+
+// ----- Select text with the mouse -----
+
+const SEL_PILL: (f32, f32, f32, f32) = (34.0, 74.0, 238.0, 44.0);
+
+/// Sweeps a crisp selection across the address text in the toolbar and a close-up floating address pill.
+fn select_text(canvas: &mut Canvas<'_>, pens: &mut Pens<'_>, set: &Set<'_>, at: f32) {
+    let (t, k) = (sonari_strings_in(pens.lang), set.k);
+    let blue = pens.palette.blue;
+    let sweep = ease(along(at, 0.42, 0.85));
+    // Highlight on the real toolbar address (`amalfi.example` at 157..215 DIPs)
+    if sweep > 0.0 {
+        let tb = set.rect((157.0, 10.0), (58.0 * sweep, 13.0));
+        canvas.fill_rounded_rect(tb, 3.0 * k, with_alpha(blue, 0.28));
+    }
+    // Floating close-up address pill over the sunlit town
+    let rect = set.rect((SEL_PILL.0, SEL_PILL.1), (SEL_PILL.2, SEL_PILL.3));
+    let (layer, inner) = padded(rect, (SHADOW_PAD * 0.5 * k).ceil());
+    piece(canvas, layer, &Pose::opening(at, 0.16, set.at(186.0, 28.0)), |canvas| {
+        panel_shadow(canvas, inner, 22.0 * k, false, k);
+        canvas.fill_rounded_rect(inner, 22.0 * k, 0xFF_FFFFFF);
+        let say = t.news_select_addr;
+        let font = 13.5 * k;
+        let tw = pens.text.measure_width(say, FontFace::Semibold, font).min((SEL_PILL.2 - 36.0) * k);
+        let tx = inner.center_x() - tw * 0.5;
+        if sweep > 0.0 {
+            let sw = (tw * sweep).max(2.0 * k);
+            let sel = RectF::new(tx - 3.0 * k, inner.center_y() - 10.5 * k, sw + 6.0 * k, 21.0 * k);
+            canvas.fill_rounded_rect(sel, 5.0 * k, with_alpha(blue, 0.24));
+            let caret = RectF::new(tx + sw + 2.0 * k, inner.center_y() - 10.5 * k, (1.8 * k).max(1.5), 21.0 * k);
+            canvas.fill_rounded_rect(caret, 1.0 * k, blue);
+        }
+        fit_centered(canvas, pens.text, say, (inner.center_x(), inner.center_y()), ((SEL_PILL.2 - 34.0) * k, 13.5 * k), (FontFace::Semibold, 0xFF_1C1C1E));
+    });
+}
+
+// ----- Arabic, Hebrew, Hindi, Thai & styled titles -----
+
+const RTL_CARD: (f32, f32, f32, f32) = (43.0, 74.0, 220.0, 82.0);
+
+/// Floating shaped-script card glides smoothly over the Moroccan courtyard window.
+fn scripts(canvas: &mut Canvas<'_>, set: &Set<'_>, at: f32) {
+    let up = spring(along(at, 0.25, 0.72));
+    let pose = Pose {
+        seen: ease(along(at, 0.25, 0.22)),
+        size: 1.0,
+        from: (0.0, 0.0),
+        off: (0.0, 44.0 * set.k * (1.0 - up)),
+    };
+    lay(canvas, set, Plate::ScriptsCard, set.rect((RTL_CARD.0, RTL_CARD.1), (RTL_CARD.2, RTL_CARD.3)), (12.0, 0.7), &pose);
 }
 
 #[cfg(test)]
@@ -593,11 +588,19 @@ mod tests {
     #[test]
     fn the_pictures_are_read_and_have_two_pixels_to_a_dip() {
         let plates = Plates::open();
-        assert!(plates.at(Plate::Cape, (1, 1)).is_some());
+        assert!(plates.at(Plate::Studio, (1, 1)).is_some());
         let here = plates.here.get().expect("they came");
-        let all = [Art::Halves, Art::Halves, Art::Hide, Art::Hide, Art::Under, Art::Under, Art::Listen, Art::Cookies, Art::Whole].map(Art::size);
-        let pieces = [(SEEN.2, SEEN.3), (SAVED.2, SAVED.3)];
-        for ((plate, picture), (w, h)) in Plate::ALL.into_iter().zip(here).zip(all.into_iter().chain(pieces)) {
+        let all = [
+            Art::Lighter.size(),
+            Art::Lighter.size(),
+            Art::Warnings.size(),
+            Art::Passwords.size(),
+            Art::Devices.size(),
+            Art::Select.size(),
+            Art::Scripts.size(),
+            (RTL_CARD.2, RTL_CARD.3),
+        ];
+        for ((plate, picture), (w, h)) in Plate::ALL.into_iter().zip(here).zip(all) {
             let picture = picture.as_ref().unwrap_or_else(|| panic!("{plate:?} is not read"));
             assert!((picture.width as f32 - w * 2.0).abs() <= 17.0 && (picture.height as f32 - h * 2.0).abs() <= 17.0, "{plate:?} {} {}", picture.width, picture.height);
             assert!((picture.width as f32 / picture.height as f32 - w / h).abs() < 0.02, "{plate:?} is not drawn as it is");
@@ -608,12 +611,12 @@ mod tests {
     #[test]
     fn a_picture_is_made_once_at_each_size() {
         let plates = Plates::open();
-        let own = plates.at(Plate::Reef, (612, 352)).expect("the reef");
-        assert!(Rc::ptr_eq(&own, &plates.at(Plate::Reef, (612, 352)).expect("the reef")) && plates.sized.borrow().is_empty());
-        let half = plates.at(Plate::Reef, (306, 176)).expect("the reef");
-        assert!(Rc::ptr_eq(&half, &plates.at(Plate::Reef, (306, 176)).expect("the reef")));
-        plates.at(Plate::Reef, (459, 264));
+        let own = plates.at(Plate::SelectBg, (612, 352)).expect("select-bg");
+        assert!(Rc::ptr_eq(&own, &plates.at(Plate::SelectBg, (612, 352)).expect("select-bg")) && plates.sized.borrow().is_empty());
+        let half = plates.at(Plate::SelectBg, (306, 176)).expect("select-bg");
+        assert!(Rc::ptr_eq(&half, &plates.at(Plate::SelectBg, (306, 176)).expect("select-bg")));
+        plates.at(Plate::SelectBg, (459, 264));
         assert_eq!(plates.sized.borrow().len(), 1);
-        assert!(Plates::default().at(Plate::Reef, (1, 1)).is_none(), "none came");
+        assert!(Plates::default().at(Plate::SelectBg, (1, 1)).is_none(), "none came");
     }
 }

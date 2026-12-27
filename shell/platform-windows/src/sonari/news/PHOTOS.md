@@ -8,16 +8,13 @@ original there:
 
 | In | Photograph |
 | --- | --- |
-| `split-one.jpg`, `split-two.jpg`, `under-above.jpg`, `under-below.jpg`, `page-saved.jpg` | A beach from above: `photo-1796963544420-b1ee0a875c1a`, by Vivu Vietnam |
-| `split-two.jpg` | A macaw: `photo-1797282967430-10fb1cdec2f3`, by Rafael Rodrigues |
-| `split-one.jpg`, `split-two.jpg`, `page-saved.jpg` | Dunes: `photo-1796479629594-8da301bb6ac9`, by Rafael Peier |
-| `hide-bare.jpg`, `hide-ad.jpg` | Santorini: `photo-1795620694900-2221bf349015`, by Ace Lucas |
-| `hide-ad.jpg`, `cape.jpg` | Grapefruits: `photo-1797490275197-91731b26d0b7`, by Mustafa akın |
-| `under-above.jpg`, `under-below.jpg`, `page-saved.jpg` | Poppies: `photo-1798129574743-c1a10e78c7ed`, by Emma Yang |
-| `cape.jpg` | The lighthouse of Cape Reinga: `photo-1796725128758-fed4ece9434e`, by Zachary Cui |
-| `cookies.jpg` | Cookies: `photo-1788530519918-20a7389b0d2c`, by Wouter Supardi Salari |
-| `page-seen.jpg`, `page-saved.jpg` | A lake among mountains: `photo-1798231058180-afe6760ce217`, by Wesley |
-| `page-saved.jpg` | A field: `photo-1797957177053-07f79ed45a93`, by David Cayeros |
-| `reef.jpg` | A reef: `photo-1796964000998-d5f687ad3a60`, by Patrice Bouffard |
+| `lighter-narrow.jpg`, `lighter-wide.jpg` | Dolomites green valley: `photo-1580118797216-d66b913c432b`, by Robert Bahn |
+| `lighter-narrow.jpg`, `lighter-wide.jpg` | Boats in a turquoise cove: `photo-1793454483853-effd04b98eb8`, by Jeffrey Eisen |
+| `warn-bg.jpg` | Sailboats against a blue sky: `photo-1767855315113-e7ede4a44884`, by boris misevic |
+| `pass-bg.jpg` | Green succulent plants in a clay pot: `photo-1510575047829-fd31f1b86efe`, by natalie overthrow |
+| `studio.jpg` | A microphone against a yellow background: `photo-1745848413041-3eeb106db501`, by dlxmedia.hu |
+| `studio.jpg` | A microphone on a blue surface: `photo-1613262155980-c9e47252316b`, by Linpaul Rodney |
+| `select-bg.jpg` | Colorful hillside town over the sea: `photo-1782053492036-a235ddc5bb21`, by Rafael Peier |
+| `scripts-bg.jpg` | Moroccan courtyard with tiles and palms: `photo-1576673192796-73876467569e`, by Youssef Taghlaoui |
 
 The websites, and what they say, are made up.
