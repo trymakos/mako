@@ -2000,7 +2000,7 @@ name = "store-winget"
 version = "0.1.0"
 dependencies = [
  "store-core",
- "windows 0.62.2",
+ "windows 0.101.0",
  "windows-collections 0.3.2",
  "windows-core 0.62.2",
  "windows-future 0.3.2",
