@@ -10,7 +10,7 @@ store-core.workspace = true
 
 # The versions that the bindings were made with (`src/bindings.rs`), apart from the rest of Mako's.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",
     "Security_Cryptography_Certificates",
