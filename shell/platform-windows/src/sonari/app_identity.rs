@@ -478,6 +478,9 @@ fn let_go(icon: HICON) {
 
 impl Drop for Worn {
     fn drop(&mut self) {
+        // The count goes before the name: over a window that says no more whose it is, Windows puts
+        // it on Sonari's own icon, and leaves it there once that window is gone.
+        let _ = super::app_notices::put_over(self.hwnd, None, "");
         site_apps::say_no_app(self.hwnd);
         // SAFETY: As in `say`; a window that is gone refuses, which is as good.
         unsafe {

@@ -127,6 +127,12 @@ impl MenuScroll {
         }
     }
 
+    /// Opens with the row from `y`, `height` tall, in the middle of what shows, as far as the ends
+    /// let it.
+    pub(crate) fn open_at(&mut self, y: f32, height: f32, rows: impl Iterator<Item = (f32, f32)>) {
+        self.offset = Spring1D::new(self.whole_rows(y + (height - self.view) * 0.5, End::Top, rows));
+    }
+
     /// `notches` of the wheel, up being more than 0. `rows` is where each row begins and ends.
     /// Whether there was anywhere to go.
     pub(crate) fn wheel(&mut self, notches: f32, rows: impl Iterator<Item = (f32, f32)>) -> bool {
@@ -224,6 +230,22 @@ mod tests {
         while scroll.wheel(5.0, rows(40)) {}
         settle(&mut scroll);
         assert_eq!(scroll.offset(), 0.0);
+    }
+
+    #[test]
+    fn it_opens_where_the_ticked_row_is_and_at_rest() {
+        for (at, seen) in [(0, 0.0), (3, 0.0), (79, 70.0 * ROW)] {
+            let mut scroll = MenuScroll::new(10.0 * ROW, 80.0 * ROW, ROW);
+            scroll.open_at(at as f32 * ROW, ROW, rows(80));
+            assert!(!scroll.step(1.0 / 120.0, None), "nothing moves");
+            assert_eq!(scroll.offset(), seen, "{at}");
+            assert!(whole(&scroll, 80).contains(&at));
+        }
+        let mut scroll = MenuScroll::new(10.0 * ROW, 80.0 * ROW, ROW);
+        scroll.open_at(40.0 * ROW, ROW, rows(80));
+        let shown = whole(&scroll, 80);
+        let place = shown.iter().position(|&row| row == 40).expect("it shows");
+        assert!((3..=5).contains(&place), "in the middle: {shown:?}");
     }
 
     /// Every row can be reached by the keys, one after the other and from an end to the other.

@@ -333,7 +333,7 @@ impl SonariApp {
             (cell.x, cell.y) = (cell.x - canvas.x, cell.y - canvas.y);
         }
         self.scene.draw_picks(&mut Canvas::new(pixels, w, h), &moved, &palette, s);
-        let glass = panel_glass(open.balloon.panel, canvas, menu_look::radii(s).0);
+        let glass = panel_glass(open.balloon.panel, canvas, menu_look::popover_radii(s).0);
         let _ = layer.show_panel(canvas.x as i32, canvas.y as i32, w as u32, h as u32, pixels, Some(glass));
     }
 
@@ -444,7 +444,7 @@ pub(super) mod tests {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::sonari) fn draw_over(scene: &mut Scene, canvas: &mut Canvas<'_>, size: (f32, f32), of: Of, anchor: RectF, chosen: usize, palette: &Palette, s: f32) {
         let open = Open { of, anchor, sheet: false, place: Place::default(), room: (0, 0, s), chosen, at: chosen + 1, ring: true, hover: Some(chosen + 3), pressed: None, balloon: place(of, anchor, size, s) };
-        canvas.fill_rounded_rect(open.balloon.panel, menu_look::radii(s).0, if palette.dark { 0xFF_2A2E31 } else { 0xFF_F6F6F8 });
+        canvas.fill_rounded_rect(open.balloon.panel, menu_look::popover_radii(s).0, if palette.dark { palette.card } else { 0xFF_F6F6F8 });
         scene.draw_picks(canvas, &open, palette, s);
     }
 

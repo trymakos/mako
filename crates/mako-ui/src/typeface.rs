@@ -96,6 +96,39 @@ mod tests {
         }
     }
 
+    /// Where the letters of `text` have their ink across it, and how much there is, drawn from `x`.
+    fn across(text: &mut TextEngine, words: &str, x: f32) -> (f32, f32) {
+        let mut pixels = vec![0u32; 160 * 24];
+        let mut canvas = crate::Canvas::new(&mut pixels, 160, 24);
+        text.draw_text_in_rect(&mut canvas, words, crate::RectF::new(x, 0.0, 130.0, 24.0), FontFace::Regular, 13.0, 0xFF_000000);
+        let ink = pixels.iter().enumerate().map(|(n, px)| ((n % 160) as f32 + 0.5, (px >> 24) as f32 / 255.0));
+        let (moment, all) = ink.fold((0.0, 0.0), |(moment, all), (x, ink)| (moment + x * ink, all + ink));
+        (moment / all, all)
+    }
+
+    #[test]
+    fn letters_between_the_pixels_move_by_quarters_and_keep_their_ink() {
+        let mut whole = engine();
+        let mut between = engine().like_the_macs();
+        for word in ["l", "nomedosite", "ação"] {
+            let (from, ink) = across(&mut between, word, 20.0);
+            for quarter in 1..8 {
+                let by = quarter as f32 * 0.25;
+                let (at, there) = across(&mut between, word, 20.0 + by);
+                // What covers a part of a pixel counts as in its middle: less than a tenth of one off,
+                // and nothing at whole ones.
+                let near = if quarter % 4 == 0 { 0.001 } else { 0.1 };
+                assert!((at - from - by).abs() < near, "{word} by {by}: {}", at - from);
+                assert!((there - ink).abs() < ink * 0.06, "{word} by {by}: {there} and {ink}");
+            }
+        }
+        // The first letter of a line that starts on a pixel is the one there was.
+        let (at, ink) = across(&mut whole, "l", 20.0);
+        let (there, same) = across(&mut between, "l", 20.0);
+        assert!((at - there).abs() < 0.03 && (ink - same).abs() < 0.2);
+        assert_eq!(across(&mut whole, "l", 20.25), (at, ink), "and only for who asks for it");
+    }
+
     /// The six languages Mako speaks, and the signs its own texts use.
     #[test]
     fn it_has_every_letter_mako_writes() {

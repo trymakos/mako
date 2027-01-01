@@ -80,6 +80,10 @@ impl PartialEq for View {
 impl Eq for View {}
 
 impl View {
+    fn hidden(&self) -> bool {
+        self.0.get().is_some_and(|seen| seen.hidden)
+    }
+
     fn scroll(&self) -> f32 {
         self.0.get().map_or(0.0, |seen| seen.scroll)
     }
@@ -114,6 +118,43 @@ fn nearest(edges: &Edges, at: f32, seen: &Seen) -> usize {
     near.map_or_else(|| edges.nearest(at), |(index, _)| index)
 }
 
+/// How many changes can be undone.
+const UNDO_MOST: usize = 100;
+
+/// What a field was before a change.
+#[derive(Clone, Debug)]
+struct Was {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+}
+
+/// Changes of a kind that go on one from the other are undone as one; a word is, as it is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Typing,
+    Erasing,
+    /// By itself: a cut, a paste.
+    Whole,
+}
+
+/// What Undo and Redo go back to. As the view, it is not of what is written.
+#[derive(Clone, Debug, Default)]
+struct Past {
+    undo: Vec<Was>,
+    redo: Vec<Was>,
+    /// The last change, and where it left the caret: the next one like it goes on from there.
+    last: Option<(Change, usize)>,
+}
+
+impl PartialEq for Past {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Past {}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharClass {
     Space,
@@ -138,6 +179,7 @@ pub struct TextField {
     anchor: usize,
     max_chars: usize,
     view: View,
+    past: Past,
 }
 
 impl TextField {
@@ -158,13 +200,82 @@ impl TextField {
         self.text.is_empty()
     }
 
+    /// What is written is another thing from now on: there is nothing to undo in it.
     pub fn set_text(&mut self, text: &str) {
+        self.put(text);
+        self.past = Past::default();
+    }
+
+    /// Writes `text` in the place of all there is, which Undo brings back.
+    pub fn rewrite(&mut self, text: &str) {
+        let was = self.was();
+        self.put(text);
+        self.keep(was, Change::Whole);
+    }
+
+    fn put(&mut self, text: &str) {
         self.text = clean(text).collect();
         if self.max_chars > 0 {
             self.text = self.text.chars().take(self.max_chars).collect();
         }
         self.cursor = self.len();
         self.anchor = self.cursor;
+    }
+
+    fn was(&self) -> Was {
+        Was { text: self.text.clone(), cursor: self.cursor, anchor: self.anchor }
+    }
+
+    /// The text changed: Undo brings back what it `was`. A hidden text is not kept anywhere.
+    fn keep(&mut self, was: Was, change: Change) {
+        if self.view.hidden() || was.text == self.text {
+            return;
+        }
+        let goes_on = change != Change::Whole && was.cursor == was.anchor && self.past.last == Some((change, was.cursor));
+        if !goes_on {
+            self.past.undo.push(was);
+            if self.past.undo.len() > UNDO_MOST {
+                self.past.undo.remove(0);
+            }
+        }
+        self.past.redo.clear();
+        self.past.last = Some((change, self.cursor));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.past.redo.is_empty()
+    }
+
+    /// Goes back one change. Whether there was one.
+    pub fn undo(&mut self) -> bool {
+        let Some(was) = self.past.undo.pop() else {
+            return false;
+        };
+        let now = self.go_back_to(was);
+        self.past.redo.push(now);
+        true
+    }
+
+    /// Makes again the change last undone. Whether there was one.
+    pub fn redo(&mut self) -> bool {
+        let Some(was) = self.past.redo.pop() else {
+            return false;
+        };
+        let now = self.go_back_to(was);
+        self.past.undo.push(now);
+        true
+    }
+
+    /// Returns what it was until now.
+    fn go_back_to(&mut self, was: Was) -> Was {
+        let now = self.was();
+        (self.text, self.cursor, self.anchor) = (was.text, was.cursor, was.anchor);
+        self.past.last = None;
+        now
     }
 
     pub fn len(&self) -> usize {
@@ -282,6 +393,19 @@ impl TextField {
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
+        let was = self.was();
+        let changed = self.write(text);
+        // A letter goes on from the one before it, up to the end of its word.
+        let mut typed = text.chars();
+        let letter = typed.next().filter(|_| typed.next().is_none());
+        self.keep(was, if letter.is_some() { Change::Typing } else { Change::Whole });
+        if letter.is_some_and(char::is_whitespace) {
+            self.past.last = None;
+        }
+        changed
+    }
+
+    fn write(&mut self, text: &str) -> bool {
         let mut changed = self.remove_selection();
         let room = match self.max_chars {
             0 => usize::MAX,
@@ -298,28 +422,42 @@ impl TextField {
         changed
     }
 
+    /// Takes out what is chosen, which Undo brings back.
+    pub fn delete_selection(&mut self) -> bool {
+        let was = self.was();
+        let changed = self.remove_selection();
+        self.keep(was, Change::Whole);
+        changed
+    }
+
     pub fn delete_back(&mut self, word: bool) -> bool {
-        if self.remove_selection() {
-            return true;
+        if self.selection().is_some() {
+            return self.delete_selection();
         }
+        let was = self.was();
         let from = if word {
             self.word_before(self.cursor)
         } else {
             self.cursor.saturating_sub(1)
         };
-        self.remove(from, self.cursor)
+        let changed = self.remove(from, self.cursor);
+        self.keep(was, if word { Change::Whole } else { Change::Erasing });
+        changed
     }
 
     pub fn delete_forward(&mut self, word: bool) -> bool {
-        if self.remove_selection() {
-            return true;
+        if self.selection().is_some() {
+            return self.delete_selection();
         }
+        let was = self.was();
         let to = if word {
             self.word_after(self.cursor)
         } else {
             (self.cursor + 1).min(self.len())
         };
-        self.remove(self.cursor, to)
+        let changed = self.remove(self.cursor, to);
+        self.keep(was, if word { Change::Whole } else { Change::Erasing });
+        changed
     }
 
     fn step(&mut self, forward: bool, extend: bool, word: bool) -> bool {
@@ -337,8 +475,7 @@ impl TextField {
 
     /// Whether what follows is to the left: Left and Right go the way the words are read.
     fn goes_left(&self) -> bool {
-        let hidden = self.view.0.get().is_some_and(|seen| seen.hidden);
-        !hidden && script::reads_from_right(&self.text)
+        !self.view.hidden() && script::reads_from_right(&self.text)
     }
 
     /// Processes a platform-agnostic key press while focused.
@@ -370,31 +507,63 @@ impl TextField {
             Key::Right => moved(self.step(!self.goes_left(), mods.shift, mods.ctrl)),
             Key::Home => moved(self.move_to(0, mods.shift)),
             Key::End => moved(self.move_to(usize::MAX, mods.shift)),
+            // With both, up to that end of it.
+            Key::Backspace if mods.ctrl && mods.shift => edited(self.delete_to(0)),
+            Key::Delete if mods.ctrl && mods.shift => edited(self.delete_to(usize::MAX)),
             Key::Backspace => edited(self.delete_back(mods.ctrl)),
+            // Windows' older keys for the clipboard, which hands still know.
+            Key::Delete if mods.shift => edited(self.cut(clipboard)),
+            Key::Insert if mods.shift && !mods.ctrl => edited(self.paste(clipboard)),
+            Key::Insert if mods.ctrl && !mods.shift => {
+                self.copy(clipboard);
+                FieldEvent::Kept
+            }
             Key::Delete => edited(self.delete_forward(mods.ctrl)),
+            Key::Z if mods.ctrl && !mods.shift => edited(self.undo()),
+            Key::Z | Key::Y if mods.ctrl => edited(self.redo()),
             Key::A if mods.ctrl => {
                 let before = (self.cursor, self.anchor);
                 self.select_all();
                 moved((self.cursor, self.anchor) != before)
             }
             Key::C if mods.ctrl => {
-                if self.selection().is_some() {
-                    clipboard.set_text(self.selected_text());
-                }
+                self.copy(clipboard);
                 FieldEvent::Kept
             }
-            Key::X if mods.ctrl => {
-                if self.selection().is_some() {
-                    clipboard.set_text(self.selected_text());
-                }
-                edited(self.remove_selection())
-            }
-            Key::V if mods.ctrl => {
-                let pasted = clipboard.text().unwrap_or_default();
-                edited(self.insert(&pasted))
-            }
+            Key::X if mods.ctrl => edited(self.cut(clipboard)),
+            Key::V if mods.ctrl => edited(self.paste(clipboard)),
             _ => FieldEvent::Ignored,
         }
+    }
+
+    pub fn copy(&self, clipboard: &mut dyn Clipboard) {
+        if self.selection().is_some() {
+            clipboard.set_text(self.selected_text());
+        }
+    }
+
+    pub fn cut(&mut self, clipboard: &mut dyn Clipboard) -> bool {
+        self.copy(clipboard);
+        self.delete_selection()
+    }
+
+    pub fn paste(&mut self, clipboard: &mut dyn Clipboard) -> bool {
+        let pasted = clipboard.text().unwrap_or_default();
+        let was = self.was();
+        let changed = self.write(&pasted);
+        self.keep(was, Change::Whole);
+        changed
+    }
+
+    /// Takes out what is between the caret and `end`, or only what is chosen.
+    fn delete_to(&mut self, end: usize) -> bool {
+        let was = self.was();
+        if self.selection().is_none() {
+            self.move_to(end, true);
+        }
+        let changed = self.remove_selection();
+        self.keep(was, Change::Whole);
+        changed
     }
 
     pub fn char(&mut self, ch: char) -> FieldEvent {
@@ -897,6 +1066,95 @@ mod tests {
         let mut bounded = TextField::new("abcdefgh", 5);
         assert_eq!(bounded.text(), "abcde");
         assert_eq!(bounded.char('x'), FieldEvent::Kept);
+    }
+
+    fn typed(words: &str) -> TextField {
+        let mut field = TextField::new("", 0);
+        for ch in words.chars() {
+            field.char(ch);
+        }
+        field
+    }
+
+    #[test]
+    fn undo_takes_back_a_word_at_a_time_and_redo_puts_it_back() {
+        let mut field = typed("casa azul");
+        assert_eq!(press(&mut field, Key::Z, CTRL), FieldEvent::Edited);
+        assert_eq!(field.text(), "casa ");
+        press(&mut field, Key::Z, CTRL);
+        assert_eq!(field.text(), "");
+        assert_eq!(press(&mut field, Key::Z, CTRL), FieldEvent::Kept, "the field's, with nothing left to undo");
+        press(&mut field, Key::Z, CTRL_SHIFT);
+        assert_eq!(press(&mut field, Key::Y, CTRL), FieldEvent::Edited);
+        assert_eq!((field.text(), field.cursor()), ("casa azul", 9));
+        assert!(!field.can_redo());
+        // What is typed after an undo is what goes on.
+        press(&mut field, Key::Z, CTRL);
+        field.char('!');
+        assert!(!field.can_redo());
+        assert_eq!(field.text(), "casa !");
+    }
+
+    #[test]
+    fn undo_brings_back_what_was_typed_over_still_chosen() {
+        let mut field = TextField::new("https://example.com/", 0);
+        field.select_all();
+        for ch in "gi".chars() {
+            field.char(ch);
+        }
+        press(&mut field, Key::Z, CTRL);
+        assert_eq!((field.text(), field.selection()), ("https://example.com/", Some((0, 20))));
+        // Erased letter by letter, they come back together, and not with what was typed before.
+        let mut field = typed("abcd");
+        for _ in 0..3 {
+            press(&mut field, Key::Backspace, NONE);
+        }
+        press(&mut field, Key::Z, CTRL);
+        assert_eq!(field.text(), "abcd");
+        // Letters typed after the caret was moved are another change.
+        press(&mut field, Key::Home, NONE);
+        field.char('x');
+        press(&mut field, Key::Z, CTRL);
+        assert_eq!((field.text(), field.cursor()), ("abcd", 0));
+        // Another text is another thing, and has no past.
+        field.set_text("outra");
+        assert!(!field.can_undo());
+        field.rewrite("mais uma");
+        press(&mut field, Key::Z, CTRL);
+        assert_eq!(field.text(), "outra");
+    }
+
+    #[test]
+    fn a_password_leaves_nothing_to_undo() {
+        let mut engine = TextEngine::default();
+        let mut field = TextField::new("", 0);
+        let mut pixels = vec![0u32; 100 * 20];
+        let style = FieldStyle { face: FontFace::Regular, size_px: 12.0, text: 0xFF_000000, placeholder: 0, selection: 0, caret: 0 };
+        field.draw_hidden(&mut engine, &mut Canvas::new(&mut pixels, 100, 20), RectF::new(0.0, 0.0, 100.0, 20.0), &style, true);
+        for ch in "segredo".chars() {
+            field.char(ch);
+        }
+        assert!(!field.can_undo());
+    }
+
+    #[test]
+    fn the_older_clipboard_keys_and_erasing_to_an_end_work() {
+        let mut clipboard = FakeClipboard::default();
+        let mut field = TextField::new("um dois", 0);
+        press(&mut field, Key::Left, CTRL_SHIFT);
+        field.key(Key::Insert, CTRL, &mut clipboard);
+        assert_eq!(clipboard.0.as_deref(), Some("dois"));
+        field.key(Key::Delete, SHIFT, &mut clipboard);
+        assert_eq!(field.text(), "um ");
+        field.key(Key::Insert, SHIFT, &mut clipboard);
+        assert_eq!(field.text(), "um dois");
+        press(&mut field, Key::Left, CTRL);
+        press(&mut field, Key::Backspace, CTRL_SHIFT);
+        assert_eq!((field.text(), field.cursor()), ("dois", 0));
+        press(&mut field, Key::Z, CTRL);
+        assert_eq!((field.text(), field.selection()), ("um dois", None));
+        press(&mut field, Key::Delete, CTRL_SHIFT);
+        assert_eq!(field.text(), "um ");
     }
 
     /// Draws `field` in a room for ten letters, of six pixels each, that begin at x = 14.

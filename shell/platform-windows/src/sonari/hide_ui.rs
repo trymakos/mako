@@ -220,7 +220,7 @@ impl SonariApp {
 
     /// Draws the bar in Find on Page's layer, which never has both. False when there is none.
     pub(super) fn show_hiding(&mut self) -> bool {
-        let covered = self.privacy.report_open() || self.welcome.open();
+        let covered = self.privacy.report_open() || self.welcome.open() || self.bar_edit.open() || self.print.open();
         let front = self.page_in_front();
         let Some(bar) = self.hiding.as_ref().filter(|bar| !covered && Some(bar.tab) == front) else {
             self.hide_geom = None;

@@ -5,8 +5,11 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::{BLANK_URL, display_address};
-pub use super::favorites::{Bookmark, FolderLine, MOST_DEPTH, Place, Removed, TOP};
+pub use super::favorites::{Bookmark, FavOrder, FolderLine, MOST_DEPTH, Place, Removed, TOP};
 use super::settings::HistoryKept;
+
+/// How much of what a page says of itself is kept, in letters: two short lines show it.
+const MOST_SUMMARY: usize = 240;
 
 /// A page kept to read later.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +20,8 @@ pub struct ReadingItem {
     /// When it was added, in seconds since 1970.
     pub added: i64,
     pub read: bool,
+    /// What the page says of itself, when it was open as it was added.
+    pub summary: String,
 }
 
 /// A page visited, with when it was last and how often.
@@ -233,22 +238,57 @@ impl Library {
                 url: url.to_string(),
                 added: now,
                 read: false,
+                summary: String::new(),
             },
         );
         true
     }
 
+    /// What the page at `url` says of itself, once it was asked: kept short, on one line. False when
+    /// there is nothing to keep, or nowhere.
+    pub fn summarize_reading(&mut self, url: &str, said: &str) -> bool {
+        let words: String = said.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MOST_SUMMARY).collect();
+        let item = self.reading_list.iter_mut().find(|r| same_page(&r.url, url));
+        match item {
+            Some(item) if !words.is_empty() && item.summary != words => {
+                item.summary = words;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Opening an item of the Reading List marks it read.
     pub fn mark_read(&mut self, url: &str) {
+        self.set_read(url, true);
+    }
+
+    pub fn set_read(&mut self, url: &str, read: bool) {
         for item in &mut self.reading_list {
             if same_page(&item.url, url) {
-                item.read = true;
+                item.read = read;
             }
         }
     }
 
     pub fn remove_from_reading_list(&mut self, url: &str) {
         self.reading_list.retain(|r| !same_page(&r.url, url));
+    }
+
+    /// Puts a page of the Reading List before the page at `before`, or after all that is still to be
+    /// read. Whether that moved it.
+    pub fn put_to_read(&mut self, url: &str, before: Option<&str>) -> bool {
+        let Some(from) = self.reading_list.iter().position(|r| same_page(&r.url, url)) else {
+            return false;
+        };
+        let item = self.reading_list.remove(from);
+        let to = match before {
+            Some(before) => self.reading_list.iter().position(|r| same_page(&r.url, before)),
+            None => self.reading_list.iter().rposition(|r| !r.read).map(|last| last + 1),
+        };
+        let to = to.unwrap_or(from);
+        self.reading_list.insert(to, item);
+        to != from
     }
 
     /// Notes a visit to `url` at `now` (seconds since 1970).
@@ -551,10 +591,34 @@ mod tests {
         let mut lib = Library::default();
         assert!(lib.add_to_reading_list("https://a.com/post", "Post", 5));
         assert!(!lib.add_to_reading_list("https://a.com/post/", "Post", 6));
+        assert!(lib.summarize_reading("https://a.com/post", "  What it\n is about "));
+        assert_eq!(lib.reading_list[0].summary, "What it is about");
+        assert!(!lib.summarize_reading("https://a.com/post", " "), "nothing said keeps what is there");
+        assert!(!lib.summarize_reading("https://b.com/", "x"));
+        assert!(lib.summarize_reading("https://a.com/post", &"long ".repeat(200)));
+        assert!(lib.reading_list[0].summary.chars().count() <= MOST_SUMMARY);
         lib.mark_read("https://a.com/post");
         assert!(lib.reading_list[0].read);
         lib.remove_from_reading_list("https://a.com/post");
         assert!(lib.reading_list.is_empty());
+    }
+
+    #[test]
+    fn a_page_to_read_goes_where_it_is_put_past_those_that_were_read() {
+        let mut lib = Library::default();
+        for (n, name) in ["e", "d", "c", "b", "a"].into_iter().enumerate() {
+            lib.add_to_reading_list(&format!("https://{name}.com/"), name, n as i64);
+        }
+        lib.set_read("https://c.com/", true);
+        let order = |lib: &Library| lib.reading_list.iter().map(|r| r.title.clone()).collect::<String>();
+        assert_eq!(order(&lib), "abcde");
+        assert!(lib.put_to_read("https://a.com/", Some("https://d.com/")));
+        assert_eq!(order(&lib), "bcade", "right before the one that comes after it");
+        assert!(lib.put_to_read("https://b.com/", None));
+        assert_eq!(order(&lib), "cadeb", "after the last");
+        assert!(!lib.put_to_read("https://b.com/", None) && !lib.put_to_read("https://z.com/", None));
+        assert!(!lib.put_to_read("https://a.com/", Some("https://z.com/")), "one that is gone moves nothing");
+        assert_eq!(order(&lib), "cadeb");
     }
 
     #[test]

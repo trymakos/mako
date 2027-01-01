@@ -44,10 +44,22 @@
     const r = el.getBoundingClientRect();
     return [r.left, r.top, r.width, r.height];
   };
+  const confirmation = (el) => /confirm|repeat|retype|repita|confirme/i.test([el.name, el.id, labelOf(el)].join(' '));
+  const scope = (el) => formOf(el) || el.closest('[role=form],dialog,[role=dialog]');
+  const passwords = (el) => [...(scope(el) || document).querySelectorAll('input[type=password]')]
+    .filter((f) => takesText(f) && scope(f) === scope(el) && f.getClientRects().length);
+  const purpose = (el) => {
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (el.type !== 'password' || /\b(current-password|new-password|one-time-code|cc-\S+)\b/.test(ac)) return ac;
+    const fields = passwords(el);
+    const registration = fields.length === 2 && fields.some(confirmation)
+      || /\/(register|signup|sign-up|create-account)(\/|$)/i.test(location.pathname);
+    return registration && fields.length <= 2 ? 'new-password' : ac;
+  };
   const about = (el) => ({
     f: idOf(el),
     t: el.type,
-    ac: (el.getAttribute('autocomplete') || '').toLowerCase(),
+    ac: purpose(el),
     n: el.name || el.id || '',
     l: labelOf(el),
     v: el.value,
@@ -86,8 +98,11 @@
   }, true);
   document.addEventListener('input', (e) => {
     const el = target(e);
-    if (e.isTrusted && takesText(el)) edited.add(el);
-    if (el !== current) return;
+    if (e.isTrusted && takesText(el)) {
+      edited.add(el);
+      lastSent = null;
+    }
+    if (el !== current || !e.isTrusted) return;
     post({ k: 'input', f: idOf(el), v: el.value, r: rectOf(el), dpr: window.devicePixelRatio });
   }, true);
   const moved = () => {
@@ -113,15 +128,16 @@
   }, true);
 
   // What a form sends: the fields typed into (or filled) with something in them.
-  let lastSent = '';
+  let lastSent = null;
   const sent = (root, sure) => {
+    if (sure && lastSent === (root || document)) return;
+    if (sure && root instanceof HTMLFormElement && !root.noValidate && root.querySelector(':invalid')) return;
     const fields = [...(root || document).querySelectorAll('input')]
       .filter((el) => takesText(el) && el.value && edited.has(el))
-      .map((el) => ({ t: el.type, ac: (el.getAttribute('autocomplete') || '').toLowerCase(), n: el.name || el.id || '', l: labelOf(el), v: el.value, pw: besidePassword(el) }));
+      .map((el) => ({ t: el.type, ac: purpose(el), n: el.name || el.id || '', l: labelOf(el), v: el.value, pw: besidePassword(el) }));
     if (!fields.length) return;
-    const key = JSON.stringify(fields.map((f) => f.v)) + sure;
-    if (key === lastSent) return;
-    lastSent = key;
+    // A click, Enter and the native submit can all describe one registration.
+    if (sure) lastSent = root || document;
     post({ k: 'submit', fields, sure });
   };
   document.addEventListener('submit', (e) => sent(e.target, true), true);
@@ -138,8 +154,48 @@
     if (!el || !el.isConnected) return;
     setter.call(el, value);
     edited.add(el);
+    lastSent = null;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  // Only the form that requested generation can receive the new value.
+  const random = crypto.getRandomValues.bind(crypto);
+  const generate = (el) => {
+    if (!el || el !== current || el !== document.activeElement || el.type !== 'password'
+        || !takesText(el) || !el.isConnected || !el.getClientRects().length) return false;
+    const group = passwords(el).filter((f) => !/\b(current-password|one-time-code|cc-\S+)\b/.test(purpose(f))
+      && !/current|old[-_ ]?password|senha atual/i.test([f.name, f.id, labelOf(f)].join(' ')));
+    if (!group.includes(el)) return false;
+    const pair = group.length === 2 && (group.some(confirmation) || group.every((f) => purpose(f).includes('new-password')));
+    const local = scope(el) || el.closest('fieldset,section,article') || el.parentElement?.parentElement;
+    const fields = pair && local && local !== document.body && local !== document.documentElement
+      && group.every((f) => local.contains(f)) ? group : [el];
+    const min = Math.max(12, ...fields.map((f) => f.minLength));
+    const max = Math.min(128, ...fields.map((f) => f.maxLength < 0 ? 128 : f.maxLength));
+    if (min > max) return false;
+    const size = Math.min(max, Math.max(min, 20));
+    const checks = fields.map((f) => {
+      const probe = document.createElement('input');
+      probe.type = 'password';
+      probe.pattern = f.pattern || '.*';
+      return probe;
+    });
+    // Rejection sampling avoids bias when the alphabet does not divide 256.
+    for (let attempt = 0; attempt < 128; attempt++) {
+      const alphabet = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789' + (attempt < 96 ? '!@#$%*_-+' : '');
+      const limit = 256 - 256 % alphabet.length;
+      let value = '';
+      for (const byte of random(new Uint8Array(size * 3))) {
+        if (byte < limit) value += alphabet[byte % alphabet.length];
+        if (value.length === size) break;
+      }
+      if (value.length !== size || !/[a-z]/.test(value) || !/[A-Z]/.test(value) || !/[0-9]/.test(value)
+          || (attempt < 96 && !/[^a-z0-9]/i.test(value))) continue;
+      if (checks.some((probe) => { setter.call(probe, value); return probe.validity.patternMismatch; })) continue;
+      for (const f of fields) put(f, value);
+      return fields.every((f) => f.isConnected && f.value === value);
+    }
+    return false;
   };
   const loginFields = (el) => {
     const root = formOf(el) || document;
@@ -242,6 +298,25 @@
         open = !!m.on;
         chosen = !!m.sel;
         break;
+      // The toolbar's button: the list of the field with the keyboard, else of the first to be filled.
+      case 'ask': {
+        const all = [...document.querySelectorAll('input')].filter((el) => takesText(el) && el.getBoundingClientRect().width > 8);
+        const pass = all.find((el) => el.type === 'password');
+        const el = current || (pass && loginFields(pass)[0]) || pass
+          || all.find((el) => /\b(username|email|tel|name|given-name|family-name|street-address|postal-code)\b/.test(purpose(el)));
+        if (!el || !el.isConnected) {
+          post({ k: 'no-form' });
+          break;
+        }
+        el.scrollIntoView({ block: 'nearest' });
+        if (el !== current) el.focus();
+        post(Object.assign({ k: 'focus', click: true, asked: true }, about(el)));
+        break;
+      }
+      case 'generate': {
+        if (m.origin === location.origin && !generate(fieldOf(m.f))) post({ k: 'generation-failed' });
+        break;
+      }
       case 'fill': {
         const el = fieldOf(m.f);
         put(el, m.v);

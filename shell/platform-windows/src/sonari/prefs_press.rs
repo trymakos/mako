@@ -1,17 +1,20 @@
 //! What a click does in the settings: the controls and the pictures, the menu a pop-up opens over
 //! itself, the fields typed in where they are, and a profile made or deleted.
 
+use std::time::Instant;
+
 use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::fill;
 use shell_core::sonari::settings::CapturePlace;
 use shell_core::sonari::{profiles, web_apps};
-use shell_ui::{AnchorPlacement, GlassMenuIcon, MENU_ITEM_HEIGHT_DIPS, WebIcon};
+use shell_ui::{AnchorPlacement, GlassMenuIcon, WebIcon};
 
 use super::extensions_ui::Pick;
 use super::import::File;
 use super::input::{make_default_browser, open_external_url};
 use super::menus::{Action, Builder};
 use super::dialog::{Ask, AskKind};
+use super::glass_slider;
 use super::prefs::{self, AppKey, Control, Key, Pane, PrefHit};
 use super::prefs_lists;
 use super::profile_picks::Of;
@@ -20,32 +23,64 @@ use super::prefs_places::{Kept, Place};
 use super::together::Errand;
 use super::{Damage, SonariApp, Surface};
 use crate::app_window::MakoAppWindow;
+use crate::mac_menu;
 
 /// Chrome's store of extensions.
 const STORE: &str = "https://chromewebstore.google.com/";
 /// Where the words of a menu with ticks start, and those of a pop-up, in DIPs; and where they do when
 /// there is a symbol before them.
-const MENU_WORDS: [f32; 2] = [32.0, 48.0];
+const MENU_WORDS: [f32; 2] = [
+    mac_menu::TITLE_INSET + mac_menu::STATE_COLUMN,
+    mac_menu::TITLE_INSET + mac_menu::STATE_COLUMN + mac_menu::ICON_COLUMN,
+];
 const POPUP_WORDS: [f32; 2] = [12.0, 12.0 + GLYPH_ROOM];
 
 /// Where a menu's own corner goes for its row `chosen` to lie over a pop-up at `rect`, word on word.
 pub(super) fn over(rect: mako_ui::geom::RectF, chosen: usize, marked: bool, s: f32) -> (f32, f32) {
     let marked = usize::from(marked);
-    let (_, inset, _) = shell_ui::concentric_menu_radii(s);
-    let row = (MENU_ITEM_HEIGHT_DIPS * s).round();
+    let inset = (mac_menu::PADDING * s).round();
+    let row = (mac_menu::ROW_HEIGHT * s).round();
     (rect.x + (POPUP_WORDS[marked] - MENU_WORDS[marked]) * s, rect.center_y() - inset - (chosen as f32 + 0.5) * row)
 }
 
 impl SonariApp {
     /// The button went down at `(x, y)`: a pop-up there opens at once, as on the Mac.
-    pub(super) fn choice_press(&mut self, x: f32, y: f32) -> bool {
+    pub(super) fn choice_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
         if self.surface() != Surface::Settings || self.front_sheet().is_some() {
             return false;
         }
         let page = self.prefs_page();
         let hit = self.prefs_geom(&page).hit_on(&page, self.prefs_nav.state.choosing, x, y);
         match hit.filter(|hit| self.prefs_answer(hit)) {
-            Some(PrefHit::Control(key)) => self.open_choice(key),
+            Some(PrefHit::Control(key)) => {
+                let slider = page
+                    .row(key, self.strings())
+                    .filter(|row| !row.off)
+                    .and_then(|row| match &row.control {
+                        Control::Slider { at, .. } => Some(*at),
+                        _ => None,
+                    });
+                let Some(at) = slider else {
+                    return self.open_choice(key);
+                };
+                let place = self
+                    .prefs_geom(&page)
+                    .rows
+                    .iter()
+                    .find(|row| row.key == key)
+                    .map(|row| glass_slider::Place::again(at, row.rect, row.label, self.scale));
+                let Some(place) = place.filter(|place| place.in_reach(x, self.scale)) else {
+                    return false;
+                };
+                self.prefs_search_focused = false;
+                self.prefs_nav.rest_on(PrefHit::Control(key));
+                self.pref_knob.set_reduced_motion(self.reduced_motion());
+                self.pref_knob.track_pointer(Instant::now(), x);
+                self.pref_drag = Some((at, place.track));
+                window.capture_pointer();
+                self.apply_glass_slider(at, place.fraction_at(x));
+                true
+            }
             _ => false,
         }
     }
@@ -177,7 +212,7 @@ impl SonariApp {
             Control::Symbols(chosen) => self.open_marks(Of::Symbols, key, prefs::index_of(&profiles::Symbol::ALL, chosen)),
             Control::Tints(chosen) => self.open_marks(Of::Tints, key, prefs::index_of(&profiles::Tint::ALL, chosen)),
             // Pop-ups answer on the press, and pictures each for itself.
-            Control::Choice(..) | Control::Pictures(..) | Control::Info(_) => {}
+            Control::Choice(..) | Control::Pictures(..) | Control::Info(_) | Control::Slider { .. } => {}
         }
     }
 
@@ -194,7 +229,8 @@ impl SonariApp {
 
     fn press_button(&mut self, window: &mut MakoAppWindow, key: Key) {
         match key {
-            Key::DefaultBrowser => make_default_browser(),
+            // Windows has its own page for both.
+            Key::DefaultBrowser | Key::TorrentsMagnet => make_default_browser(),
             Key::Welcome => self.send(Errand::Welcome),
             Key::PrivacyReport => self.send(Errand::PrivacyReport),
             Key::UpdateNotes => self.send(Errand::News),
@@ -217,6 +253,8 @@ impl SonariApp {
                 let menu = self.import_menu();
                 self.menu_under(key, menu);
             }
+            Key::OpenVault => super::vault::open("focus", ""),
+            Key::VaultImport => self.ask_vault_import(window),
             Key::ImportPasswords => self.ask_import(File::Passwords),
             Key::ExtPackage => self.pending_pick = Some(Pick::Package),
             Key::ExtFolder => self.pending_pick = Some(Pick::Folder),
@@ -357,8 +395,8 @@ mod tests {
     fn the_choice_of_now_lies_over_its_pop_up() {
         for s in [1.0f32, 1.25, 1.5, 2.0] {
             let rect = RectF::new(300.0 * s, 200.0 * s, 333.0 * s, 24.0 * s);
-            let (_, inset, _) = shell_ui::concentric_menu_radii(s);
-            let row = (MENU_ITEM_HEIGHT_DIPS * s).round();
+            let inset = (mac_menu::PADDING * s).round();
+            let row = (mac_menu::ROW_HEIGHT * s).round();
             for (chosen, marked) in [(0, 0), (3, 1), (9, 0)] {
                 let (x, y) = over(rect, chosen, marked == 1, s);
                 assert_eq!(x + MENU_WORDS[marked] * s, rect.x + POPUP_WORDS[marked] * s);

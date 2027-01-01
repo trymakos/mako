@@ -6,6 +6,10 @@
 //! the page is asked what the thing under the mouse shows; its frames too, where players of other
 //! sites are.
 //!
+//! Nor does it say, since its version 159, when a page hides the cursor with the mouse still, as every
+//! player does: it still answers with the arrow, and looks again only as the mouse moves, which is what
+//! brings the player's controls back. Another script in the page and its frames sees to that.
+//!
 //! A game that takes the mouse for itself (Pointer Lock) has no pointer either, and of that the
 //! engine says nothing at all: a script in the page and its frames tells when one takes it, and when
 //! it lets it go. The pointer is back too when who took it is gone, or has another document.
@@ -22,8 +26,9 @@ use webview2_com::{
 use windows_core_wv::{HSTRING, Interface, PWSTR};
 
 const SCRIPT: &str = include_str!("cursor.js");
-/// Runs in every page and frame: who takes the mouse for itself says so.
-pub(super) const POINTER_SCRIPT: &str = include_str!("pointer.js");
+/// Run in every page and frame: who takes the mouse for itself says so, and what is under a mouse that
+/// stopped says whether it shows a cursor.
+pub(super) const POINTER_SCRIPT: &str = concat!(include_str!("pointer.js"), include_str!("cursor_rest.js"));
 /// A page is asked at most this often as the mouse moves.
 const EVERY: Duration = Duration::from_millis(40);
 
@@ -32,6 +37,8 @@ const EVERY: Duration = Duration::from_millis(40);
 pub(super) enum Said {
     /// What is under the mouse shows a cursor.
     Shown,
+    /// It shows none, and the mouse is still.
+    Hidden,
     /// A frame is under the mouse: the page's frames know.
     InFrame,
     /// It took the mouse for itself: there is no pointer until it lets it go.
@@ -68,6 +75,7 @@ impl Takers {
 pub(super) fn said(message: &str) -> Option<Said> {
     match message {
         r#"{"sonari":"cursor"}"# => Some(Said::Shown),
+        r#"{"sonari":"cursor-none"}"# => Some(Said::Hidden),
         r#"{"sonari":"cursor-frame"}"# => Some(Said::InFrame),
         r#"{"sonari":"pointer-taken"}"# => Some(Said::Taken),
         r#"{"sonari":"pointer-free"}"# => Some(Said::Free),
@@ -194,7 +202,7 @@ fn keep(frames: &Weak<Kept>, frame: &ICoreWebView2Frame, told: &(impl Fn(u32, Sa
                     && args.WebMessageAsJson(&mut message).is_ok()
                     && let Some(said) = said(&take_pwstr(message)).filter(|said| *said != Said::InFrame)
                 {
-                    if said != Said::Shown {
+                    if matches!(said, Said::Taken | Said::Free) {
                         has.set(said == Said::Taken);
                     }
                     tell(number, said);
@@ -246,6 +254,7 @@ mod tests {
     #[test]
     fn only_the_cursors_own_messages_are_heard() {
         assert_eq!(said(r#"{"sonari":"cursor"}"#), Some(Said::Shown));
+        assert_eq!(said(r#"{"sonari":"cursor-none"}"#), Some(Said::Hidden));
         assert_eq!(said(r#"{"sonari":"cursor-frame"}"#), Some(Said::InFrame));
         assert_eq!(said(r#"{"sonari":"pointer-taken"}"#), Some(Said::Taken));
         assert_eq!(said(r#"{"sonari":"pointer-free"}"#), Some(Said::Free));
@@ -269,7 +278,7 @@ mod tests {
             assert!(SCRIPT.contains(&format!("{{ sonari: '{name}' }}")));
             assert_eq!(said(&format!("{{\"sonari\":\"{name}\"}}")), Some(heard));
         }
-        for (name, heard) in [("pointer-taken", Said::Taken), ("pointer-free", Said::Free)] {
+        for (name, heard) in [("pointer-taken", Said::Taken), ("pointer-free", Said::Free), ("cursor-none", Said::Hidden), ("cursor", Said::Shown)] {
             assert!(POINTER_SCRIPT.contains(&format!("{{ sonari: '{name}' }}")));
             assert_eq!(said(&format!("{{\"sonari\":\"{name}\"}}")), Some(heard));
         }
@@ -283,7 +292,7 @@ mod tests {
         // Said twice, it is still let go of once.
         assert!(!takers.hear(PAGE_ITSELF, Said::Taken));
         // What is under the mouse says nothing of who has it.
-        assert!(!takers.hear(PAGE_ITSELF, Said::Shown) && !takers.hear(PAGE_ITSELF, Said::InFrame));
+        assert!(!takers.hear(PAGE_ITSELF, Said::Shown) && !takers.hear(PAGE_ITSELF, Said::Hidden) && !takers.hear(PAGE_ITSELF, Said::InFrame));
         assert!(takers.any());
         assert!(takers.hear(PAGE_ITSELF, Said::Free));
         assert!(!takers.any() && !takers.hear(PAGE_ITSELF, Said::Free));

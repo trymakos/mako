@@ -1,5 +1,5 @@
-//! What scrolls in the window glides to where it is sent, on the spring the Finder and Mako's own
-//! Settings scroll on. One thing glides at a time, and whatever else moves it (another page, a list
+//! What scrolls in the window glides to where it is sent, in the time a page of the engine's takes to
+//! get there. One thing glides at a time, and whatever else moves it (another page, a list
 //! that got shorter, something dragged at its edge) takes over from there.
 
 use mako_ui::motion::{DampedSpring, SpringSpec};
@@ -26,10 +26,26 @@ pub(super) enum Scrolls {
     /// A site's own settings.
     Site,
     FavoritesMenu,
+    /// Words of a page in another language.
+    Words,
+    /// The files under the toolbar's Downloads button.
+    DownloadList,
+    /// What the address field opens with nothing typed.
+    StartCard,
+    /// The files of a torrent, on its sheet.
+    TorrentFiles,
+    /// The choices of the print sheet, and its pages.
+    Print,
+    PrintPages,
     /// The tab bar, with more tabs than fit.
     Tabs,
     Widget(WidgetId),
+    /// What Customize Toolbar offers.
+    Customize,
 }
+
+/// It is all but there in 140 ms.
+const GLIDE: SpringSpec = SpringSpec { stiffness: 1150.0, zeta: 1.0, pos_eps: 0.35, vel_eps: 1.5 };
 
 /// What is on its way.
 pub(super) struct Glide {
@@ -45,7 +61,7 @@ pub(super) struct Glide {
 
 impl Default for Glide {
     fn default() -> Self {
-        Self { on: None, spring: DampedSpring::new(0.0, SpringSpec::SMOOTH_SCROLL), put: 0.0, fine: false, over: None }
+        Self { on: None, spring: DampedSpring::new(0.0, GLIDE), put: 0.0, fine: false, over: None }
     }
 }
 
@@ -85,10 +101,14 @@ impl Glide {
             self.on = None;
             return None;
         }
+        // It is shorter than it was: it ends there, and from past its end it comes back.
+        if self.spring.target > most {
+            self.spring.set_target(most);
+        }
         self.spring.step(dt);
         // On whole pixels until it is there: letters between two of them would shimmer.
         let at = if self.spring.is_moving() { self.spring.value.round() } else { self.spring.target };
-        self.put = at.clamp(0.0, most);
+        self.put = at.clamp(0.0, most.max(now));
         if !self.spring.is_moving() {
             self.on = None;
         }
@@ -107,7 +127,7 @@ impl SonariApp {
                 (self.sidebar_scroll, geom.height - geom.list.height)
             }
             Scrolls::Start => (self.start_scroll, page(Surface::Start).and(self.surfaces.start.as_ref())?.1.height - room),
-            Scrolls::Overview => (self.overview_scroll, page(Surface::Overview).map(|()| self.overview_geom().height)? - room),
+            Scrolls::Overview => (self.overview_scroll, page(Surface::Overview).map(|()| self.tiles.grid.most())?),
             Scrolls::Downloads => (self.downloads_scroll, page(Surface::Downloads).and(self.surfaces.downloads.as_ref())?.height - room),
             Scrolls::History => (self.history_scroll, page(Surface::History).and(self.surfaces.history.as_ref())?.height - room),
             Scrolls::Favorites => (self.fav_page.scroll, page(Surface::Favorites).and(self.surfaces.favorites.as_ref())?.height - room),
@@ -120,6 +140,12 @@ impl SonariApp {
             Scrolls::Trackers => self.privacy.panel_scroll()?,
             Scrolls::Site => self.site_panel.as_ref().zip(self.site_geom.as_ref()).map(|(panel, geom)| (panel.scroll, geom.most_scroll))?,
             Scrolls::FavoritesMenu => self.fav_menu.as_ref().zip(self.fav_menu_geom.as_ref()).map(|(menu, geom)| (menu.scroll, geom.most_scroll))?,
+            Scrolls::Words => self.translation.words.as_ref().zip(self.translation.words_geom.as_ref()).map(|(card, geom)| (card.scroll, geom.most_scroll))?,
+            Scrolls::DownloadList => (self.download_list.scroll, self.downloads_geom()?.most_scroll),
+            Scrolls::StartCard => self.start_card.as_ref().zip(self.start_card_geom.as_ref()).map(|(card, geom)| (card.scroll, geom.most_scroll))?,
+            Scrolls::Customize => self.bar_edit.scroll()?,
+            Scrolls::TorrentFiles => self.torrent_scroll()?,
+            Scrolls::Print | Scrolls::PrintPages => self.print.scrolled(what == Scrolls::PrintPages)?,
             Scrolls::Tabs => self.on_bar().then(|| self.bar.scrolled())?,
             Scrolls::Widget(id) => {
                 page(Surface::Start)?;
@@ -133,8 +159,18 @@ impl SonariApp {
         let over = self.glide.over;
         match what {
             Scrolls::Sidebar => self.sidebar_scroll = to,
-            Scrolls::Start => self.start_scroll = to,
-            Scrolls::Overview => self.overview_scroll = to,
+            Scrolls::Start => {
+                self.start_scroll = to;
+                if self.start_scrolled() {
+                    return;
+                }
+            }
+            Scrolls::Overview => {
+                self.overview_scroll = to;
+                if self.overview_scrolled() {
+                    return;
+                }
+            }
             Scrolls::Downloads => self.downloads_scroll = to,
             Scrolls::History => self.history_scroll = to,
             Scrolls::Favorites => self.fav_page.scroll = to,
@@ -175,6 +211,35 @@ impl SonariApp {
                 self.list_dirty = true;
                 return;
             }
+            Scrolls::Words => {
+                if let Some(card) = self.translation.words.as_mut() {
+                    card.scroll = to;
+                }
+                self.list_dirty = true;
+                return;
+            }
+            Scrolls::DownloadList => {
+                self.download_list.scroll = to;
+                self.list_dirty = true;
+                if let Some((x, y)) = over.filter(|_| !self.download_list.by_keys) {
+                    self.download_list_hover(x, y);
+                }
+                return;
+            }
+            Scrolls::Customize => {
+                self.bar_edit.scroll_to(to);
+                self.list_dirty = true;
+                self.mark_chrome();
+            }
+            Scrolls::StartCard => {
+                if let Some(card) = self.start_card.as_mut() {
+                    card.scroll = to;
+                }
+                self.list_dirty = true;
+                return;
+            }
+            Scrolls::TorrentFiles => return self.torrent_scroll_to(to),
+            Scrolls::Print | Scrolls::PrintPages => return self.print_scroll_to(what == Scrolls::PrintPages, to, over),
             Scrolls::Tabs => {
                 self.bar.scroll_to(to);
                 self.lay_out(false);
@@ -228,6 +293,21 @@ impl SonariApp {
         }
     }
 
+    /// The Start Page, `tall` as it is now, may be shorter than it was: scrolled past its end, it goes
+    /// back to it. Whether it is there already, to be laid out again.
+    pub(super) fn back_to_start_end(&mut self, tall: f32) -> bool {
+        let (now, most) = (self.start_scroll, (tall - self.layout.page.height).max(0.0));
+        let held = self.start_moves.is_some() || self.editing.as_ref().is_some_and(|e| e.edit.is_holding());
+        if held || self.glide.end(Scrolls::Start, now) <= most {
+            return false;
+        }
+        // Being arranged it is seen to go; in a window made taller it is just there.
+        let still = self.editing.is_none() || self.reduced_motion();
+        let at = self.glide.send(Scrolls::Start, now, most, still);
+        self.start_scroll = at.unwrap_or(now);
+        at.is_some()
+    }
+
     pub(super) fn step_glide(&mut self, dt: f32) {
         let Some(what) = self.glide.on else {
             return;
@@ -267,6 +347,7 @@ mod tests {
         assert_eq!(glide.end(Scrolls::History, 0.0), 192.0);
         let seen = run(&mut glide, 0.0, 1000.0);
         assert!(seen.len() > 12 && seen[0] < 20.0, "{seen:?}");
+        assert!(seen[16] > 192.0 * 0.93, "as quick as a page: {seen:?}");
         assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "always onwards: {seen:?}");
         assert_eq!(seen.last(), Some(&192.0));
         assert!(!glide.moving() && glide.step(192.0, 1000.0, FRAME).is_none(), "no more frames");
@@ -296,6 +377,21 @@ mod tests {
         // Its list got shorter on the way.
         glide.send(Scrolls::Sidebar, 0.0, 300.0, false);
         assert_eq!(run(&mut glide, 0.0, 120.5).last(), Some(&120.5), "to the very end");
+    }
+
+    #[test]
+    fn past_the_end_it_comes_back_without_a_jump() {
+        let back = |seen: &[f32], from: f32| {
+            assert!(seen[0] > from - 40.0, "no jump: {seen:?}");
+            assert!(seen.windows(2).all(|pair| pair[0] >= pair[1]), "always back: {seen:?}");
+            assert_eq!(seen.last(), Some(&80.0));
+        };
+        let mut glide = Glide::default();
+        assert_eq!(glide.send(Scrolls::Start, 330.0, 80.0, false), None);
+        back(&run(&mut glide, 330.0, 80.0), 330.0);
+        // It got shorter when it was past that already.
+        glide.send(Scrolls::Start, 330.0, 331.0, false);
+        back(&run(&mut glide, 330.0, 80.0), 330.0);
     }
 
     #[test]

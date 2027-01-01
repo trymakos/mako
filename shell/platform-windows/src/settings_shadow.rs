@@ -29,6 +29,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+/// The window of the shadow `owner` is to cast, of this thread's: before `owner` is shown it says
+/// nothing of it ([`cast_by`]).
+pub(crate) fn window_under(owner: HWND) -> Option<HWND> {
+    ATTACHED.with_borrow(|list| {
+        list.iter()
+            .find(|a| a.owner == owner)
+            .map(|a| a.shadow.hwnd)
+    })
+}
+
 thread_local! {
     /// Shadow windows hosted by this thread, keyed by their owner HWND.
     static ATTACHED: RefCell<Vec<Attached>> = const { RefCell::new(Vec::new()) };

@@ -26,18 +26,18 @@ use super::glass;
 use super::glide::Scrolls;
 use super::layout::Hit;
 use super::prefs_lists::profile_name;
-use super::pages::{Entry, PageHit, SideLine, SideRow, SidebarGeom, SidebarList, Sign, LINE_CHEVRON};
+use super::pages::{Entry, Fold, LINE, LINE_CHEVRON, PageHit, SideLine, SideRow, SidebarGeom, SidebarList, Sign, side_chosen};
 use super::scene::{Badge, Scene, field_style};
+use super::side_panel::Shift;
 use super::tab_groups::State;
-use super::toolbar_marks::{Icon, ROOM};
+use super::toolbar_marks::{Icon, ROOM, centring};
 use super::{Damage, SonariApp, command_for, group_marks};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 
-/// In DIPs. A line's height, and how far from its start the middle of a symbol and the words are:
-/// of a set, and of a tab under it.
-const LINE: f32 = 32.0;
+/// In DIPs. How far from a line's start the middle of a symbol and the words are: of a set, and of a
+/// tab under it.
 const SET: (f32, f32) = (21.0, 40.0);
 const TAB: (f32, f32) = (40.0, 56.0);
 /// How far from its end the middles of its buttons are, and how far from there they answer.
@@ -131,6 +131,10 @@ pub(super) struct SideLook<'a> {
     pub(super) beside: Option<u64>,
     /// What the sidebar's glass is over, when that is a profile's own page.
     pub(super) tone: Option<u32>,
+    /// The search of the list that is open, and whether it has the keyboard.
+    pub(super) find: Option<(&'a TextField, bool)>,
+    /// The lines on their way, as one of them opened or closed.
+    pub(super) shift: Option<Shift>,
 }
 
 impl<'a> SideLook<'a> {
@@ -144,6 +148,8 @@ impl<'a> SideLook<'a> {
             held: state.held.filter(|h| h.moved),
             beside: None,
             tone: None,
+            find: None,
+            shift: None,
         }
     }
 }
@@ -175,13 +181,12 @@ impl Scene {
         let lit = set.is_some_and(|set| look.onto == Some(SideLanding::Onto(set)));
         // White on the accent's colour, which is the accent on grey without the keyboard.
         let full = lit || naming.is_some() || line.selected && look.focused;
+        // Safari's lines say nothing of the pointer being on them but by the buttons it brings.
         let over = matches!(hovered, Some(PageHit::Side(k) | PageHit::SideMore(k) | PageHit::SideOpen(k) | PageHit::SideClose(k) | PageHit::SideSound(k)) if k == n) && look.held.is_none();
         if full {
             canvas.fill_rounded_rect(rect, round, palette.blue);
         } else if line.selected {
-            canvas.fill_rounded_rect(rect, round, with_alpha(palette.primary, if dark { 0.16 } else { 0.10 }));
-        } else if over {
-            canvas.fill_rounded_rect(rect, round, with_alpha(palette.primary, 0.06));
+            canvas.fill_rounded_rect(rect, round, side_chosen(palette));
         } else if matches!(line.row, SideRow::Tab { id, .. } if look.beside == Some(id)) {
             canvas.fill_rounded_rect(rect, round, with_alpha(palette.primary, if dark { 0.08 } else { 0.05 }));
         }
@@ -194,13 +199,10 @@ impl Scene {
             _ => false,
         });
         let faint = if held { 0.4 } else { 1.0 };
-        // On a profile's colour only the sign of the line chosen has the accent's: words in it would
-        // not be read there.
-        let accent = with_alpha(palette.blue, faint);
-        let ink = with_alpha(if full { 0xFF_FFFFFF } else if line.selected && look.tone.is_none() { palette.blue } else { palette.primary }, faint);
+        let ink = with_alpha(if full { 0xFF_FFFFFF } else { glass::word_ink(palette) }, faint);
         let quiet = if full { with_alpha(0xFF_FFFFFF, 0.9) } else { palette.secondary };
-        let (side_ink, chevron_ink) = glass::side_ink(dark);
-        let sign_ink = if full { ink } else if line.selected { accent } else { with_alpha(side_ink, faint) };
+        let chevron_ink = glass::side_ink(dark);
+        let sign_ink = if full { ink } else { with_alpha(palette.blue, faint) };
         let (cx, cy) = (rect.x + at.0 * s, rect.center_y());
         match (set, line.glyph) {
             (Some(Some(_)), Some(sign)) => self.side_sign(canvas, sign, cx, cy - s, sign_ink, s),
@@ -213,13 +215,13 @@ impl Scene {
         }
         if let Some((_, field)) = naming {
             let at = field_rect(rect);
-            canvas.fill_rounded_rect(at, (5.0 * s).round(), if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_FFFFFF });
+            canvas.fill_rounded_rect(at, (5.0 * s).round(), if dark { super::night::dusk(super::material::GROUND) } else { 0xFF_FFFFFF });
             field.draw(&mut self.text, canvas, at, &name_style(palette, s), true, "");
             return true;
         }
         // What the pointer brings: the words leave it room.
         let pinned = matches!(line.row, SideRow::Tab { pinned: true, .. });
-        let buttons = over || look.menu == Some(line.row);
+        let buttons = over || look.menu == Some(line.row) || line.selected && set.is_none();
         let room = match line.row {
             SideRow::Set(Some(_)) if buttons => MORE + 10.0,
             SideRow::Set(None) if buttons => CHEVRON + 10.0,
@@ -230,16 +232,17 @@ impl Scene {
         let x = rect.x + at.1 * s;
         let words = RectF::new(x, rect.y, (rect.right() - room * s - x).max(4.0), rect.height);
         let size = (Typography::BODY * s).round();
+        let title_face = if line.selected { FontFace::Semibold } else { FontFace::Regular };
         if line.entry.detail.is_empty() {
-            self.text.draw_text_in_rect(canvas, &line.entry.title, words, FontFace::Regular, size, ink);
+            self.text.draw_text_in_rect(canvas, &line.entry.title, words, title_face, size, ink);
         } else {
-            // A profile's name stands out from how many tabs it has, chosen or not.
-            let (name, rest) = if full { (ink, quiet) } else { (with_alpha(palette.primary, faint), with_alpha(palette.primary, 0.62 * faint)) };
-            let wide = self.text.measure_width(&line.entry.title, FontFace::Regular, size).ceil().min(words.width);
-            self.text.draw_text_in_rect(canvas, &line.entry.title, RectF { width: wide + 1.0, ..words }, FontFace::Regular, size, name);
+            // A profile's name stands out from how many tabs it has, until the line is chosen.
+            let rest = if line.selected || full { ink } else { with_alpha(palette.primary, 0.62 * faint) };
+            let wide = self.text.measure_width(&line.entry.title, title_face, size).ceil().min(words.width);
+            self.text.draw_text_in_rect(canvas, &line.entry.title, RectF { width: wide + 1.0, ..words }, title_face, size, ink);
             let left = words.width - wide;
             if left > 24.0 * s {
-                self.text.draw_text_in_rect(canvas, &line.entry.detail, RectF { x: words.x + wide, width: left, ..words }, FontFace::Regular, size, rest);
+                self.text.draw_text_in_rect(canvas, &line.entry.detail, RectF { x: words.x + wide, width: left, ..words }, title_face, size, rest);
             }
         }
         let mid = |from_end: f32| rect.right() - from_end * s;
@@ -250,7 +253,7 @@ impl Scene {
             }
             let icon = if line.expanded { Icon::Opened } else { Icon::Closed };
             let ink = if full || hovered == Some(PageHit::SideOpen(n)) { mark(PageHit::SideOpen(n)) } else { chevron_ink };
-            self.marks.draw(canvas, icon, rect.right() - LINE_CHEVRON * s, cy - ROOM * 0.5 * s, ink, s);
+        self.marks.draw(canvas, icon, rect.right() - LINE_CHEVRON * s - centring(s) * s, cy - ROOM * 0.5 * s, ink, s);
         } else if pinned {
             let mask = self.glyphs.mask(cup::PIN, (13.0 * s).round() as u32);
             canvas.blit_centered_mask(mask, mid(CLOSE), cy, quiet);
@@ -275,7 +278,16 @@ impl Scene {
 
 /// The symbol of a group of tabs, and of the window's own.
 fn set_sign(set: Option<GroupId>) -> Sign {
-    Sign::Mark(if set.is_some() { Icon::Overview } else { Icon::Laptop })
+    Sign::Mark(if set.is_some() { Icon::Overview } else { this_computer() })
+}
+
+/// The computer Sonari is on, as Safari shows it: one that is carried, or one that stands on a desk.
+fn this_computer() -> Icon {
+    static ICON: std::sync::OnceLock<Icon> = std::sync::OnceLock::new();
+    *ICON.get_or_init(|| {
+        let battery = crate::system_status::query_battery_status_fast(Default::default());
+        if battery.present { Icon::Laptop } else { Icon::Desktop }
+    })
 }
 
 // The lines.
@@ -294,7 +306,11 @@ impl SonariApp {
         if !groups.is_empty() {
             let t = self.strings();
             let title = profile.map_or(t.groups_title.to_string(), |profile| fill(t.groups_title_of, &[&profile_name(profile, t)]));
-            lines.push(plain_line(SideRow::Header, Entry::new(&title, "")));
+            let closed = self.settings().sidebar_groups_closed;
+            lines.push(SideLine { expanded: !closed, ..plain_line(SideRow::Fold(Fold::Groups), Entry::new(&title, "")) });
+            if closed {
+                return lines;
+            }
         }
         for (id, name) in groups {
             self.set_lines(Some(id), &name, &mut lines);
@@ -342,7 +358,7 @@ impl SonariApp {
         self.surfaces.sidebar.as_ref()?.1.get(n).map(|l| l.row)
     }
 
-    fn side_rect(&self, n: usize) -> Option<RectF> {
+    pub(super) fn side_rect(&self, n: usize) -> Option<RectF> {
         self.surfaces.sidebar.as_ref()?.0.rows.get(n).copied()
     }
 
@@ -364,9 +380,11 @@ impl SonariApp {
 
     /// Shows the tabs of `set` in the sidebar, or hides them.
     pub(super) fn toggle_lines(&mut self, set: Option<GroupId>) {
-        if !self.groups.open.remove(&set) && set.is_none_or(|id| self.hold_group(id)) {
-            self.groups.open.insert(set);
-        }
+        self.slide_lines(SideRow::Set(set), |me| {
+            if !me.groups.open.remove(&set) && set.is_none_or(|id| me.hold_group(id)) {
+                me.groups.open.insert(set);
+            }
+        });
         self.damage.mark(Damage::Full);
         // In Vertical the tabs in front go back to their row, or leave it.
         if self.settings().tab_layout == TabLayout::Vertical && set == self.tabs.group() {
@@ -381,6 +399,8 @@ impl SonariApp {
         if !self.prefs.settings.sidebar {
             self.groups.open.clear();
             self.groups.open.insert(self.tabs.group());
+            // As in Safari, it is the set's line that is lit, until another tab comes to the front.
+            self.rest_on_set();
         }
         self.toggle_sidebar(list);
         let open = self.prefs.settings.sidebar;
@@ -407,7 +427,7 @@ fn scrolled_to(scroll: f32, rect: RectF, geom: &SidebarGeom) -> f32 {
 }
 
 pub(super) fn plain_line(row: SideRow, entry: Entry) -> SideLine {
-    SideLine { row, entry, glyph: None, selected: false, expanded: false, depth: 0 }
+    SideLine { row, entry, glyph: None, selected: false, expanded: false, depth: 0, height: LINE, large: None }
 }
 
 // The mouse.
@@ -437,7 +457,9 @@ impl SonariApp {
         match hit {
             PageHit::SideMore(n) => {
                 self.page_pressed = None;
-                self.open_line_menu(n);
+                if !self.open_panel_menu(n) {
+                    self.open_line_menu(n);
+                }
                 true
             }
             PageHit::Side(n) => {
@@ -722,7 +744,7 @@ impl SonariApp {
 
     /// Neither the sidebar nor the toolbar has the keyboard any more.
     pub(super) fn side_leaves_keyboard(&mut self) {
-        if std::mem::take(&mut self.groups.focused) {
+        if std::mem::take(&mut self.groups.focused) | std::mem::take(&mut self.side_panel.finds) {
             self.damage.mark(Damage::Full);
         }
         if self.groups.ring.take().is_some() {
@@ -829,7 +851,7 @@ impl SonariApp {
 
     /// The line after the one lit, or before it, among the groups' and their tabs: it opens.
     fn walk_side(&mut self, window: &mut MakoAppWindow, step: isize) {
-        let lines: Vec<(SideRow, bool)> = self.group_lines().iter().filter(|l| l.row != SideRow::Header).map(|l| (l.row, l.selected)).collect();
+        let lines: Vec<(SideRow, bool)> = self.group_lines().iter().filter(|l| !matches!(l.row, SideRow::Fold(_))).map(|l| (l.row, l.selected)).collect();
         let Some(now) = lines.iter().position(|l| l.1) else {
             return;
         };
@@ -938,7 +960,7 @@ mod tests {
             let palette = super::super::tokens(&shell_core::Appearance::default(), dark);
             let r = RectF::new(10.0, 4.0, 244.0, LINE);
             let mut shot = |row, hovered, look: &SideLook<'_>, selected| {
-                let mut px = vec![if dark { 0xFF_1C1C1F } else { 0xFF_EDEDF0 }; w * h];
+                let mut px = vec![if dark { super::super::material::GROUND } else { 0xFF_EDEDF0 }; w * h];
                 let line = SideLine { glyph: Some(Sign::Mark(Icon::Overview)), selected, ..plain_line(row, Entry::new("Work", "")) };
                 assert!(scene.draw_group_line(&mut Canvas::new(&mut px, w, h), 0, &line, r, &HashMap::new(), hovered, look, &palette, dark));
                 px
@@ -1054,7 +1076,7 @@ mod tests {
         let states: Vec<_> = states.into_iter().map(|state| (state, None)).chain(profiles).collect();
         for s in [1.0f32, 1.5, 2.0] {
             for dark in [false, true] {
-                let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+                let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
                 let (w, h) = ((640.0 * s) as usize, (400.0 * s) as usize);
                 let band = |with: bool| if with { (330.0 * s) as usize } else { (56.0 * s) as usize };
                 let mut sheet: Vec<u32> = Vec::new();
@@ -1063,7 +1085,7 @@ mod tests {
                     let face = face.map(|face| Face { over_page: face.over_page && (!dark || face.tint.is_deep()), ..face });
                     let paged = face.filter(|face| face.over_page).map(|face| (page_colour(face.tint, dark), face.tint.is_deep(), side_colour(face.tint, dark)));
                     let theme = palette;
-                    let (palette, chrome_dark) = paged.map_or((palette, dark), |(_, deep, _)| (Palette::from_appearance(&shell_core::Appearance::default(), deep), deep));
+                    let (palette, chrome_dark) = paged.map_or((palette, dark), |(_, deep, _)| (super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), deep)), deep));
                     let strong = if matches!(beside, Beside::Word(_) | Beside::Profile(_)) { FontFace::Semibold } else { FontFace::Regular };
                     let wide = scene.text.measure_width(word, strong, (Typography::BODY * s).round()).ceil();
                     let beside = match beside {
@@ -1071,6 +1093,7 @@ mod tests {
                         Beside::Named(_) => Beside::Named(wide),
                         Beside::Word(_) => Beside::Word(wide),
                         Beside::Profile(_) => Beside::Profile(wide),
+                        Beside::Nothing => Beside::Nothing,
                     };
                     let input = LayoutInput {
                         width: w as u32,
@@ -1082,14 +1105,15 @@ mod tests {
                         active: tabs.active_index(),
                         favorites: None,
                         sidebar: side.is_some(),
+                        sidebar_width: 240.0,
                         full_screen: false,
                         close_right: false,
                         downloads: false,
                         slide: None,
-                        extensions: 0,
-                        home: false,
-                        favorites_button: false,
-                        privacy_button: false,
+                        extensions: &[],
+                        bar: super::super::layout::plain_bar(),
+                        trackers: 0.0,
+                        glide: None,
                         buttons: Default::default(),
                         drops: &[],
                     };
@@ -1111,7 +1135,8 @@ mod tests {
                         tabs: &tabs,
                         field: &empty,
                         field_focused: false,
-                        completion: None,
+                        slide: Default::default(),
+                        said: None,
                         hovered: *hovered,
                         progress: None,
                         spin: 0.0,
@@ -1123,7 +1148,7 @@ mod tests {
                         full_address: false,
                         doubted: false,
                         add_extension: false,
-                        site_panel_open: false,
+                        site_door: None,
                         translate_open: false,
                         permits: Vec::new(),
                         star: None,
@@ -1144,6 +1169,7 @@ mod tests {
                         overview: false,
                         downloads: None,
                         tint: paged.map(|(colour, _, _)| colour),
+                        chrome_tint: None,
                         buttons: &buttons,
                         glass: shell_core::GlassProfile::default(),
                         asleep: &none,
@@ -1152,9 +1178,10 @@ mod tests {
                         drop_drag: None,
                         drag_torn: false,
                         sliding: false,
+                        toolbar: Default::default(),
                         bar: Default::default(),
                         app: None,
-                        start: StartView { name: word, disabled: false, open: *open, focus: *focus, face, side_dark: Some(dark) },
+                        start: StartView { name: word, disabled: false, open: *open, focus: *focus, face, side_dark: Some(dark), side_tone: paged.and_then(|(_, _, side)| side), flat: false },
                     };
                     scene.draw_chrome(&mut canvas, &layout, &view, &palette, chrome_dark);
                     // The glass of the sidebar over what a window would have behind it.

@@ -7,11 +7,11 @@
 //! (DPAPI), `%APPDATA%\MakoShell\sonari-autofill.dat`.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use mako_ui::canvas::Canvas;
-use mako_ui::color::with_alpha;
 use mako_ui::cupertino as cup;
 use mako_ui::geom::RectF;
 use mako_ui::text::FontFace;
@@ -24,10 +24,10 @@ use shell_core::{InterfaceTheme, SonariStrings};
 use super::dialog::{Answer, Ask, AskKind, Login};
 use super::menu_look::{self, Pill};
 use super::scene::Scene;
-use super::glass_layer::GlassLayer;
+use super::glass_layer::{GlassLayer, Manner, Place};
 use crate::app_window::MakoAppWindow;
 
-const ONE_LINE: f32 = 30.0;
+const ONE_LINE: f32 = menu_look::ROW;
 const TWO_LINES: f32 = 44.0;
 const MOST_ROWS: usize = 8;
 const SHADOW: f32 = super::glass::SHADOW_PAD;
@@ -127,6 +127,7 @@ pub(super) struct PageField {
     pub origin: String,
     pub value: String,
     pub passkey_field: bool,
+    pub one_time_code: bool,
     /// The site asked for no typed entries here (`autocomplete="off"`): saved passwords still are.
     pub quiet: bool,
     /// Where it is, in the window's pixels.
@@ -163,7 +164,7 @@ impl ListGeom {
 fn row_height(offer: &Offer) -> f32 {
     match offer {
         Offer::Entry { .. } => ONE_LINE,
-        Offer::Login { .. } | Offer::Passkey => TWO_LINES,
+        Offer::Login { .. } | Offer::Passkey | Offer::Vault | Offer::VaultNew | Offer::VaultCode => TWO_LINES,
     }
 }
 
@@ -307,18 +308,14 @@ impl Forms {
             let _ = std::fs::create_dir_all(dir);
         }
         let part = self.path.with_extension("dat.part");
-        if std::fs::write(&part, sealed).is_ok() && std::fs::rename(&part, &self.path).is_ok() {
+        // It waits for the disk: a power cut would leave it blank, and it is seldom written.
+        let written = std::fs::File::create(&part).and_then(|mut file| {
+            file.write_all(&sealed)?;
+            file.sync_all()
+        });
+        if written.is_ok() && std::fs::rename(&part, &self.path).is_ok() {
             self.seen = modified(&self.path);
         }
-    }
-
-    pub(super) fn moving(&self) -> bool {
-        self.pill.moving()
-    }
-
-    pub(super) fn step(&mut self, dt: f32) {
-        self.pill.step(dt);
-        self.dirty = true;
     }
 
     /// Where the mouse is Sonari's over the page.
@@ -392,7 +389,17 @@ impl super::SonariApp {
             self.rest_pointer();
         }
         match kind {
-            "focus" => self.form_focus(tab, &origin, &m),
+            "generation-failed" if self.tabs.active_id() == Some(tab) && self.settings().mako_passwords => {
+                self.say(self.strings().vault_generate_failed);
+            }
+            "focus" => {
+                self.form_focus(tab, &origin, &m);
+                // Asked for by the toolbar's button, which is not to seem dead when nothing is kept.
+                if m.get("asked").and_then(Value::as_bool) == Some(true) && self.forms.offers.is_empty() {
+                    self.say(self.strings().bar_no_form);
+                }
+            }
+            "no-form" if self.tabs.active_id() == Some(tab) => self.say(self.strings().bar_no_form),
             "input" => self.form_input(tab, &m),
             "blur" => {
                 if self.forms.field.as_ref().is_some_and(|f| f.tab == tab) {
@@ -429,7 +436,7 @@ impl super::SonariApp {
     }
 
     /// A field's rectangle in the page in front (CSS pixels at `dpr`), in the window's pixels.
-    fn field_rect(&self, m: &Value) -> Option<RectF> {
+    pub(super) fn field_rect(&self, m: &Value) -> Option<RectF> {
         let r = m.get("r")?.as_array()?;
         let n = |i: usize| r.get(i).and_then(Value::as_f64).map(|v| v as f32);
         let dpr = m.get("dpr").and_then(Value::as_f64).unwrap_or(1.0) as f32 * self.web.front_dot();
@@ -479,6 +486,7 @@ impl super::SonariApp {
             name: field.name.clone(),
             origin: origin.to_string(),
             value: m.get("v").and_then(Value::as_str).unwrap_or_default().to_string(),
+            one_time_code: field.autocomplete.split_whitespace().any(|t| t == "one-time-code"),
             passkey_field: field.takes_passkey() || kind == FieldKind::Username,
             quiet: field.keeps_nothing(),
             rect,
@@ -511,13 +519,27 @@ impl super::SonariApp {
     /// Works out the lines for the field in front, and closes the list when there are none.
     pub(super) fn refresh_offers(&mut self) {
         let set = &self.prefs.settings;
-        self.forms.offers = match &self.forms.field {
+        let mut offers = match &self.forms.field {
             Some(f) if self.forms.own() && Some(f.tab) == self.tabs.active_id() => {
                 let passkey = f.passkey_field && self.forms.passkeys.contains(&f.tab);
                 self.forms.store.offers(f.kind, &f.name, &f.origin, &f.value, set.save_passwords, set.autofill_forms && !f.quiet, passkey)
             }
             _ => Vec::new(),
         };
+        // With the vault in charge the browser's saved logins are only its fallback for when the
+        // integration is turned off or the companion is missing: a password is filled from the vault.
+        if self.vault_on() {
+            offers.retain(|offer| !matches!(offer, Offer::Login { .. }));
+        }
+        self.forms.offers = offers;
+        if set.mako_passwords && let Some(f) = &self.forms.field
+            && self.vault_host(f.tab).is_some()
+            && self.engine_url(f.tab).and_then(|url| origin_of(&url)).as_ref() == Some(&f.origin)
+            && let Some(offer) = super::vault::offer(f.kind, f.one_time_code)
+        {
+            self.forms.offers.truncate(MOST_ROWS - 1);
+            self.forms.offers.push(offer);
+        }
         self.forms.offers.truncate(MOST_ROWS);
         if self.forms.offers.is_empty() {
             self.forms.selected = None;
@@ -596,6 +618,21 @@ impl super::SonariApp {
                 self.forms.store.used_login(&login.origin, &login.username, now());
                 self.forms.save();
             }
+            Some(offer @ (Offer::Vault | Offer::VaultNew | Offer::VaultCode)) => {
+                if self.settings().mako_passwords && let Some(host) = self.vault_host(field.tab)
+                    && self.engine_url(field.tab).and_then(|url| origin_of(&url)).as_ref() == Some(&field.origin)
+                {
+                    match offer {
+                        Offer::Vault => self.vault_fill(&field),
+                        Offer::VaultNew => {
+                            self.web.post_json(field.tab, &json!({
+                                "sonari": "af", "k": "generate", "f": field.id, "origin": field.origin
+                            }).to_string());
+                        }
+                        _ => super::vault::open("codes", &host),
+                    }
+                }
+            }
             Some(Offer::Passkey) => {
                 // Windows' dialog needs the page to have the keyboard.
                 self.web.focus(field.tab);
@@ -603,6 +640,9 @@ impl super::SonariApp {
             }
             None => {
                 self.forms.close_list();
+                if let Some(layer) = self.forms.layer.as_mut() {
+                    layer.send_off();
+                }
                 self.open_settings(window, super::prefs::Pane::AutoFill);
                 return;
             }
@@ -624,6 +664,7 @@ impl super::SonariApp {
         let sure = m.get("sure").and_then(Value::as_bool).unwrap_or(false);
         let mut changed = false;
         let mut asked = None;
+        let mut email = None;
         let (mut username, mut password, mut new_password) = (None, None, None);
         for item in m.get("fields").and_then(Value::as_array).into_iter().flatten() {
             let field = field_of(item);
@@ -633,6 +674,9 @@ impl super::SonariApp {
                 FieldKind::CurrentPassword => password = Some(value),
                 FieldKind::NewPassword => new_password = Some(value),
                 _ => {
+                    if matches!(kind, FieldKind::Email | FieldKind::Username) && value.contains('@') {
+                        email = Some(value.trim().to_owned());
+                    }
                     if kind == FieldKind::Username {
                         username = Some(value.clone());
                     }
@@ -644,6 +688,7 @@ impl super::SonariApp {
                 }
             }
         }
+        username = login_identifier(username, email, new_password.is_some(), password.is_some());
         if let Some(user) = &username {
             self.forms.users.insert(tab, (origin.to_string(), user.clone(), at));
         }
@@ -677,6 +722,12 @@ impl super::SonariApp {
         }
         self.forms.dirty = true;
         if let Some(login) = asked {
+            if self.sheets.iter().any(|sheet| sheet.ask.tab == tab
+                && matches!(&sheet.ask.kind, AskKind::Password(old) if old.origin == login.origin
+                    && old.username == login.username && old.password == login.password))
+            {
+                return;
+            }
             // Tried again on the same page: only the last one is asked about.
             self.sheets.retain(|s| s.ask.tab != tab || !matches!(s.ask.kind, AskKind::Password(_)));
             let ask = Ask {
@@ -698,6 +749,7 @@ impl super::SonariApp {
                 self.forms.refresh();
                 self.forms.store.save_login(&login.origin, &login.username, &login.password, now());
                 self.forms.save();
+                self.vault_save(&login.origin, &login.username, &login.password);
             }
             Answer::Block => {
                 self.forms.refresh();
@@ -821,11 +873,12 @@ impl super::SonariApp {
                 Some(_) => Some(local(geom.settings)),
                 None => None,
             };
-            self.forms.pill.aim(aim, !self.reduced_motion());
+            self.forms.pill.aim(aim);
             self.scene.draw_autofill(&mut self.forms.pixels, &geom, &self.forms.offers, &self.forms.pill, strings, &palette, s);
             let glass = super::glass::panel_glass(geom.panel, geom.canvas, menu_look::radii(s).0);
             if let Some(layer) = self.forms.layer.as_mut() {
-                let _ = layer.show_panel(geom.canvas.x as i32, geom.canvas.y as i32, w as u32, h as u32, &self.forms.pixels, Some(glass));
+                let place = Place { x: geom.canvas.x as i32, y: geom.canvas.y as i32, width: w as u32, height: h as u32 };
+                let _ = layer.show_as(Manner::Menu, place, &self.forms.pixels, glass);
             }
             self.forms.list = Some(geom);
         } else {
@@ -833,7 +886,7 @@ impl super::SonariApp {
                 layer.hide();
             }
             self.forms.list = None;
-            self.forms.pill.reset();
+            self.forms.pill.aim(None);
         }
         // The page's keys go to the list while it is up.
         let chosen = self.forms.selected.is_some();
@@ -872,18 +925,21 @@ impl Scene {
         let small = (Typography::FOOTNOTE * s).round();
         for (offer, &row) in offers.iter().zip(&geom.rows) {
             let row = shift(row);
-            let icon_x = row.x + 18.0 * s;
-            let x = row.x + 36.0 * s;
-            let room = (row.right() - x - 10.0 * s).max(4.0);
+            let icon_x = row.x + (menu_look::INSIDE + 8.0) * s;
+            let x = row.x + (menu_look::INSIDE + menu_look::ICON) * s;
+            let room = (row.right() - x - menu_look::INSIDE * s).max(4.0);
             let (glyph, title, detail) = match offer {
                 Offer::Entry { value, .. } => (cup::CLOCK, value.as_str(), None),
                 Offer::Login { username, .. } => (cup::LOCK_FILL, username.as_str(), Some(strings.autofill_saved_password)),
+                Offer::Vault => (cup::LOCK_SHIELD, strings.vault_login, Some(strings.pane_passwords)),
+                Offer::VaultCode => (cup::LOCK_SHIELD, strings.vault_code, Some(strings.pane_passwords)),
+                Offer::VaultNew => (cup::LOCK_SHIELD, strings.vault_new, Some(strings.app_title)),
                 Offer::Passkey => (cup::LOCK_SHIELD, strings.autofill_passkey, Some(strings.autofill_passkey_detail)),
             };
             // A login without a user name still says what it is.
             let title = if title.is_empty() { strings.autofill_saved_password } else { title };
             let mask = self.glyphs.mask(glyph, (13.0 * s).round() as u32);
-            canvas.blit_centered_mask(mask, icon_x, row.center_y(), pill.ink(row, with_alpha(palette.primary, 0.55)));
+            canvas.blit_centered_mask(mask, icon_x, row.center_y(), pill.ink(row, palette.primary));
             match detail {
                 None => {
                     self.text.draw_text_in_rect(&mut canvas, title, RectF::new(x, row.y, room, row.height), FontFace::Regular, body, pill.ink(row, palette.primary));
@@ -897,11 +953,14 @@ impl Scene {
             }
         }
         let rule_y = (geom.rule - geom.canvas.y).round();
-        let (_, inset, _) = menu_look::radii(s);
-        canvas.fill_rect(RectF::new(panel.x + inset + 10.0 * s, rule_y, panel.width - inset * 2.0 - 20.0 * s, s.max(1.0).round()), palette.separator);
+        let ends = (crate::mac_menu::SEPARATOR_END * s).round();
         let settings = shift(geom.settings);
-        let room = RectF::new(settings.x + 36.0 * s, settings.y, settings.width - 46.0 * s, settings.height);
-        self.text.draw_text_in_rect(&mut canvas, strings.autofill_settings, room, FontFace::Regular, body, pill.ink(settings, palette.secondary));
+        let before = (menu_look::INSIDE + menu_look::ICON) * s;
+        // From where the words start, as in a menu.
+        let from = settings.x + before;
+        canvas.fill_rect(RectF::new(from, rule_y, panel.right() - ends - from, s.max(1.0).round()), palette.separator);
+        let room = RectF::new(settings.x + before, settings.y, settings.width - before - menu_look::INSIDE * s, settings.height);
+        self.text.draw_text_in_rect(&mut canvas, strings.autofill_settings, room, FontFace::Regular, body, pill.ink(settings, palette.primary));
     }
 }
 
@@ -926,9 +985,27 @@ fn select_row(v: &Value) -> Option<super::menus::SelectRow> {
     })
 }
 
+fn login_identifier(username: Option<String>, email: Option<String>, new: bool, current: bool) -> Option<String> {
+    match (new, current) {
+        (true, false) => email.or(username),
+        (_, true) => username.or(email),
+        _ => username,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_prefers_email_but_login_preserves_username() {
+        let email = Some("ana@example.test".to_owned());
+        let name = Some("ana".to_owned());
+        assert_eq!(login_identifier(name.clone(), email.clone(), true, false), email);
+        assert_eq!(login_identifier(name.clone(), email.clone(), false, true), name);
+        assert_eq!(login_identifier(None, email.clone(), false, true), email);
+        assert_eq!(login_identifier(None, email, false, false), None);
+    }
 
     fn offers() -> Vec<Offer> {
         vec![
@@ -995,12 +1072,12 @@ mod tests {
         let strings = sonari_strings_in(Language::PtBr);
         for (dark, scale) in [(false, 1.0), (true, 1.0), (false, 2.0), (true, 2.0)] {
             let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
-            let palette = super::super::glass_layer::inks(Palette::from_appearance(&shell_core::Appearance::default(), dark));
+            let palette = super::super::glass_layer::inks(super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark)));
             let page = RectF::new(0.0, 0.0, 640.0 * scale, 420.0 * scale);
             let field = RectF::new(40.0 * scale, 20.0 * scale, 320.0 * scale, 36.0 * scale);
             let g = list_geometry(field, page, &offers(), scale);
             let mut pill = Pill::default();
-            pill.aim(Some(RectF::new(g.rows[1].x - g.canvas.x, g.rows[1].y - g.canvas.y, g.rows[1].width, g.rows[1].height)), false);
+            pill.aim(Some(RectF::new(g.rows[1].x - g.canvas.x, g.rows[1].y - g.canvas.y, g.rows[1].width, g.rows[1].height)));
             let (w, h) = (g.canvas.width as usize, g.canvas.height as usize);
             let mut px = vec![0u32; w * h];
             scene.draw_autofill(&mut px, &g, &offers(), &pill, strings, &palette, scale);

@@ -5,8 +5,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod sheet;
+mod stage;
 mod welcome;
 pub(crate) use sheet::{Edge, Sheet, SheetLayer};
+pub(crate) use stage::{StageLayer, Travel};
 pub(crate) use welcome::{Slide, WelcomeLayer, WelcomePanel};
 
 use shell_core::{DockThemeMode, GlassProfile, ScreenRect};
@@ -647,25 +649,30 @@ impl HostBackdrop {
     }
 
     /// A new visual above the window's glass and its drawn content, clipped with them to the
-    /// window's corners, for what another engine renders into it.
+    /// window's corners, for what another engine renders into it. It is in one of its own, which cuts
+    /// it while it moves ([`StageLayer`]).
     pub(crate) fn add_top_container(&self) -> Result<ContainerVisual> {
-        let visual = self.compositor.CreateContainerVisual()?;
-        self.root.Children()?.InsertAtTop(&visual)?;
+        let (frame, visual) = (self.compositor.CreateContainerVisual()?, self.compositor.CreateContainerVisual()?);
+        frame.Children()?.InsertAtTop(&visual)?;
+        self.root.Children()?.InsertAtTop(&frame)?;
         Ok(visual)
     }
 
     /// What changes the colours the window drew, under whatever lies over them. Hidden until shown.
     pub(crate) fn add_wash(&self) -> Result<Wash> {
         let visual = self.compositor.CreateSpriteVisual()?;
-        let size = ONE_PIXEL;
-        let surface = DrawingSurface::new(&self.graphics, size)?;
-        let picture = self.compositor.CreateSurfaceBrushWithSurface(&surface.surface)?;
-        picture.SetStretch(CompositionStretch::Fill)?;
-        picture.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
-        let kept = DrawingSurface::new(&self.graphics, ONE_PIXEL)?;
-        kept.upload(ONE_PIXEL, &[0])?;
-        let keeps = kept.brush(&self.compositor)?;
-        let [light, dark] = [false, true].map(|dark| create_wash_brush(&self.compositor, &picture, &keeps, dark));
+        let stretched = || -> Result<(DrawingSurface, CompositionSurfaceBrush)> {
+            let surface = DrawingSurface::new(&self.graphics, ONE_PIXEL)?;
+            let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface.surface)?;
+            brush.SetStretch(CompositionStretch::Fill)?;
+            brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+            Ok((surface, brush))
+        };
+        let ((added, everywhere), (inside, within)) = (stretched()?, stretched()?);
+        let mask = DrawingSurface::new(&self.graphics, ONE_PIXEL)?;
+        mask.upload(ONE_PIXEL, &[0])?;
+        let masks = mask.brush(&self.compositor)?;
+        let [light, dark] = [false, true].map(|dark| create_wash_brush(&self.compositor, [&everywhere, &within, &masks], dark));
         let brushes = [light?, dark?];
         visual.SetBrush(&brushes[0])?;
         let clip = self.compositor.CreateInsetClip()?;
@@ -676,11 +683,12 @@ impl HostBackdrop {
             visual,
             brushes,
             dark: false,
-            surface,
-            size,
-            kept,
-            keeps,
-            keeping: None,
+            added,
+            size: ONE_PIXEL,
+            inside,
+            inside_size: ONE_PIXEL,
+            mask,
+            masks,
             clip,
             compositor: self.compositor.clone(),
             clear: Rc::clone(&self.clear),
@@ -690,6 +698,18 @@ impl HostBackdrop {
 
     pub(crate) fn set_opacity(&self, opacity: f32) -> Result<()> {
         self.root.SetOpacity(opacity.clamp(0.0, 1.0))
+    }
+
+    /// Fades all of it away over `seconds`, easing in and out, once `after` has passed, by the
+    /// compositor alone.
+    pub(crate) fn fade_out(&self, after: f32, seconds: f32) -> Result<()> {
+        let span = |seconds: f32| windows::Foundation::TimeSpan { duration: (seconds * 1e7) as i64 };
+        let ease = self.compositor.CreateCubicBezierEasingFunction(Vector2::new(0.42, 0.0), Vector2::new(0.58, 1.0))?;
+        let fade = self.compositor.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+        fade.SetDelayTime(span(after))?;
+        fade.SetDuration(span(seconds.max(0.001)))?;
+        self.root.StartAnimation(&HSTRING::from("Opacity"), &fade)
     }
 
     /// The driver took away the device it was drawn with: from now on it is with `dxgi`. The visuals
@@ -854,20 +874,28 @@ pub(crate) struct Wash {
     /// For what is light, and for what is dark.
     brushes: [CompositionEffectBrush; 2],
     dark: bool,
-    surface: DrawingSurface,
+    /// What is added, and what is added instead of it where `mask` is.
+    added: DrawingSurface,
     size: SizeInt32,
-    /// The discs it leaves alone, their brush, and which they are.
-    kept: DrawingSurface,
-    keeps: CompositionSurfaceBrush,
-    keeping: Option<Discs>,
+    inside: DrawingSurface,
+    inside_size: SizeInt32,
+    mask: DrawingSurface,
+    masks: CompositionSurfaceBrush,
     clip: InsetClip,
     compositor: Compositor,
     clear: Rc<Cell<bool>>,
     shown: bool,
 }
 
-/// Where each of a row of discs begins across, where they begin down, and how large they are.
-pub(crate) type Discs = ([i32; 3], i32, i32);
+/// Where a [`Wash`] goes, in pixels of the window: from `x` for `width`, and up from `bottom`, each
+/// row `grain` tall.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WashPlace {
+    pub x: f32,
+    pub width: f32,
+    pub bottom: f32,
+    pub grain: f32,
+}
 
 impl Wash {
     /// How long it takes to come and to go.
@@ -888,49 +916,43 @@ impl Wash {
         Ok(())
     }
 
-    /// Leaves `discs` of the window as they are.
-    pub(crate) fn keep(&mut self, discs: Option<Discs>) -> Result<()> {
-        if discs == self.keeping {
-            return Ok(());
-        }
-        let size = discs.map_or(ONE_PIXEL, |(across, _, tall)| SizeInt32 { Width: across[2] - across[0] + tall, Height: tall });
-        let mut pixels = vec![0; (size.Width * size.Height) as usize];
-        if let Some((across, _, tall)) = discs {
-            let middle = tall as f32 / 2.0;
-            for (n, pixel) in pixels.iter_mut().enumerate() {
-                let (x, y) = (n as i32 % size.Width, n as i32 / size.Width);
-                let near = across.iter().map(|left| (x - (left - across[0])) as f32 + 0.5 - middle).map(|dx| dx.hypot(y as f32 + 0.5 - middle)).fold(f32::MAX, f32::min);
-                let held = (middle + 0.5 - near).clamp(0.0, 1.0);
-                *pixel = (((held * 255.0).round() as u32) << 24) | ((held * 128.0).round() as u32 * 0x01_0101);
-            }
-        }
-        self.kept.surface.Resize(size)?;
-        self.kept.upload(size, &pixels)?;
-        self.keeping = discs;
-        Ok(())
-    }
-
-    /// Adds `pixels`, opaque, to what is there: half of a channel changes nothing, less makes it
-    /// darker and more lighter. They are `size` across and down, one of them more on each side than
-    /// is seen, and are stretched from `x` for `width` and up from `bottom`, each `grain` tall.
-    pub(crate) fn put(&mut self, x: f32, width: f32, bottom: f32, grain: f32, size: (usize, usize), pixels: &[u32]) -> Result<()> {
-        let (across, down) = size;
-        if across < 3 || down < 3 || pixels.len() < across * down {
+    /// Where its second picture is seen and not the first: the white of `pixels`, premultiplied,
+    /// `width` by `height` from the window's top left.
+    pub(crate) fn mask(&mut self, (width, height): (usize, usize), pixels: &[u32]) -> Result<()> {
+        if width == 0 || height == 0 || pixels.len() < width * height {
             return Err(E_INVALIDARG.into());
         }
+        let size = SizeInt32 { Width: width as i32, Height: height as i32 };
+        self.mask.surface.Resize(size)?;
+        self.mask.upload(size, pixels)
+    }
+
+    /// Adds the two pictures, opaque, to what is there: half of a channel changes nothing, less makes
+    /// it darker and more lighter. `added` is `size` across and down, one of them more on each side
+    /// than is seen; `inside` has two rows for each of its.
+    pub(crate) fn put(&mut self, place: WashPlace, size: (usize, usize), added: &[u32], inside: &[u32]) -> Result<()> {
+        let (across, down) = size;
+        if across < 3 || down < 3 || added.len() < across * down || inside.len() < across * down * 2 {
+            return Err(E_INVALIDARG.into());
+        }
+        let WashPlace { x, width, bottom, grain } = place;
         let size = SizeInt32 { Width: across as i32, Height: down as i32 };
         if size != self.size {
-            self.surface.surface.Resize(size)?;
+            self.added.surface.Resize(size)?;
             self.size = size;
         }
-        self.surface.upload(size, pixels)?;
+        let finer = SizeInt32 { Height: size.Height * 2, ..size };
+        if finer != self.inside_size {
+            self.inside.surface.Resize(finer)?;
+            self.inside_size = finer;
+        }
+        self.added.upload(size, added)?;
+        self.inside.upload(finer, inside)?;
         let column = width / (across - 2) as f32;
         let top = bottom - (down - 1) as f32 * grain;
         self.visual.SetSize(Vector2::new(across as f32 * column, down as f32 * grain))?;
         self.visual.SetOffset(windows_numerics::Vector3::new(x - column, top, 0.0))?;
-        if let Some((across, down, _)) = self.keeping {
-            self.keeps.SetOffset(Vector2::new(across[0] as f32 - (x - column), down as f32 - top))?;
-        }
+        self.masks.SetOffset(Vector2::new(column - x, -top))?;
         self.clip.SetLeftInset(column)?;
         self.clip.SetRightInset(column)?;
         self.clip.SetTopInset((-top).max(0.0))?;
@@ -1442,37 +1464,37 @@ fn create_glass_brush(
     Ok(brush)
 }
 
-/// What is behind, with `picture` added to it but for half of each channel, and `keeps` left out. The
-/// more the lighter what is behind is, or the darker when it is `dark`: what is written there keeps
-/// its colour.
-fn create_wash_brush(
-    compositor: &Compositor,
-    picture: &CompositionSurfaceBrush,
-    keeps: &CompositionSurfaceBrush,
-    dark: bool,
-) -> Result<CompositionEffectBrush> {
+/// What is behind, with a picture added to it but for half of each channel: the first of them, and the
+/// second where the third is. The more the lighter what is behind is, or the darker when it is `dark`:
+/// what is written there keeps its colour.
+fn create_wash_brush(compositor: &Compositor, pictures: [&CompositionSurfaceBrush; 3], dark: bool) -> Result<CompositionEffectBrush> {
     const HALF: f32 = 128.0 / 255.0;
-    let (behind, added, kept) = (HSTRING::from("Behind"), HSTRING::from("Added"), HSTRING::from("Kept"));
+    let behind = HSTRING::from("Behind");
+    let names = ["Added", "Inside", "Mask"].map(HSTRING::from);
+    let source = |name: &HSTRING| CompositionEffectSourceParameter::Create(name).map(EffectSource::Backdrop);
+    let within = effect(
+        CLSID_D2D1ArithmeticComposite,
+        vec![EffectProperty::Float4([1.0, 0.0, 0.0, 0.0]), EffectProperty::Bool(true)],
+        vec![source(&names[1])?, source(&names[2])?],
+    );
     let rest = effect(
         CLSID_D2D1Composite,
         vec![EffectProperty::UInt(D2D1_COMPOSITE_MODE_SOURCE_OVER.0 as u32)],
-        vec![
-            EffectSource::Backdrop(CompositionEffectSourceParameter::Create(&added)?),
-            EffectSource::Backdrop(CompositionEffectSourceParameter::Create(&kept)?),
-        ],
+        vec![source(&names[0])?, EffectSource::Effect(within)],
     );
     // Of the one times the other, of what is behind, of what is added, and then this much more.
     let parts = if dark { [-1.0, 1.0 + HALF, 1.0, -HALF] } else { [1.0, 1.0 - HALF, 0.0, 0.0] };
     let sum = effect(
         CLSID_D2D1ArithmeticComposite,
         vec![EffectProperty::Float4(parts), EffectProperty::Bool(true)],
-        vec![EffectSource::Backdrop(CompositionEffectSourceParameter::Create(&behind)?), EffectSource::Effect(rest)],
+        vec![source(&behind)?, EffectSource::Effect(rest)],
     )
     .into_interface::<IGraphicsEffect>();
     let brush = compositor.CreateEffectFactory(&sum)?.CreateBrush()?;
     brush.SetSourceParameter(&behind, &compositor.CreateBackdropBrush()?)?;
-    brush.SetSourceParameter(&added, picture)?;
-    brush.SetSourceParameter(&kept, keeps)?;
+    for (name, picture) in names.iter().zip(pictures) {
+        brush.SetSourceParameter(name, picture)?;
+    }
     Ok(brush)
 }
 

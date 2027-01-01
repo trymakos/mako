@@ -148,11 +148,11 @@ impl Tint {
         Some(match self {
             Self::None => return None,
             Self::Cyan => [0xFF_4EC7E9, 0xFF_92FAFB, 0xFF_4DC5DE],
-            Self::Purple => [0xFF_D486FC, 0xFF_EA89FF, 0xFF_C899FB],
+            Self::Purple => [0xFF_D486FC, 0xFF_EA89FF, 0xFF_BF95FD],
             Self::Orange => [0xFF_FBA47B, 0xFF_FFD7AC, 0xFF_F79877],
             Self::Slate => [0xFF_9EB8BD, 0xFF_D8F3F9, 0xFF_9BB4B8],
             Self::Lilac => [0xFF_B8A6B8, 0xFF_FCEAFD, 0xFF_B1A5B3],
-            Self::Blue => [0xFF_76A4FB, 0xFF_1273D7, 0xFF_79BFFB],
+            Self::Blue => [0xFF_76A4FB, 0xFF_1273D7, 0xFF_71B1FE],
             Self::Pink => [0xFF_ED709E, 0xFF_D94B74, 0xFF_E78BA8],
             Self::Yellow => [0xFF_DFBE67, 0xFF_FFE78C, 0xFF_DEB06B],
             Self::Sage => [0xFF_B0C1AA, 0xFF_DFF2DA, 0xFF_AFBAA7],
@@ -160,7 +160,7 @@ impl Tint {
             Self::Violet => [0xFF_B08CFD, 0xFF_957EF6, 0xFF_ADB1F9],
             Self::Red => [0xFF_FA8F81, 0xFF_C44135, 0xFF_FA9F97],
             Self::Lime => [0xFF_C4CD78, 0xFF_E8ED99, 0xFF_C6BD79],
-            Self::Green => [0xFF_A5CD84, 0xFF_CBEEAA, 0xFF_A8BC7F],
+            Self::Green => [0xFF_A5CD84, 0xFF_CBEEAA, 0xFF_A4D485],
             Self::Graphite => [0xFF_808080, 0xFF_424242, 0xFF_7F7F7F],
         })
     }

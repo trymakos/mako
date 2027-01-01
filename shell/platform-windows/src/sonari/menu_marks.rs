@@ -57,6 +57,8 @@ pub(super) enum Shape {
     Cog(Point, f32, f32, f32),
     /// An oval's outline: its middle, and its radius across and down.
     Oval(Point, f32, f32),
+    /// A spark: four points, each side a quarter of a circle drawn in. Its middle and how far it goes.
+    Spark(Point, f32),
     /// The outline round several thick lines together: each with its ends and its radius.
     Round(Vec<(Point, Point, f32)>),
 }
@@ -102,6 +104,10 @@ impl Stroke {
                 let far = (x / across).hypot(y / down);
                 let steep = (x / (across * across)).hypot(y / (down * down)).max(1e-3);
                 along((far * (far - 1.0) / steep).abs())
+            }
+            Shape::Spark(middle, far) => {
+                let (x, y) = ((p.0 - middle.0).abs(), (p.1 - middle.1).abs());
+                (far * 0.9 - (x - far).hypot(y - far)).max(x.max(y) - far)
             }
             Shape::Round(lines) => {
                 let out = lines.iter().map(|(a, b, radius)| segment_distance(p, *a, *b) - radius).fold(f32::MAX, f32::min);
@@ -530,6 +536,13 @@ fn drawing(icon: WebIcon) -> Drawing {
             .path(&[(9.4, 17.4), (14.5, 17.4)], HALF),
         WebIcon::Lock => d.padlock(9.4, 1.25).path(&[(14.35, 9.4), (14.35, 11.6)], HALF),
         WebIcon::Unlock => d.padlock(8.7, 1.22),
+        // Its head open to the upper right, its handle down to the lower left.
+        WebIcon::Wrench => {
+            let (head, foot) = ((14.55, 9.65), (7.75, 16.45));
+            d.lay(Shape::Round(vec![(head, head, 3.35), (head, foot, 1.55)]), 0.46)
+                .clear(Shape::Line((15.35, 8.85), (19.0, 5.2)), 1.25)
+                .path(&[(16.3, 6.75), (14.5, 8.55), (15.65, 9.7), (17.45, 7.9)], 0.46)
+        }
         WebIcon::Sliders => {
             for (y, x) in [(9.1, 14.4), (15.3, 9.4)] {
                 d.path(&[(6.2, y), (17.8, y)], 0.50).clear(Shape::Dot((x, y), 2.1), 0.0).ring((x, y), 1.45, 0.52);
@@ -552,7 +565,8 @@ fn drawing(icon: WebIcon) -> Drawing {
             .path(&[(15.3, 8.9), (18.6, 12.2), (15.3, 15.5)], 0.58)
             .path(&[(13.2, 7.4), (10.8, 17.0)], 0.58),
         WebIcon::Zoom => d.ring((10.82, 11.03), 4.23, 0.41).path(&[(13.90, 14.11), (17.22, 17.34)], 0.62).plus((10.82, 11.03), 1.50, 0.38),
-        WebIcon::Lens => d.ring((10.82, 11.03), 4.23, 0.41).path(&[(13.90, 14.11), (17.22, 17.34)], 0.62),
+        // The same, as small as beside Safari's Search row: 10 points for the panel's 12.
+        WebIcon::Lens => d.ring((11.02, 11.20), 3.50, 0.41).path(&[(13.57, 13.75), (16.24, 16.36)], 0.58),
         WebIcon::Find => {
             let lens = (14.19, 16.02);
             d.frame(Frame { x: 6.56, y: 5.11, w: 9.85, h: 13.31, r: 1.10 }, 0.43)
@@ -617,6 +631,13 @@ fn drawing(icon: WebIcon) -> Drawing {
                 d.path(&[(9.8, y), (end, y)], 0.42);
             }
             &mut d
+        }
+        WebIcon::ReaderOff => {
+            d.frame(Frame { x: 7.56, y: 6.90, w: 8.80, h: 10.54, r: 1.20 }, 0.56);
+            for (y, end) in [(9.7, 14.1), (11.9, 14.1), (14.1, 12.3)] {
+                d.path(&[(9.8, y), (end, y)], 0.42);
+            }
+            d.struck()
         }
         WebIcon::Camera => d
             .frame(Frame { x: 5.60, y: 8.60, w: 8.30, h: 6.80, r: 1.60 }, HALF)
@@ -770,7 +791,7 @@ fn edges(icon: WebIcon) -> (Option<f32>, Option<f32>) {
         WebIcon::NewTab | WebIcon::Open => (7.0, 17.0),
         WebIcon::Duplicate | WebIcon::Overview | WebIcon::Print | WebIcon::Desktop | WebIcon::Devices | WebIcon::SelectAll => (6.0, 18.0),
         WebIcon::Lock | WebIcon::Unlock => (8.0, 18.0),
-        WebIcon::Paste | WebIcon::Reader => (7.0, 18.0),
+        WebIcon::Paste | WebIcon::Reader | WebIcon::ReaderOff => (7.0, 18.0),
         WebIcon::Copy => (9.0, 18.0),
         WebIcon::Camera => (5.0, 16.0),
         WebIcon::Trash => return (None, Some(18.0)),
@@ -893,7 +914,7 @@ mod tests {
     #[ignore = "writes pictures"]
     fn menu_marks_snapshot() {
         let dir = std::path::PathBuf::from(std::env::var("MAKO_SONARI_SNAPSHOT_DIR").expect("the folder to write to"));
-        for (name, paper, ink) in [("light", 0xFF_F6F6F6u32, 0xFF_252525u32), ("dark", 0xFF_26262A, 0xFF_EDEDED)] {
+        for (name, paper, ink) in [("light", 0xFF_F6F6F6u32, 0xFF_252525u32), ("dark", super::super::material::GROUND, 0xFF_ECECEC)] {
             let (cell, across) = (150usize, 13usize);
             let (w, h) = (cell * across, 116 * WebIcon::ALL.len().div_ceil(across));
             let mut pixels = vec![paper; w * h];

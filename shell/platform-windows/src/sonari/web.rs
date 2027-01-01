@@ -59,10 +59,14 @@ use windows_wv::Win32::Foundation::{HWND as WvHwnd, POINT as WvPoint, RECT as Wv
 
 use self::files::Place;
 pub(super) use self::files::Again;
+pub(super) use self::touch::{extension_pressed, hear_key};
 pub(super) use self::aloud::{Aloud, Read, Text};
 pub(super) use self::consent::{Closed, Consent};
 pub(super) use self::hide::{Chooser, Hidden, Hiding};
-pub(super) use self::translate::Told;
+pub use self::torrents::TORRENTS_FLAG;
+pub(super) use self::overview::is_pinch;
+pub(super) use self::torrents::{Look, TorrentNews, torrent_left};
+pub(super) use self::translate::{Told, Words};
 pub(super) use self::whole::Run;
 pub(super) use self::under::Taken;
 use super::cloak::CloakWatch;
@@ -89,18 +93,17 @@ use crate::app_window::{AppWakeHandle, WinModifiers};
 use crate::finder_fonts::Win32FontSource;
 use crate::window_drop::{Phase, Step};
 
-/// What a page says its colour is: its `theme-color`, else what is behind its top.
-const TINT_SCRIPT: &str = "(() => { const m = document.querySelector('meta[name=\"theme-color\"]'); \
-    if (m && m.content) return m.content; \
-    const top = document.elementFromPoint(innerWidth / 2, 2); \
-    let e = top; while (e) { const c = getComputedStyle(e).backgroundColor; \
-    if (c && !c.startsWith('rgba(0, 0, 0, 0)') && c !== 'transparent') return c; e = e.parentElement; } \
-    return getComputedStyle(document.body).backgroundColor; })()";
+/// Asks what [`TINT_WATCH_SCRIPT`] installed for the colour the toolbar has over the page now: that of
+/// what is fixed at the page's top, or the page's own, as in Safari 27.2, which ignores
+/// `<meta name="theme-color">` in an ordinary tab.
+const TINT_SCRIPT: &str = "typeof globalThis.__sonariTintRead === 'function' ? globalThis.__sonariTintRead() : null";
+/// What reads it and its watcher: installed once per page and telling Sonari whenever that colour
+/// changes after the page has loaded (a theme switch, a transition, a style rule, a header that stays).
+const TINT_WATCH_SCRIPT: &str = include_str!("tint.js");
 
 /// A favicon's largest side, in pixels.
 pub(super) const ICON_MOST: u32 = 64;
-/// A tab preview's largest side, in pixels.
-const PREVIEW_MOST: u32 = 480;
+
 
 /// What the pages said, waiting for the app.
 pub(super) enum Note {
@@ -124,18 +127,24 @@ pub(super) enum Note {
     Popup(Popup),
     /// The page closed itself (`window.close`).
     CloseAsked { id: u64 },
+    /// The page wants to be printed (`window.print`).
+    PrintAsked { id: u64 },
     /// The page took the keyboard.
     Focused { id: u64 },
     FullScreen { id: u64, on: bool },
     /// A key the app claimed while the page had the keyboard.
     Key { vk: u16, mods: WinModifiers },
-    /// The page asks for another mouse cursor.
+    /// The page in front asks for another mouse cursor.
     Cursor,
+    /// The engine has another for page `id`.
+    CursorChanged { id: u64 },
     /// Page `id`, or a frame of it (`by`), says something of the mouse's pointer.
     CursorSaid { id: u64, by: u32, said: Said },
     Favicon { id: u64, icon: Option<IconBitmap> },
     /// Page `id` scrolls, or stopped.
     Scrolled { id: u64, said: super::under_bar::Scrolled },
+    /// Two fingers on the trackpad would make page `id` larger by so much, and it does nothing with them.
+    Fingers { id: u64, by: f32 },
     /// A small picture of page `id` as it scrolls ([`Web::cast`]).
     Shot { id: u64, shot: Taken },
     Audio { id: u64, playing: bool },
@@ -148,9 +157,11 @@ pub(super) enum Note {
     /// What the page of each tab takes of the memory, in bytes.
     Weighed(Vec<(u64, u64)>),
     /// A pop-up window the page asked for was blocked.
-    PopupBlocked,
+    PopupBlocked { id: u64, url: String },
     /// An address for a new tab, which comes forward with `front`.
     Beside { url: String, front: bool },
+    /// The pages before the one tab `id` shows, or after it: see [`trail`](super::middle::trail).
+    Trail { id: u64, forward: bool, pages: Vec<(i64, String, String)> },
     /// The page of an app was about to go to `url`, which is not the app's.
     Leaves { url: String },
     /// A link went to `url`, which is app `app`'s.
@@ -219,6 +230,10 @@ pub(super) enum Note {
     Offer { id: u64, head: String, manifest: String },
     /// The icon asked for of page `id`, or none when it could not be got.
     OfferIcon { id: u64, url: String, bytes: Option<Vec<u8>> },
+    /// The file of `site`'s large icon, as one of its pages got it.
+    TouchIcon { site: String, bytes: Vec<u8> },
+    /// What the page at `url`, kept to read later, says of itself.
+    Summary { url: String, said: String },
     /// What film or sound page `id` has where question `ask` was about; the last word on it when
     /// `last` (see `media.rs`).
     Media { id: u64, ask: u64, found: Option<media::Found>, last: bool },
@@ -228,9 +243,9 @@ pub(super) enum Note {
     MediaBack { id: u64 },
     /// A film's picture is about to come from page `id` as the file at `url`.
     MediaKept { id: u64, url: String },
-    /// The page wants to open an app with a link (`roblox-player:…`): `origin` the site asking.
-    /// The engine's own dialog is not shown; Sonari asks, and opens it.
-    OpenApp { id: u64, uri: String, origin: String },
+    /// The page wants to open an app with a link (`roblox-player:…`): `origin` the site asking,
+    /// `clicked` when the person did it. The engine's own dialog is not shown; Sonari asks, and opens it.
+    OpenApp { id: u64, uri: String, origin: String, clicked: bool },
     /// The page's process ended; `engine` when the engine's own (the browser process) did, which
     /// takes every page with it.
     Crashed { id: u64, engine: bool },
@@ -249,6 +264,8 @@ pub(super) enum Note {
     Reader { id: u64, can: bool, open: bool },
     /// What the page says about being translated.
     Translation { id: u64, told: Told },
+    /// Of words chosen in the page, to be read in another language.
+    Words { id: u64, said: Words },
     /// Of what is chosen to go from the page.
     Hiding { id: u64, what: Hiding },
     /// What became of the notice about cookies of the page.
@@ -272,6 +289,8 @@ pub(super) enum Note {
     DownloadMoved { key: u64, path: String },
     /// Its site gives it in parts no longer: it is to be asked for again.
     DownloadElsewhere { key: u64 },
+    /// What is heard of a torrent, besides what is of any file.
+    Torrent(torrents::TorrentNews),
     /// Where to put the file `page` was about to give was asked, and the question dismissed.
     DownloadRefused { page: u64 },
     EnvironmentMade(Option<ICoreWebView2Environment>),
@@ -426,6 +445,8 @@ impl Pending {
                 }
                 Self::Menu(args, deferral) => {
                     if let Answer::Command(command) = answer {
+                        // It may be an extension's.
+                        extension_pressed();
                         let _ = args.SetSelectedCommandId(command);
                     }
                     let _ = deferral.Complete();
@@ -485,6 +506,12 @@ pub(super) struct MenuTarget {
     pub capture: CaptureKeys,
     /// Its window can have two pages side by side.
     pub halves: bool,
+    /// What the word chosen could be, when it is misspelt.
+    pub spelt: Option<Vec<String>>,
+    /// Its page is still arriving.
+    pub loading: bool,
+    /// The Tab Groups a link of it can be opened in.
+    pub places: super::tab_groups::Places,
 }
 
 /// Reads where a right click landed.
@@ -516,11 +543,7 @@ unsafe fn menu_target(args: &ICoreWebView2ContextMenuRequestedEventArgs) -> Menu
             editable: read_bool(|out| target.IsEditable(out)),
             page: read(|out| target.PageUri(out)),
             at: (at.x, at.y),
-            film: None,
-            translate: None,
-            hides: None,
-            capture: CaptureKeys::default(),
-            halves: false,
+            ..MenuTarget::default()
         }
     }
 }
@@ -589,6 +612,11 @@ const PAGE_WHITE: u32 = 0xFF_FFFFFF;
 /// `popup` may be written in by the page that opened it, whatever its address.
 fn is_bare(url: &str, popup: bool) -> bool {
     !popup && url.split('#').next() == Some(shell_core::sonari::BLANK_URL)
+}
+
+/// What of the settings each page is told by itself ([`Web::apply_to`]).
+fn asks_of_pages(settings: &SonariSettings) -> impl PartialEq + use<> {
+    (settings.javascript, settings.autofill_forms, settings.save_passwords, settings.fraud_warning, settings.user_agent)
 }
 
 /// Has `argb` show wherever the page of `controller` draws nothing.
@@ -938,6 +966,20 @@ fn is_for_window(source: &str, message: &str) -> bool {
     message.starts_with(if web { "{\"sonari\":" } else { "{\"sonari\":\"sel\"" })
 }
 
+/// What a page's tint watcher said, if the message is one: `Some(color)` (the colour, or `None`
+/// when the page has none now). Messages of another kind are `None`.
+fn tint_said(message: &str) -> Option<Option<u32>> {
+    if !message.starts_with(r#"{"sonari":"tint""#) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(message).ok()?;
+    if v.get("sonari")?.as_str()? != "tint" {
+        return None;
+    }
+    let color = v.get("color").and_then(|c| c.as_str()).and_then(shell_core::sonari::parse_css_color);
+    Some(color)
+}
+
 /// The size a popup's page said it is, in CSS pixels.
 fn popup_size(json: &str) -> Option<(i32, i32)> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -983,10 +1025,12 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::Title { id, .. }
         | Note::History { id, .. }
         | Note::CloseAsked { id }
+        | Note::PrintAsked { id }
         | Note::Focused { id }
         | Note::FullScreen { id, .. }
         | Note::Favicon { id, .. }
         | Note::Scrolled { id, .. }
+        | Note::Fingers { id, .. }
         | Note::Shot { id, .. }
         | Note::Audio { id, .. }
         | Note::Works { id, .. }
@@ -1013,6 +1057,7 @@ fn note_page(note: &Note) -> Option<u64> {
         | Note::Built { id }
         | Note::Reader { id, .. }
         | Note::Translation { id, .. }
+        | Note::Words { id, .. }
         | Note::Hiding { id, .. }
         | Note::Consent { id, .. }
         | Note::Aloud { id, .. }
@@ -1280,6 +1325,10 @@ pub(super) struct Common {
     /// The files Sonari brings itself, and what is said of them.
     own: Rc<RefCell<HashMap<u64, files::Own>>>,
     post: Arc<super::in_parts::Post>,
+    /// The programs that bring torrents, what is asked of them and what they say.
+    torrents: Rc<RefCell<torrents::Engines>>,
+    looks: Rc<RefCell<HashMap<u64, torrents::Asks>>>,
+    mail: Arc<torrents::Mail>,
     /// The pages that opened a tab whose address came as a file, by that tab.
     senders: Rc<RefCell<HashMap<u64, String>>>,
     /// The files asked for again, by the page that asks.
@@ -1337,6 +1386,8 @@ struct Early {
 
 #[path = "web_files.rs"]
 mod files;
+#[path = "web_torrents.rs"]
+mod torrents;
 #[path = "web_translate.rs"]
 mod translate;
 #[path = "web_hide.rs"]
@@ -1345,8 +1396,14 @@ mod hide;
 mod consent;
 #[path = "web_aloud.rs"]
 mod aloud;
+#[path = "web_overview.rs"]
+mod overview;
 #[path = "web_whole.rs"]
 mod whole;
+#[path = "web_print.rs"]
+pub(super) mod print;
+#[path = "web_touch.rs"]
+mod touch;
 #[path = "web_under.rs"]
 mod under;
 #[path = "web_inspect.rs"]
@@ -1362,7 +1419,7 @@ struct Owner {
     wake: AppWakeHandle,
     policy: Rc<RefCell<SonariSettings>>,
     http_allowed: Rc<RefCell<std::collections::HashSet<String>>>,
-    middle: Rc<Cell<Option<Instant>>>,
+    middle: Rc<Middle>,
     chosen: Arc<Mutex<Vec<Chosen>>>,
     kept_out: Rc<RefCell<Wanted>>,
     cut: Rc<RefCell<HashMap<u64, String>>>,
@@ -1453,20 +1510,24 @@ type Chosen = (u64, Option<String>);
 /// A page's way to its window. The handlers hold this, not the window: a page that goes to another
 /// one is told of it here.
 #[derive(Clone)]
-struct Line(Rc<RefCell<Owner>>);
+struct Line {
+    owner: Rc<RefCell<Owner>>,
+    /// When the person last pressed something in the page.
+    touch: touch::Touch,
+}
 
 impl Line {
     fn new(owner: Owner) -> Self {
-        Self(Rc::new(RefCell::new(owner)))
+        Self { owner: Rc::new(RefCell::new(owner)), touch: touch::Touch::default() }
     }
 
     /// The window as it is now, with nothing left borrowed.
     fn owner(&self) -> Owner {
-        self.0.borrow().clone()
+        self.owner.borrow().clone()
     }
 
     fn goes_to(&self, owner: Owner) {
-        *self.0.borrow_mut() = owner;
+        *self.owner.borrow_mut() = owner;
     }
 
     fn tell(&self, note: Note) {
@@ -1628,6 +1689,34 @@ impl Page {
         }
     }
 
+    /// Takes the cursor the engine has for it now.
+    fn read_cursor(&mut self) {
+        let Some(composition) = &self.composition else {
+            return;
+        };
+        let mut handle = windows_wv::Win32::UI::WindowsAndMessaging::HCURSOR::default();
+        // SAFETY: Reads the cursor the page asks for.
+        if unsafe { composition.Cursor(&mut handle) }.is_err() {
+            return;
+        }
+        // `cursor: none`: no cursor at all.
+        self.cursor_hidden = handle.0.is_null();
+        if self.cursor_hidden {
+            return;
+        }
+        let mut id = 0u32;
+        // SAFETY: Reads the same cursor's system number, if it is a system one.
+        if unsafe { composition.SystemCursorId(&mut id) }.is_ok() && id != 0 {
+            self.cursor = PageCursor::System(id as u16);
+            return;
+        }
+        // A picture of the page's own (`cursor: url(…)`): kept as a copy.
+        // SAFETY: Copies a live cursor the engine just gave.
+        if let Ok(copy) = unsafe { windows::Win32::UI::WindowsAndMessaging::CopyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(handle.0)) } {
+            self.cursor = PageCursor::Own(OwnCursor(copy.0 as usize));
+        }
+    }
+
     /// The cursor it asks for.
     fn cursor_shape(&self) -> crate::app_window::WinCursor {
         use crate::app_window::WinCursor;
@@ -1667,6 +1756,65 @@ impl Drop for OwnCursor {
 struct Pointer {
     inside: bool,
     captured: bool,
+}
+
+/// The middle button over the pages. A click of it where there is no link has the engine scroll the
+/// page after the mouse until another click.
+///
+/// Begun over a frame of another site that the page then hides (an advert, a film), that never ends:
+/// the engine goes on handing the mouse to the hidden frame, and the page hears no click, no move
+/// and no wheel any more. A key ends it, so the click that would have is followed by one that says
+/// nothing.
+#[derive(Debug, Default)]
+struct Middle {
+    /// When it last came up.
+    up: Cell<Option<Instant>>,
+    /// The page that may be scrolling since.
+    scrolls: Cell<Option<u64>>,
+    /// The click that ends it is held.
+    ending: Cell<bool>,
+}
+
+impl Middle {
+    /// Mouse message `msg` went to page `tab`. Whether the engine is to be told now that the
+    /// scrolling is over.
+    fn heard(&self, msg: u32, tab: u64) -> bool {
+        const LEFT_DOWN: u32 = 0x0201;
+        const LEFT_UP: u32 = 0x0202;
+        const RIGHT_DOWN: u32 = 0x0204;
+        const RIGHT_UP: u32 = 0x0205;
+        const MIDDLE_DOWN: u32 = 0x0207;
+        const MIDDLE_UP: u32 = 0x0208;
+        const SIDE_DOWN: u32 = 0x020B;
+        match msg {
+            MIDDLE_DOWN => {
+                self.up.set(None);
+                self.scrolls.set(Some(tab));
+                self.ending.set(false);
+            }
+            MIDDLE_UP => self.up.set(Some(Instant::now())),
+            LEFT_DOWN | RIGHT_DOWN => {
+                self.up.set(None);
+                self.ending.set(self.scrolls.get() == Some(tab));
+            }
+            LEFT_UP | RIGHT_UP if self.ending.replace(false) => {
+                self.scrolls.set(None);
+                return true;
+            }
+            SIDE_DOWN => self.up.set(None),
+            _ => {}
+        }
+        false
+    }
+
+    /// Whether a window that a page opens now is this button's doing, which then scrolls nothing.
+    fn opens(&self) -> bool {
+        let opens = self.up.get().is_some_and(|at| at.elapsed() < MIDDLE_LASTS);
+        if opens {
+            self.scrolls.set(None);
+        }
+        opens
+    }
 }
 
 /// Physical-pixel rectangle of the pages in the window's client area.
@@ -1980,8 +2128,7 @@ pub(super) struct Web {
     private: bool,
     /// What the pages are allowed, read by the callbacks that must answer at once.
     policy: Rc<RefCell<SonariSettings>>,
-    /// When the middle button last came up over a page.
-    middle: Rc<Cell<Option<Instant>>>,
+    middle: Rc<Middle>,
     /// Whether the profile (tracking prevention, downloads) has been set up.
     profiled: bool,
     /// Hosts that answered over HTTPS with an error: they are let through on `http://`.
@@ -1998,6 +2145,10 @@ pub(super) struct Web {
     parked: RefCell<HashMap<u64, Page>>,
     /// The pages' pictures, decoded on threads of their own.
     previews: Arc<Mutex<Vec<(u64, IconBitmap)>>>,
+    /// Their largest side, in pixels.
+    preview_most: Cell<u32>,
+    /// When two fingers on the trackpad were last felt over a page.
+    fingers: Option<Instant>,
     /// The page in front was taken out of the picture: true once the screen shows it so.
     covered: Option<Arc<AtomicBool>>,
     /// The page in front, closed: let go once something else is in its place.
@@ -2202,11 +2353,13 @@ impl Web {
             default_agent: RefCell::new(None),
             says: Rc::new(RefCell::new(said_by(settings, &chrome))),
             chrome,
-            backdrop: Rc::new(Cell::new(0xFF_1C1C1E)),
+        backdrop: Rc::new(Cell::new(super::material::GROUND)),
             parked: RefCell::default(),
             environment,
             common,
             previews: Arc::default(),
+            preview_most: Cell::new(overview::CARD_WIDE),
+            fingers: None,
             covered: None,
             closing: None,
             guard: Guard::default(),
@@ -2550,11 +2703,33 @@ impl Web {
         devtools(view, "Storage.clearDataForOrigin", &params, move || tell(Note::SiteCleared { id }));
     }
 
+    /// Writes `text` where page `id` has the keyboard, over what is chosen there, as if typed: the page
+    /// hears of it, and Ctrl+Z takes it back.
+    pub(super) fn write_over(&self, id: u64, text: &str) {
+        if let Some(view) = self.view(id) {
+            devtools(view, "Input.insertText", &serde_json::json!({ "text": text }).to_string(), || {});
+        }
+    }
+
     /// Sends page `id` a message as JSON (the store's answers).
     pub(super) fn post_json(&self, id: u64, json: &str) {
         if let Some(view) = self.view(id) {
             // SAFETY: A message to this thread's page.
             let _ = unsafe { view.PostWebMessageAsJson(&HSTRING::from(json)) };
+        }
+    }
+
+    /// The person chose, in a list of Sonari's that stands for one of page `id`: a press in that page.
+    pub(super) fn chosen_in(&self, id: u64) {
+        if let Some(page) = self.page(id) {
+            page.line.touch.chosen();
+        }
+    }
+
+    /// The person clicked on a notice of a page of this app's, which hears so and may open a window.
+    pub(super) fn notice_clicked(&self) {
+        for page in self.pages.values() {
+            page.line.touch.chosen();
         }
     }
 
@@ -2572,6 +2747,7 @@ impl Web {
     /// middle under `from.0` and its top at `from.1`. It shows once it knows that page as its tab and has its own size.
     pub(super) fn open_overlay(&mut self, url: &str, from: (i32, i32), page: Option<&str>) {
         self.close_overlay();
+        extension_pressed();
         self.overlay_from = from;
         self.overlay = Some(self.hung(OVERLAY_START));
         self.overlay_url = url.to_string();
@@ -2660,6 +2836,7 @@ impl Web {
     /// The engine has no call for it: a page of the extension's own, never seen, reaches its worker.
     pub(super) fn click_extension(&mut self, id: &str, page: Option<&str>) {
         self.close_overlay();
+        extension_pressed();
         self.clicks = self.clicks.wrapping_add(1);
         self.clicked = Some(Click { id: id.to_string(), page: page.unwrap_or_default().to_string(), number: self.clicks, ears: Vec::new() });
         self.open(OVERLAY, &format!("chrome-extension://{id}/manifest.json"));
@@ -3126,6 +3303,23 @@ impl Web {
         });
     }
 
+    /// Has the pages before the one of tab `id`, or after it, come as [`Note::Trail`].
+    pub(super) fn ask_trail(&self, id: u64, forward: bool) {
+        if let Some(view) = self.view(id) {
+            let tell = self.teller_of(id);
+            ask_devtools(view, "Page.getNavigationHistory", "{}", move |answer| {
+                tell(Note::Trail { id, forward, pages: super::middle::trail(&answer, forward) });
+            });
+        }
+    }
+
+    /// Goes to one of those pages, by its number.
+    pub(super) fn go_to_entry(&self, id: u64, entry: i64) {
+        if let Some(view) = self.view(id) {
+            devtools(view, "Page.navigateToHistoryEntry", &format!(r#"{{"entryId":{entry}}}"#), || {});
+        }
+    }
+
     /// Asks page `id` what app it would be; it comes as [`Note::Offer`].
     pub(super) fn ask_offer(&self, id: u64) {
         let Some(view) = self.view(id).cloned() else {
@@ -3159,6 +3353,49 @@ impl Web {
             let asked = url.clone();
             get_again(&again, &frame, &asked, move |bytes| tell(Note::OfferIcon { id, url, bytes }));
         });
+    }
+
+    /// Has page `id` get the large icon of its site; it comes as [`Note::TouchIcon`].
+    pub(super) fn get_touch_icon(&self, id: u64, site: String) {
+        let Some(view) = self.view(id).cloned() else {
+            return;
+        };
+        let (tell, again) = (self.teller_of(id), view.clone());
+        let handler = webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |_, said| {
+            let Some(url) = serde_json::from_str::<String>(&said).ok().filter(|url| url.starts_with("https://")) else {
+                return Ok(());
+            };
+            let (tell, view, site) = (tell.clone(), again.clone(), site.clone());
+            ask_devtools(&again, "Page.getFrameTree", "{}", move |tree| {
+                if let Some((frame, _)) = picture::find(&tree, "") {
+                    get_again(&view, &frame, &url, move |bytes| {
+                        if let Some(bytes) = bytes {
+                            tell(Note::TouchIcon { site, bytes });
+                        }
+                    });
+                }
+            });
+            Ok(())
+        }));
+        // SAFETY: Runs a script on this thread's page.
+        let _ = unsafe { view.ExecuteScript(&HSTRING::from(super::touch_icons::SCRIPT), &handler) };
+    }
+
+    /// Asks page `id`, which is `url`, what it says of itself; it comes as [`Note::Summary`].
+    pub(super) fn get_summary(&self, id: u64, url: String) {
+        const SCRIPT: &str = "(document.querySelector('meta[name=\"description\" i],meta[property=\"og:description\"]')?.content||'').slice(0,1000)";
+        let Some(view) = self.view(id) else {
+            return;
+        };
+        let tell = self.teller_of(id);
+        let handler = webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |_, said| {
+            if let Some(said) = serde_json::from_str::<String>(&said).ok().filter(|said| !said.trim().is_empty()) {
+                tell(Note::Summary { url: url.clone(), said });
+            }
+            Ok(())
+        }));
+        // SAFETY: Runs a script on this thread's page.
+        let _ = unsafe { view.ExecuteScript(&HSTRING::from(SCRIPT), &handler) };
     }
 
     /// Reads the picture at `source` as page `id` already has it; it comes as [`Note::Picture`].
@@ -3498,6 +3735,7 @@ impl Web {
         self.ask_again();
         let mut out = Vec::new();
         self.take_own_news(&mut out);
+        self.take_torrent_news(&mut out);
         out.extend(self.devices_found.take().map(Note::Devices));
         if let Ok(mut previews) = self.previews.lock() {
             out.extend(previews.drain(..).map(|(id, image)| Note::Preview { id, image: Some(image) }));
@@ -3597,15 +3835,23 @@ impl Web {
                         }
                     }
                 }
-                Note::Cursor => {
-                    self.refresh_cursor();
+                Note::CursorChanged { id } => {
+                    self.refresh_cursor(id);
                     out.push(Note::Cursor);
                 }
                 Note::CursorSaid { id, by, said } => {
+                    let under = self.pointer.inside && self.under_pointer() == Some(id);
                     if let Some(page) = self.page_mut(id) {
                         match said {
                             Said::Taken | Said::Free => {
                                 if page.cursor_ask.hear(by, said) {
+                                    out.push(Note::Cursor);
+                                }
+                            }
+                            // Not once the mouse went elsewhere: it may be back with nothing hidden.
+                            Said::Hidden => {
+                                if under && !std::mem::replace(&mut page.cursor_hidden, true) {
+                                    self.inspector_cursors();
                                     out.push(Note::Cursor);
                                 }
                             }
@@ -3703,7 +3949,12 @@ impl Web {
                 let _ = scaled.SetRasterizationScale(f64::from(self.scale));
             }
         }
-        let line = Line::new(self.owner());
+        let mut line = Line::new(self.owner());
+        if id == OVERLAY {
+            line.touch = touch::Touch::of_extensions();
+        } else {
+            line.touch.follow(&view);
+        }
         let reading = Rc::new(Cell::new(Reading::No));
         self.wire(id, &line, &controller, composition.as_ref(), &view, reading.clone())?;
         let bare = self.keep_behind(&line, &controller, &view, matches!(start, Start::Popup(_)));
@@ -3834,7 +4085,8 @@ impl Web {
                     {
                         let url = read(|out| args.Uri(out));
                         let from = view.as_ref().map(|view| read(|out| view.Source(out))).unwrap_or_default();
-                        let asked = read_bool(|out| args.IsUserInitiated(out));
+                        // A page that goes by itself to an app's address would open its window.
+                        let asked = read_bool(|out| args.IsUserInitiated(out)) && way.touch.opens(Instant::now());
                         let sent_on = read_bool(|out| args.IsRedirected(out));
                         let form = read_form(args);
                         let elsewhere = way.owner().links.elsewhere(id, &from, &url, Way { asked, sent_on, form });
@@ -3934,7 +4186,9 @@ impl Web {
                         return Ok(());
                     };
                     let url = read(|out| args.Uri(out));
-                    let user = read_bool(|out| args.IsUserInitiated(out));
+                    // The engine takes Sonari's own scripts for clicks, in what is a site's.
+                    let user = read_bool(|out| args.IsUserInitiated(out))
+                        && (id == OVERLAY || id == SERVICE_PAGE || way.touch.opens(Instant::now()));
                     let from = sender.as_ref().map(|v| read(|out| v.Source(out))).unwrap_or_default();
                     // An ad in a window of its own opens on a click meant for something else.
                     if way.owner().kept_out.borrow().stops_window(&url, &from) {
@@ -3947,7 +4201,7 @@ impl Web {
                         // Blocked: no window, and Sonari says so when asked to notify.
                         let _ = args.SetHandled(true);
                         if way.policy(|set| set.pop_ups_for(&from)) == PopUps::BlockAndNotify {
-                            tell(Note::PopupBlocked);
+                            tell(Note::PopupBlocked { id, url });
                         }
                         return Ok(());
                     }
@@ -3962,7 +4216,7 @@ impl Web {
                             url,
                             user,
                             size,
-                            middle: way.owner().middle.get().is_some_and(|at| at.elapsed() < MIDDLE_LASTS),
+                            middle: way.owner().middle.opens(),
                             asker: sender,
                             args,
                             deferral,
@@ -3983,7 +4237,8 @@ impl Web {
                         let _ = args.SetCancel(true);
                         let uri = read(|out| args.Uri(out));
                         let origin = read(|out| args.InitiatingOrigin(out));
-                        tell(Note::OpenApp { id, uri, origin });
+                        let clicked = read_bool(|out| args.IsUserInitiated(out));
+                        tell(Note::OpenApp { id, uri, origin, clicked });
                         Ok(())
                     })),
                     &mut token,
@@ -4177,6 +4432,11 @@ impl Web {
             );
             if id != OVERLAY {
                 under::give(view);
+                print::give(view);
+                let _ = view.AddScriptToExecuteOnDocumentCreated(
+                    &HSTRING::from(TINT_WATCH_SCRIPT),
+                    &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                );
             }
             if !self.private && id != OVERLAY {
                 let _ = view.AddScriptToExecuteOnDocumentCreated(
@@ -4210,11 +4470,17 @@ impl Web {
                         }
                         return Ok(());
                     }
+                    if id != OVERLAY
+                        && let Some(color) = tint_said(&message)
+                    {
+                        tell(Note::Tint { id, color });
+                        return Ok(());
+                    }
                     if let Some(said) = cursor::said(&message) {
                         tell(Note::CursorSaid { id, by: cursor::PAGE_ITSELF, said });
                         return Ok(());
                     }
-                    if let Some(note) = under::note(id, &message) {
+                    if let Some(note) = under::note(id, &message).or_else(|| print::note(id, &message).filter(|_| id != OVERLAY)) {
                         tell(note);
                         return Ok(());
                     }
@@ -4440,8 +4706,10 @@ impl Web {
                 &mut token,
             )?;
             let tell = note.clone();
+            let touch = line.touch.clone();
             controller.add_GotFocus(
                 &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                    touch.has_keyboard();
                     tell(Note::Focused { id });
                     Ok(())
                 })),
@@ -4481,7 +4749,7 @@ impl Web {
                 let tell = note;
                 composition.add_CursorChanged(
                     &CursorChangedEventHandler::create(Box::new(move |_, _| {
-                        tell(Note::Cursor);
+                        tell(Note::CursorChanged { id });
                         Ok(())
                     })),
                     &mut token,
@@ -4491,32 +4759,11 @@ impl Web {
         Ok(())
     }
 
-    fn refresh_cursor(&mut self) {
-        for page in self.pages.values_mut().chain(self.inspectors.values_mut().filter_map(|inspector| inspector.page.as_mut())) {
-            let Some(composition) = &page.composition else {
-                continue;
-            };
-            let mut handle = windows_wv::Win32::UI::WindowsAndMessaging::HCURSOR::default();
-            // SAFETY: Reads the cursor the page asks for.
-            if unsafe { composition.Cursor(&mut handle) }.is_err() {
-                continue;
-            }
-            // `cursor: none`: no cursor at all.
-            page.cursor_hidden = handle.0.is_null();
-            if page.cursor_hidden {
-                continue;
-            }
-            let mut id = 0u32;
-            // SAFETY: Reads the same cursor's system number, if it is a system one.
-            if unsafe { composition.SystemCursorId(&mut id) }.is_ok() && id != 0 {
-                page.cursor = PageCursor::System(id as u16);
-                continue;
-            }
-            // A picture of the page's own (`cursor: url(…)`): kept as a copy.
-            // SAFETY: Copies a live cursor the engine just gave.
-            if let Ok(copy) = unsafe { windows::Win32::UI::WindowsAndMessaging::CopyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(handle.0)) } {
-                page.cursor = PageCursor::Own(OwnCursor(copy.0 as usize));
-            }
+    /// Takes the cursor the engine has now for page `id`. Only that one's: another may have hidden its
+    /// own with the mouse still, of which the engine knows nothing.
+    fn refresh_cursor(&mut self, id: u64) {
+        if let Some(page) = self.page_mut(id) {
+            page.read_cursor();
         }
         self.inspector_cursors();
     }
@@ -4750,6 +4997,8 @@ impl Web {
             return;
         }
         if let Some(page) = self.page(id) {
+            // The engine tells of it a moment later, and a key may come before that.
+            page.line.touch.has_keyboard();
             // SAFETY: Moves the keyboard into this thread's page.
             let _ = unsafe {
                 page.controller
@@ -4989,7 +5238,13 @@ impl Web {
 
     /// The settings changed: every page follows them.
     pub(super) fn set_settings(&mut self, settings: &SonariSettings) {
-        *self.policy.borrow_mut() = settings.clone();
+        let before = self.policy.replace(settings.clone());
+        // Light or dark comes before all else: with many pages open the rest takes a while, and the
+        // one in front is looked at.
+        let any = self.front.and_then(|id| self.pages.get(&id)).or_else(|| self.pages.values().next());
+        if let Some(page) = any.filter(|_| before.theme != settings.theme) {
+            self.apply_scheme(&page.view);
+        }
         let said = self.says.replace(said_by(settings, &self.chrome));
         let changed = said != *self.says.borrow();
         let sheet = page_style::read(&settings.style_sheet).map(|css| page_style::script(Some(&css)));
@@ -5025,8 +5280,11 @@ impl Web {
                 giver.consent.changed(&page.view, settings, &url);
             }
         }
+        let asked = asks_of_pages(&before) != asks_of_pages(settings);
         for page in self.pages.values() {
-            self.apply_to(&page.view);
+            if asked {
+                self.apply_to(&page.view);
+            }
             if let Some(giver) = page.giver.as_ref().filter(|_| changed) {
                 giver.says_changed(&page.view);
                 page_looks::hear_born(&page.view, giver.has_any());
@@ -5036,6 +5294,27 @@ impl Web {
             self.apply_profile(&page.view);
         }
         self.keep_rules(None);
+    }
+
+    /// Has the pages of `view`'s profile be light or dark, as the settings say.
+    fn apply_scheme(&self, view: &ICoreWebView2) {
+        let scheme = match self.policy.borrow().theme {
+            ThemeChoice::Device => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+            ThemeChoice::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            ThemeChoice::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        };
+        // SAFETY: A setting of this thread's pages' profile.
+        let _ = unsafe { view.cast::<ICoreWebView2_13>().and_then(|v| v.Profile()).and_then(|profile| profile.SetPreferredColorScheme(scheme)) };
+    }
+
+    /// Asks every page its colour, the one in front first: those out of sight draw nothing, and say
+    /// nothing of having changed until they are seen again.
+    pub(super) fn ask_tints(&self) {
+        let front = self.front.and_then(|id| Some((id, self.pages.get(&id)?)));
+        let others = self.pages.iter().filter(|(id, _)| Some(**id) != self.front).map(|(id, page)| (*id, page));
+        for (id, page) in front.into_iter().chain(others).filter(|(_, page)| page.giver.is_some() && !page.bare.get()) {
+            read_tint(&page.view, self.teller(), id, true);
+        }
     }
 
     fn apply_to(&self, view: &ICoreWebView2) {
@@ -5103,12 +5382,7 @@ impl Web {
                 };
                 let _ = p3.SetPreferredTrackingPreventionLevel(level);
             }
-            let scheme = match policy.theme {
-                ThemeChoice::Device => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
-                ThemeChoice::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-                ThemeChoice::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-            };
-            let _ = profile.SetPreferredColorScheme(scheme);
+            self.apply_scheme(view);
             if !policy.download_folder.is_empty() {
                 let folder = HSTRING::from(policy.download_folder.as_str());
                 let _ = profile.SetDefaultDownloadFolderPath(&folder);
@@ -5172,14 +5446,6 @@ impl Web {
     pub(super) fn reload_anew(&self, id: u64) {
         if let Some(view) = self.view(id) {
             devtools(view, "Page.reload", &serde_json::json!({ "ignoreCache": true }).to_string(), || {});
-        }
-    }
-
-    /// The print dialog for page `id`.
-    pub(super) fn print(&self, id: u64) {
-        if let Some(view) = self.view(id).and_then(|v| v.cast::<ICoreWebView2_16>().ok()) {
-            // SAFETY: Opens the system print dialog for this thread's page.
-            let _ = unsafe { view.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM) };
         }
     }
 
@@ -5256,13 +5522,12 @@ impl Web {
         let Some(wv) = image::to_wv(&stream) else {
             return;
         };
-        let previews = self.previews.clone();
-        let wake = self.wake;
+        let (previews, wake, most) = (self.previews.clone(), self.wake, self.preview_most.get());
         // It comes while the tabs still glide, and takes about a frame to decode: not here.
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
             if let Some(bytes) = result.ok().and_then(|()| image::bytes_of(&stream)) {
                 let _ = std::thread::Builder::new().name("sonari-preview".into()).spawn(move || {
-                    if let Some(image) = image::decode_away(&bytes, PREVIEW_MOST)
+                    if let Some(image) = image::decode_away(&bytes, most)
                         && let Ok(mut previews) = previews.lock()
                     {
                         previews.push((id, image));
@@ -5359,7 +5624,10 @@ impl Web {
 
     /// A finished download is forgotten by the engine side.
     pub(super) fn forget_download(&self, key: u64) {
-        self.common.own.borrow_mut().remove(&key);
+        let own = self.common.own.borrow_mut().remove(&key);
+        if let Some(own) = own {
+            self.common.torrent_over(&own);
+        }
         self.common.downloads.borrow_mut().remove(&key);
         self.common.outlived.borrow_mut().remove(&key);
         self.settle_parked();
@@ -5682,6 +5950,17 @@ impl Web {
         })
     }
 
+    /// The tab whose page is at this point of the window, and where in the page that is. None over an
+    /// extension's popup or an inspector.
+    pub(super) fn place_at(&self, x: i32, y: i32) -> Option<(u64, (i32, i32))> {
+        if self.overlay.is_some_and(|popup| popup.contains(x, y)) {
+            return None;
+        }
+        let id = self.at_point(x, y).filter(|id| tab_of(*id).is_none())?;
+        let part = self.part_of(id);
+        Some((id, (x - part.x, y - part.y)))
+    }
+
     /// The mouse is on page `id` from now on (a tab's, or an inspector): the one before hears that it
     /// left.
     fn mouse_goes_to(&mut self, id: u64) {
@@ -5854,6 +6133,9 @@ impl Web {
                     i32::from(((lparam >> 16) & 0xFFFF) as u16 as i16),
                 );
                 if wheel {
+                    if overview::is_pinch(wparam) {
+                        self.fingers = Some(Instant::now());
+                    }
                     // The wheel's point is on the screen.
                     let mut pt = windows::Win32::Foundation::POINT { x, y };
                     // SAFETY: Maps a screen point into this thread's window.
@@ -5879,8 +6161,9 @@ impl Web {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
                 );
                 let up = matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP);
-                if down || msg == WM_MBUTTONUP {
-                    self.middle.set((msg == WM_MBUTTONUP).then(Instant::now));
+                let scrolled = self.middle.heard(msg, target);
+                if let Some(page) = self.page(target) {
+                    page.line.touch.heard(msg, Instant::now());
                 }
                 if down {
                     self.pointer.captured = true;
@@ -5895,6 +6178,9 @@ impl Web {
                     0
                 };
                 send(msg, wparam, data, x - b.x, y - b.y);
+                if scrolled && let Some(page) = self.page(target) {
+                    devtools(&page.view, "Input.dispatchKeyEvent", r#"{"type":"rawKeyDown"}"#, || {});
+                }
                 if msg == WM_MOUSEMOVE
                     && let Some(page) = self.page_mut(target).filter(|page| page.cursor_hidden && !page.cursor_ask.is_taken())
                 {
@@ -6087,6 +6373,39 @@ mod tests {
     }
 
     #[test]
+    fn the_click_after_the_middle_button_ends_its_scrolling() {
+        let [left_down, left_up, right_down, right_up, middle_down, middle_up] = [0x0201, 0x0202, 0x0204, 0x0205, 0x0207, 0x0208];
+        let button = Middle::default();
+        let told = |msgs: &[u32], tab: u64| msgs.iter().map(|&msg| button.heard(msg, tab)).collect::<Vec<_>>();
+        // Nothing to end.
+        assert_eq!(told(&[left_down, left_up, right_down, right_up], 1), [false; 4]);
+        // The click that ends it, once it is over, and only that one.
+        assert_eq!(told(&[middle_down, middle_up, 0x0200, 0x020A, left_down, 0x0200, left_up], 1), [false, false, false, false, false, false, true]);
+        assert_eq!(told(&[left_down, left_up], 1), [false; 2]);
+        assert_eq!(told(&[middle_down, middle_up, right_down, right_up], 1), [false, false, false, true]);
+        // Another click of the middle button may begin one anew: it ends none.
+        assert_eq!(told(&[middle_down, middle_up, middle_down, middle_up], 1), [false; 4]);
+        // Another page's clicks are no matter of this one's, which still waits for its own.
+        assert_eq!(told(&[left_down, left_up], 2), [false; 2]);
+        assert_eq!(told(&[left_down, left_up], 1), [false, true]);
+        // One held as the scrolling began, let go, ends nothing.
+        assert_eq!(told(&[left_down, middle_down, left_up, middle_up], 1), [false; 4]);
+    }
+
+    #[test]
+    fn a_link_opened_with_the_middle_button_scrolls_nothing() {
+        let button = Middle::default();
+        assert!(!button.opens());
+        button.heard(0x0207, 1);
+        assert!(!button.opens(), "not before it comes up");
+        button.heard(0x0208, 1);
+        assert!(button.opens());
+        assert!(!button.heard(0x0201, 1));
+        assert!(!button.heard(0x0202, 1), "no scrolling to end");
+        assert!(!button.opens(), "a window after another click is that one's");
+    }
+
+    #[test]
     fn a_page_left_alone_goes_only_to_the_web() {
         for web in ["https://a.com/x?y=1#z", "http://a.com/", "HTTPS://a.com/"] {
             assert_eq!(goes_alone(web), web);
@@ -6178,7 +6497,9 @@ mod asker_tests {
 
 #[cfg(test)]
 mod slide_tests {
-    use super::{WvRect, moves_later, told_later, waits};
+    use shell_core::sonari::settings::{SonariSettings, ThemeChoice};
+
+    use super::{TINT_SCRIPT, TINT_WATCH_SCRIPT, WvRect, asks_of_pages, moves_later, tint_said, told_later, waits};
 
     #[test]
     fn only_the_page_seen_follows_a_sliding_bar() {
@@ -6218,5 +6539,36 @@ mod slide_tests {
         assert!(!told_later(None, false, true));
         // Nor any when nothing takes its place, or the window itself is out of sight.
         assert!(!told_later(Some(true), false, false));
+    }
+
+    #[test]
+    fn a_theme_alone_asks_nothing_of_each_page() {
+        let one = SonariSettings::default();
+        assert!(asks_of_pages(&one) == asks_of_pages(&SonariSettings { theme: ThemeChoice::Dark, sidebar: !one.sidebar, ..one.clone() }));
+        assert!(asks_of_pages(&one) != asks_of_pages(&SonariSettings { javascript: !one.javascript, ..one.clone() }));
+        assert!(asks_of_pages(&one) != asks_of_pages(&SonariSettings { fraud_warning: !one.fraud_warning, ..one.clone() }));
+    }
+
+    #[test]
+    fn a_tint_message_carries_the_pages_colour_or_its_absence() {
+        assert_eq!(tint_said(r#"{"sonari":"tint","color":"rgb(224, 32, 32)"}"#), Some(Some(0xFF_E02020)));
+        assert_eq!(tint_said(r#"{"sonari":"tint","color":"rgba(0, 0, 0, 0)"}"#), Some(None), "a see-through page has no colour");
+        assert_eq!(tint_said(r#"{"sonari":"tint","color":null}"#), Some(None));
+        assert_eq!(tint_said(r#"{"sonari":"cursor"}"#), None);
+        assert_eq!(tint_said("not json"), None);
+        // The watcher is the rule of the one-shot read, on every page (the one-shot calls the
+        // function it installs). Safari ignores theme-color in an ordinary tab, so neither reads
+        // it. What the page shows at its top is not asked: scrolled, it would be another colour.
+        assert!(!TINT_WATCH_SCRIPT.contains("meta[name") && !TINT_WATCH_SCRIPT.contains("querySelector('meta"));
+        assert!(TINT_WATCH_SCRIPT.contains("const MAX_DIFFERENCE = 5.0;"));
+        assert!(TINT_WATCH_SCRIPT.contains("fixedTopColour(width - 1, page) || page"));
+        // The scroll bar over a header's right end does not take the header for gone.
+        assert!(TINT_WATCH_SCRIPT.contains("hitAt(Math.floor(frameWidth * i / 4), i === 4)"));
+        assert!(TINT_WATCH_SCRIPT.contains("window.__sonariTintRead = read;"));
+        assert!(TINT_WATCH_SCRIPT.contains("toLab"));
+        assert!(TINT_WATCH_SCRIPT.contains("sonari: 'tint'"));
+        assert!(TINT_SCRIPT.contains("__sonariTintRead"));
+        // It hears light become dark by itself, and does not wait to look.
+        assert!(TINT_WATCH_SCRIPT.contains("matchMedia('(prefers-color-scheme: dark)').addEventListener('change'"));
     }
 }

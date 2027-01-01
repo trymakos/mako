@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use mako_chrome::{TrafficLightRasterCache, TrafficLightsLayout};
 use mako_ui::canvas::{Canvas, ClipRect};
-use mako_ui::color::with_alpha;
+use mako_ui::color::{mix_rgb, with_alpha};
 use mako_ui::cupertino as cup;
 use mako_ui::geom::{RectF, inflate};
 use mako_ui::icons::{SymbolAtlas, ToolbarIconAtlas};
@@ -17,21 +17,25 @@ use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::chrome::{Lights, draw_traffic_lights};
 use shell_core::GlassProfile;
 use mako_ui::widgets::text_field::{FieldStyle, TextField};
-use shell_core::sonari::settings::{Permission, PermissionKind, TabLayout, file_key};
+use shell_core::sonari::settings::{Permission, PermissionKind, TabLayout, file_key, site_key};
 use shell_core::sonari::{
-    OwnPage, Tab, Tabs, display_address, is_own_page, is_secure, own_page,
+    OwnPage, Tab, Tabs, display_address, editable_address, is_own_page, is_secure, own_page,
 };
 use shell_core::{IconBitmap, SonariStrings};
 use shell_ui::WebIcon;
 use shell_ports::SystemFonts;
 
 use super::glass::{Weight, field_ink};
+use super::icon_ground;
 use super::layout::{Hit, Layout};
 use super::pages::Entry;
 use super::reader_ui::Mark;
+use super::suggestions::Said;
+use super::side_glass::SideGlass;
 use super::tells::Telling;
 use super::toolbar_marks::{DOWNLOADS_RING, Icon, RELOAD, ROOM, STOP, ToolbarMarks};
 use super::translate_ui;
+use super::under_glass::Shape;
 
 /// How much larger the translation's sign is in the field than in a menu.
 pub(super) const TRANSLATE: f32 = 1.16;
@@ -43,8 +47,10 @@ pub(super) struct View<'a> {
     pub tabs: &'a Tabs,
     pub field: &'a TextField,
     pub field_focused: bool,
-    /// The rest of the Top Hit's address, completed after what was typed.
-    pub completion: Option<&'a str>,
+    /// Where its address is, between the middle of the field and where it is typed.
+    pub slide: super::field_slide::Shown,
+    /// What the field says past what is typed in it: what Enter opens.
+    pub said: Option<&'a Said>,
     pub hovered: Option<Hit>,
     /// How far the page in front has loaded, while it loads.
     pub progress: Option<f32>,
@@ -61,8 +67,8 @@ pub(super) struct View<'a> {
     pub doubted: bool,
     /// The page in front is an extension's in the store: the field offers to add it.
     pub add_extension: bool,
-    /// The site panel is open (its lock stays lit).
-    pub site_panel_open: bool,
+    /// What the open site panel hangs from (it stays lit).
+    pub site_door: Option<super::site_panel::Door>,
     /// So is the card of the translation, and its button.
     pub translate_open: bool,
     /// What the page in front asked for and what it was told, shown before Reload.
@@ -102,6 +108,9 @@ pub(super) struct View<'a> {
     pub app: Option<&'a str>,
     /// The page's own colour, which the toolbar and the tab bar take.
     pub tint: Option<u32>,
+    /// The colour the capsules and the active tab are built from, while they spring toward
+    /// `tint`: the band and the track take `tint` at once, the glass follows.
+    pub chrome_tint: Option<u32>,
     /// The toolbar buttons' springs: hover, press and the swell of the glass.
     pub buttons: &'a ButtonPhysics<Hit>,
     pub glass: GlassProfile,
@@ -115,10 +124,18 @@ pub(super) struct View<'a> {
     pub drag_torn: bool,
     /// The sidebar (or a bar) is sliding: the toolbar's capsules move every frame.
     pub sliding: bool,
+    /// What of the toolbar is dim, held or being changed, and what it counts.
+    pub toolbar: super::toolbar_edit::BarView<'a>,
     /// The moving parts of Separate's tab bar.
     pub bar: super::tab_bar::Shown,
     /// The sidebar's button and what is beside it.
     pub start: super::start_buttons::StartView<'a>,
+}
+
+/// Where the number beside the shield starts, from the shield's button, and its size.
+const COUNT_X: f32 = 27.5;
+pub(super) fn count_size(s: f32) -> f32 {
+    (10.0 * s).round()
 }
 
 /// `a` toward `b` by `t`.
@@ -132,7 +149,7 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// `b` over `a`, `much` of it, both premultiplied and `b` opaque.
-fn faded(a: u32, b: u32, much: f32) -> u32 {
+pub(super) fn faded(a: u32, b: u32, much: f32) -> u32 {
     let k = (much.clamp(0.0, 1.0) * 256.0) as u32;
     let ch = |at: u32| ((((a >> at) & 255) * (256 - k) + ((b >> at) & 255) * k) >> 8) << at;
     ch(24) | ch(16) | ch(8) | ch(0)
@@ -150,8 +167,32 @@ pub(super) fn field_style(palette: &Palette, s: f32) -> FieldStyle {
     }
 }
 
+/// Where Safari's lens starts in the field that is typed in, and where it starts in its own room.
+pub(super) const LENS_AT: f32 = 12.0;
+pub(super) const LENS_INK: f32 = 9.0;
+/// At rest on its Start Page: how far past the field's middle that of the words is, and how far before
+/// them the lens starts.
+const HINT_PAST: f32 = 12.0;
+const LENS_BEFORE: f32 = 18.0;
+/// How far before its place the resting address is drawn.
+const REST_PAD: f32 = 4.0;
+
+/// Where the room of the lens and the words after it start, at rest in the middle of `field`; the
+/// words are `wide` pixels.
+fn hint_at_rest(field: RectF, wide: f32, s: f32) -> (f32, f32) {
+    let words = (field.center_x() + HINT_PAST * s - wide * 0.5).round();
+    (words - ((LENS_BEFORE + LENS_INK) * s).round(), words)
+}
+
+/// Words that are both in the resting address and in the typed one, `there` of the way from their
+/// place in the one, `rest`, to that in the other, `typed`: how far each of the two is then from its
+/// own, letter on letter.
+fn on_the_way(rest: f32, typed: f32, there: f32) -> (f32, f32) {
+    ((typed - rest) * there, (rest - typed) * (1.0 - there))
+}
+
 /// The colours of a private window's field: dark, with white text, as in Safari.
-const PRIVATE_FIELD: (u32, u32) = (0xFF_3A3A3E, 0xFF_2C2C30);
+const PRIVATE_FIELD: (u32, u32) = (super::material::PRIVATE_FIELD_TOP, super::material::PRIVATE_FIELD_BOTTOM);
 
 /// What goes before the name on what is dragged.
 pub(super) enum Badge<'a> {
@@ -176,8 +217,12 @@ pub(super) struct Scene {
     pub(super) signs: super::menu_marks::PanelMarks,
     /// The same as large as the middle of a page has them.
     pub(super) large: super::menu_marks::PanelMarks,
+    /// And as the toolbar has them, for the buttons put there by the user.
+    pub(super) bar_marks: super::menu_marks::PanelMarks,
     /// The sections of the settings.
     pub(super) pane_marks: super::pane_marks::PaneMarks,
+    pub(super) start_signs: super::start_signs::Signs<super::start_signs::StartSign>,
+    pub(super) download_signs: super::start_signs::Signs<super::downloads_view::Part>,
     /// The symbols of the profiles.
     pub(super) profile_marks: super::profile_marks::ProfileMarks,
     pub(super) icons: ToolbarIconAtlas,
@@ -185,11 +230,14 @@ pub(super) struct Scene {
     /// pointer is on it.
     pub(super) site_chip: Option<RectF>,
     pub(super) site_chip_hover: bool,
+    /// The words of the suggestion the pointer rests on, shown in the field above while it does.
     /// The star, as last drawn, and whether the pointer is on it.
     pub(super) star_chip: Option<RectF>,
     pub(super) star_hover: bool,
     /// The speaker of the page in front, as last drawn.
     pub(super) sound_chip: Option<RectF>,
+    /// The sign of the windows the page was kept from opening.
+    pub(super) popup_chip: Option<RectF>,
     /// The button of the page's translation, while there is something to say of it.
     pub(super) translate_chip: Option<RectF>,
     /// The permissions shown before Reload, as last drawn, and the one under the pointer.
@@ -202,7 +250,13 @@ pub(super) struct Scene {
     pub(super) island: Option<IslandGlass>,
     /// The sidebar button's, Back and Forward's and the Tab Group's capsules, kept to be moved while
     /// the sidebar slides.
-    moving: [Option<MovingCapsule>; 4],
+    moving: Vec<Option<MovingCapsule>>,
+    /// The sidebar button's and the group's, on the open sidebar.
+    side_glass: [Option<SideGlass>; 2],
+    /// What of the toolbar, as last drawn, does not take the page under it as the bar does.
+    pub(super) shapes: Vec<Shape>,
+    /// What is on a tab that comes.
+    pub(super) coming: super::tab_bar::Coming,
 }
 
 /// What a toolbar capsule is made of: its glass, and what that is full of when it is not itself.
@@ -211,7 +265,7 @@ type Shell = (GlassProfile, Option<u32>);
 /// A toolbar capsule's glass over the toolbar's colours, its margin round it, and what it was
 /// drawn for (its size and height in the toolbar, not its place across).
 struct MovingCapsule {
-    key: (u32, u32, u32, (u32, u32), Shell, bool),
+    key: (u32, u32, u32, (u32, u32), u32, Shell, bool),
     margin: usize,
     width: usize,
     height: usize,
@@ -225,15 +279,56 @@ pub(super) struct IslandGlass {
     pub pixels: Vec<u32>,
 }
 
+/// Whether one of Sonari's own pages is in front: the Start Page above all.
+fn is_on_own_page(view: &View<'_>) -> bool {
+    view.start.face.is_some_and(|face| face.over_page) || view.tabs.active().is_some_and(|t| t.url.is_empty() || is_own_page(&t.url))
+}
+
 /// The colours of the toolbar's band, top and bottom: the page's when it gives one, a private
-/// window's, else the window's own.
+/// window's, else the window's own. A site's is taken as it is, light or dark, as Safari does. Light
+/// over a Start Page of a strong colour it is a veil of 82% white (purple `#B696FB` -> `242,235,253`).
 pub(super) fn band_colours(view: &View<'_>, palette: &Palette) -> (u32, u32) {
     match view.tint {
-        Some(tint) if !view.private => (tint, tint),
-        _ if view.private => (super::night::dusk(0xFF_242428), super::night::dusk(0xFF_1E1E22)),
+        Some(tint) if !view.private => {
+            let parts = [16, 8, 0].map(|at| tint >> at & 0xFF);
+            let vivid = parts.iter().max() > parts.iter().min().map(|low| low + 16).as_ref();
+            let milky = vivid && !palette.dark && is_on_own_page(view);
+            let band = if milky { mix_rgb(tint, 0xFF_FFFF, 0.82) | 0xFF00_0000 } else { tint };
+            (band, band)
+        }
+        // Over the tabs' tiles it is as any other window's.
+        _ if view.private && view.overview && palette.dark => (super::fade::NEUTRAL_BAND, super::fade::NEUTRAL_BAND),
+        _ if view.private => (super::night::dusk(super::material::PRIVATE_TOP), super::night::dusk(super::material::PRIVATE_BOTTOM)),
+        // Safari's light toolbar is pure white under its almost-white capsules.
+        _ if !palette.dark => (0xFFFF_FFFF, 0xFFFF_FFFF),
         // The Finder's toolbar: the window's own colour, flat, under its capsules.
         _ => (palette.background | 0xFF00_0000, palette.background | 0xFF00_0000),
     }
+}
+
+/// The line the toolbar ends in over a page, on a band of `bottom`: 13% of black in light, which is
+/// Safari's 222 on white, and 7% of white in the dark, its 50 on 34 and its 51 on 35.
+fn page_line(bottom: u32, dark: bool) -> u32 {
+    let (toward, much) = if dark { (0xFF_FFFF, 0.0725) } else { (0, 0.13) };
+    mix_rgb(bottom, toward, much) | 0xFF00_0000
+}
+
+/// The most capsules there may be: the sidebar button's, the picker's, Back and Forward's, the field, the
+/// "»", and each button by itself.
+const CAPSULES: usize = 28;
+
+/// `rects` as a key has them.
+fn capsules_of(rects: impl IntoIterator<Item = RectF>) -> [RectF; CAPSULES] {
+    let mut out = [RectF::default(); CAPSULES];
+    for (slot, rect) in out.iter_mut().zip(rects) {
+        *slot = rect;
+    }
+    out
+}
+
+/// The toolbar's end has a glass of its own.
+fn kind_of(layout: &Layout, capsule: RectF) -> super::material::CapsuleKind {
+    if capsule == layout.actions_group { super::material::CapsuleKind::Trailing } else { super::material::CapsuleKind::Glass }
 }
 
 /// What the toolbar's still part depends on.
@@ -242,8 +337,11 @@ struct BaseKey {
     width: f32,
     height: f32,
     toolbar_x: f32,
-    capsules: [RectF; 8],
+    capsules: [RectF; CAPSULES],
     colours: (u32, u32),
+    /// The material colour of the capsules in the bar: equals `colours.0` at rest, and springs
+    /// after it while the page changes (Safari's capsules overshoot, the band does not).
+    chrome: u32,
     /// What its capsules are full of in the place of glass, over a profile's Start Page.
     full: Option<u32>,
     glass: GlassProfile,
@@ -255,7 +353,7 @@ struct BaseKey {
     /// Whether Back and Forward's capsule is in it (it is not while the sidebar slides, which
     /// moves it every frame).
     nav: bool,
-    /// The sidebar slides: the Home button's capsule moves too.
+    /// The sidebar slides, or the buttons change places: of their capsules only the last is in it.
     sliding: bool,
 }
 
@@ -277,35 +375,55 @@ fn base_pixels(layout: &Layout, key: &BaseKey, palette: &Palette) -> Vec<u32> {
     let mut c = Canvas::new(&mut pixels, w, h);
     let band = RectF::new(key.toolbar_x, 0.0, key.width - key.toolbar_x, key.height);
     c.fill_rounded_gradient(band, 0.0, key.colours.0, key.colours.1);
-    let mut shells = vec![layout.actions_group];
+    let mut shells: Vec<_> = layout.capsules.iter().filter(|c| !key.sliding || **c == layout.actions_group).map(|&c| (c, kind_of(layout, c))).collect();
     if layout.app.is_none() {
-        shells.push(layout.lead);
-        shells.extend(layout.extensions_more);
+        shells.extend(layout.extensions_more.map(|r| (r, super::material::CapsuleKind::Glass)));
     }
     if key.nav {
-        shells.push(layout.nav_group);
-    }
-    if !key.sliding {
-        shells.extend(layout.home);
+        shells.push((layout.nav_group, super::material::CapsuleKind::Glass));
     }
     if key.sidebar_button {
-        shells.push(layout.sidebar_button);
-        shells.extend(layout.start.group.filter(|_| key.capsules[1].width > 0.0));
+        shells.push((layout.sidebar_button, super::material::CapsuleKind::Glass));
+        shells.extend(layout.start.group.filter(|_| key.capsules[1].width > 0.0).map(|r| (r, super::material::CapsuleKind::Glass)));
     }
     if !key.private && layout.compact_row.is_none() && layout.app.is_none() {
         // The Smart Search field is the Finder's search field: a quiet fill and a hairline, no
         // lens of its own across the toolbar.
-        shells.push(layout.address);
+        shells.push((layout.address, super::material::CapsuleKind::Glass));
     }
-    for rect in shells.into_iter().filter(|rect| rect.width > 0.0) {
-        shell(&mut c, rect, palette, (key.glass, key.full), s);
+    for (rect, kind) in shells.into_iter().filter(|(rect, _)| rect.width > 0.0) {
+        shell(&mut c, rect, palette, (key.glass, key.full), s, key.chrome, kind);
     }
     pixels
 }
 
-/// An opaque colour as far as it gets from `colour` in each of its channels.
-fn far_from(colour: u32) -> u32 {
-    [16, 8, 0].iter().fold(0xFF00_0000, |c, &at| c | if colour >> at & 0xFF < 128 { 0xFF << at } else { 0 })
+/// Far endpoint inside the neutral linear-fade interval (dark: `22..=44`; light: `248..=255`),
+/// keeping Apple's mildly curved `darkSpecular`, `maxLuminanceSDR` and 255-clamped additive Light
+/// rim linear within `<= 1/255`. Deeper light greys draw exact glass directly instead of linearly
+/// blending across the 255-clipping knee.
+fn far_neutral(from: u32, dark: bool) -> u32 {
+    if dark {
+        if (from & 0xFF) < 33 { 0xFF_2B2B2B } else { 0xFF_161616 }
+    } else if (from & 0xFF) >= 252 {
+        0xFF_F8F8F8
+    } else {
+        0xFF_FFFFFF
+    }
+}
+
+/// Whether `colour` is a light near-white toolbar band (`248..=255`), where the Light glass and
+/// its 255-clamped additive specular/diffuse rim stay linear across fades within `<= 1/255`.
+fn neutral_tint(colour: u32) -> bool {
+    let (r, g, b) = ((colour >> 16) & 255, (colour >> 8) & 255, colour & 255);
+    r.max(g).max(b) - r.min(g).min(b) <= 6 && (248.0..=255.0).contains(&((r + g + b) as f32 / 3.0))
+}
+
+/// Whether `colour` is one of the dark chrome's own neutral grounds: the material stays the
+/// approved neutral (Chrome::for_band returns it byte for byte) only in that narrow range, so
+/// only there is a straight line between two bands exact.
+fn dark_neutral_band(colour: u32) -> bool {
+    let (r, g, b) = ((colour >> 16) & 255, (colour >> 8) & 255, colour & 255);
+    r.max(g).max(b) - r.min(g).min(b) <= 6 && (22.0..=44.0).contains(&((r + g + b) as f32 / 3.0))
 }
 
 /// What `tones` (the same thing over two flat colours) shows over `colour`, into `out`: glass
@@ -338,7 +456,7 @@ fn between(tones: &[(u32, Vec<u32>); 2], colour: u32, out: &mut Vec<u32>) {
 impl Scene {
     pub(super) fn new(fonts: &SystemFonts) -> Self {
         Self {
-            text: TextEngine::from_system_fonts(fonts),
+            text: TextEngine::from_system_fonts(fonts).like_the_macs(),
             lights_cache: TrafficLightRasterCache::default(),
             glyphs: SymbolAtlas::default(),
             marks: ToolbarMarks::default(),
@@ -346,7 +464,10 @@ impl Scene {
             symbols: Default::default(),
             signs: Default::default(),
             large: Default::default(),
+            bar_marks: Default::default(),
             pane_marks: Default::default(),
+            start_signs: Default::default(),
+            download_signs: Default::default(),
             profile_marks: Default::default(),
             icons: ToolbarIconAtlas::default(),
             site_chip: None,
@@ -354,13 +475,24 @@ impl Scene {
             star_chip: None,
             star_hover: false,
             sound_chip: None,
+            popup_chip: None,
             translate_chip: None,
             permit_chips: Vec::new(),
             permit_hover: None,
             base: None,
             island: None,
-            moving: [None, None, None, None],
+            moving: Vec::new(),
+            side_glass: [None, None],
+            shapes: Vec::new(),
+            coming: Default::default(),
         }
+    }
+
+    /// The glass's material was tuned (opacity or border): what was kept of it is made again.
+    pub(super) fn forget_glass(&mut self) {
+        self.base = None;
+        self.island = None;
+        self.moving.clear();
     }
 
     /// Copies the toolbar's still part into `canvas`, drawing it first when what it depends on
@@ -371,12 +503,18 @@ impl Scene {
             && (BaseKey { colours: key.colours, ..base.key }) == key
             && key.colours.0 == key.colours.1
             && base.key.colours.0 == base.key.colours.1
+            // Colourful glass now derives its capsules and ink from the band colour, so a
+            // chromatic fade is drawn at each step; only neutral bands stay a straight line.
+            && if key.dark {
+                dark_neutral_band(key.colours.0) && dark_neutral_band(base.key.colours.0)
+            } else {
+                neutral_tint(key.colours.0) && neutral_tint(base.key.colours.0)
+            }
         {
-            let tones = base.tones.get_or_insert_with(|| {
-                let from = base.key.colours.0;
-                let far = far_from(from);
-                [(from, std::mem::take(&mut base.pixels)), (far, base_pixels(layout, &BaseKey { colours: (far, far), ..key }, palette))]
-            });
+            let from = base.key.colours.0;
+            let far = far_neutral(from, key.dark);
+            let far_key = BaseKey { colours: (far, far), chrome: far, ..key };
+            let tones = base.tones.get_or_insert_with(|| [(from, std::mem::take(&mut base.pixels)), (far, base_pixels(layout, &far_key, palette))]);
             between(tones, key.colours.0, &mut base.pixels);
             base.key = key;
         }
@@ -411,12 +549,17 @@ impl Scene {
     /// The colour of an app's bar and the glass of its two capsules, from the copy that is kept.
     pub(super) fn draw_app_base(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &View<'_>, palette: &Palette, dark: bool) {
         let none = RectF::default();
+        self.shapes.clear();
+        self.shapes.extend(super::win_buttons::marbles(&layout.lights).map(Shape::still));
+        self.shapes.extend([layout.nav_group, layout.actions_group].map(Shape::glass));
+        self.shapes.retain(|shape| shape.rect.width > 0.0);
         let key = BaseKey {
             width: layout.width,
             height: layout.toolbar.height,
             toolbar_x: 0.0,
-            capsules: [none, none, layout.nav_group, none, none, none, layout.actions_group, none],
+            capsules: capsules_of([none, none, layout.nav_group, layout.actions_group]),
             colours: band_colours(view, palette),
+            chrome: view.chrome_tint.unwrap_or_else(|| band_colours(view, palette).0),
             full: None,
             glass: view.glass,
             dark,
@@ -454,6 +597,9 @@ impl Scene {
         }
         let s = layout.scale;
         let (top, bottom) = band_colours(view, palette);
+        // A dark chrome springs after the page (the band changes at once); the light chrome over a
+        // coloured page is a milky band by itself, so its capsules are built from that same band.
+        let chrome = if palette.dark { view.chrome_tint.unwrap_or(top) } else { top };
         // The toolbar starts where the sidebar ends. Its still part comes from the cache; the
         // bars under it are drawn here.
         let band = RectF::new(layout.toolbar.x, 0.0, layout.width - layout.toolbar.x, layout.chrome.height);
@@ -472,17 +618,17 @@ impl Scene {
         // Compact's field is a tab, drawn with the others; its arrows may not be there.
         let field = if layout.compact_row.is_some() { RectF::default() } else { layout.address };
         let arrows = layout.nav_group.width > 0.0;
-        let home = layout.home.unwrap_or_default();
         let key = BaseKey {
             width: layout.width,
             height: layout.toolbar.height,
             toolbar_x: if view.sliding { 0.0 } else { layout.toolbar.x },
             capsules: if view.sliding {
-                [RectF::default(), RectF::default(), RectF::default(), RectF::default(), layout.lead, field, layout.actions_group, more]
+                capsules_of([RectF::default(), RectF::default(), RectF::default(), field, more, layout.actions_group])
             } else {
-                [layout.sidebar_button, group.unwrap_or_default(), layout.nav_group, home, layout.lead, field, layout.actions_group, more]
+                capsules_of([layout.sidebar_button, group.unwrap_or_default(), layout.nav_group, field, more].into_iter().chain(layout.capsules.iter().copied()))
             },
             colours: (top, bottom),
+            chrome,
             full,
             glass: view.glass,
             dark,
@@ -491,46 +637,72 @@ impl Scene {
             nav: !view.sliding && arrows,
             sliding: view.sliding,
         };
+        // A private window's field is a dark one of its own, not glass.
+        let glassy_field = if view.private { RectF::default() } else { field };
+        self.shapes.clear();
+        self.shapes.extend(super::win_buttons::marbles(&layout.lights).map(Shape::still));
+        self.shapes.extend([layout.sidebar_button, layout.nav_group, glassy_field, more].into_iter().chain(layout.capsules.iter().copied()).map(Shape::glass));
+        self.shapes.extend(layout.start.group.map(|rect| Shape { rect, glass: !coloured }));
+        self.shapes.extend(super::tab_bar::front_glass(layout, view).map(Shape::glass));
+        self.shapes.retain(|shape| shape.rect.width > 0.0);
         self.draw_base(canvas, layout, key, palette, layout.toolbar.x);
         if view.sliding && arrows {
-            self.moving_capsule(canvas, 1, layout.nav_group, layout.toolbar.height, (top, bottom), glass, palette, s, 1.0);
+            self.moving_capsule(canvas, 1, layout.nav_group, layout.toolbar.height, (top, bottom), chrome, glass, palette, s, 1.0);
         }
-        if let Some(home) = layout.home.filter(|_| view.sliding) {
-            self.moving_capsule(canvas, 3, home, layout.toolbar.height, (top, bottom), glass, palette, s, 1.0);
+        for (n, &capsule) in layout.capsules.iter().enumerate().filter(|(_, c)| view.sliding && **c != layout.actions_group) {
+            self.moving_capsule(canvas, 3 + n, capsule, layout.toolbar.height, (top, bottom), chrome, glass, palette, s, 1.0);
         }
         if band.height > layout.toolbar.height {
             let below = RectF::new(band.x, layout.toolbar.height, band.width, band.height - layout.toolbar.height);
             canvas.fill_rounded_gradient(below, 0.0, bottom, bottom);
         }
-        // A profile's Start Page and the toolbar are one, with no line between them.
-        if !view.start.face.is_some_and(|face| face.over_page) {
+        // A Start Page with a picture and the toolbar are one, with no line between them; over a page
+        // of the web, and over a Start Page of one colour, it ends in one crisp line, as Safari's.
+        if view.overview || view.start.flat || !is_on_own_page(view) {
             let line = s.round().max(1.0);
-            canvas.fill_rect(
-                RectF::new(band.x, layout.chrome.bottom() - line, band.width, line),
-                with_alpha(palette.separator, if view.tint.is_some() { 0.5 } else { 1.0 }),
-            );
+            // Over the tabs' tiles it is a line on what they lie on, which is not the toolbar's colour.
+            let on = if view.overview { super::start_slide::page_ground(palette.dark) } else { bottom };
+            canvas.fill_rect(RectF::new(band.x, layout.chrome.bottom() - line, band.width, line), page_line(on, palette.dark));
         }
 
         if canvas.is_visible(inflate(layout.toolbar, 8.0 * s)) {
             self.draw_lights(canvas, &layout.lights, &view.lights, palette);
             let tab = view.tabs.active();
             // The sidebar button and the Tab Groups' arrow: at rest their glass is in the cached
-            // part, and as the sidebar opens it goes.
-            let glassy = super::start_buttons::left_of(layout.start.open);
-            if !sidebar_still && glassy > 0.0 {
+            // part. As the sidebar opens it goes with them over it, and the group's own fades.
+            if !sidebar_still {
+                let glassy = super::start_buttons::left_of(layout.start.open);
+                let edge = layout.sidebar.map_or(0.0, |side| side.right());
+                let side_dark = view.start.side_dark.unwrap_or(palette.dark);
+                let sheet = super::pages::side_sheet(view.start.side_tone, side_dark);
                 // Swells a little while pressed, the Finder's capsule all the same.
                 let shared = layout.start.group.is_none();
                 let press = |hit| view.buttons.motion(hit).press.clamp(-0.3, 1.2);
-                let own = if shared && press(Hit::TabGroups).abs() > press(Hit::Sidebar).abs() { press(Hit::TabGroups) } else { press(Hit::Sidebar) };
-                for (n, rect, press) in [(0, Some(layout.sidebar_button), own), (2, group, press(Hit::TabGroups))] {
-                    let Some(rect) = rect else {
+                let more = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+                let own = more(more(press(Hit::Sidebar), press(Hit::AddGroup)), if shared { press(Hit::TabGroups) } else { 0.0 });
+                for (n, rect, press, shown) in [(0, Some(layout.sidebar_button), own, 1.0), (1, group, press(Hit::TabGroups), glassy)] {
+                    let Some(rect) = rect.filter(|rect| rect.width > 0.0 && shown > 0.0) else {
                         continue;
                     };
                     let grow = press * 1.5 * s;
-                    if grow.abs() < 0.01 {
-                        self.moving_capsule(canvas, n, rect, layout.toolbar.height, (top, bottom), glass, palette, s, glassy);
-                    } else {
-                        shell(canvas, inflate(rect, grow), palette, glass, s);
+                    let held = grow.abs() >= 0.01;
+                    let rect = if held { inflate(rect, grow) } else { rect };
+                    if edge > rect.x {
+                        let line = super::pages::side_line(s);
+                        let mut on_side = canvas.with_clip(ClipRect::from_rect_f(RectF::new(0.0, 0.0, edge - line, layout.toolbar.height)));
+                        match full {
+                            Some(fill) => super::glass::full(&mut on_side, rect, fill, shown),
+                            None => SideGlass::of(&mut self.side_glass[n], rect, sheet, view.glass, side_dark, s).put(&mut on_side, rect, shown),
+                        }
+                    }
+                    if rect.right() > edge {
+                        let rest = RectF::new(edge, 0.0, layout.width - edge, layout.chrome.bottom());
+                        let mut on_bar = canvas.with_clip(ClipRect::from_rect_f(rest));
+                        if held {
+                            shell(&mut on_bar, rect, palette, glass, s, chrome, super::material::CapsuleKind::Glass);
+                        } else {
+                            self.moving_capsule(&mut on_bar, n * 2, rect, layout.toolbar.height, (top, bottom), chrome, glass, palette, s, shown);
+                        }
                     }
                 }
             }
@@ -543,49 +715,80 @@ impl Scene {
                 let motion = view.buttons.motion(hit);
                 motion.hover + motion.press > 0.001
             };
+            let arrows = arrows && !view.toolbar.is_away(Hit::Back);
             if arrows && !lit(Hit::Back) && !lit(Hit::Forward) {
                 super::glass::divider(canvas, layout.back.right(), pill.center_y(), palette.dark, s);
             }
             if arrows {
                 self.glass_group(canvas, view, palette, s, &[
-                    (layout.back, Icon::Back, Hit::Back, ink(Weight::Soft, back), back),
-                    (layout.forward, Icon::Forward, Hit::Forward, ink(Weight::Soft, forward), forward),
+                    (layout.back, Icon::Back, Hit::Back, ink(Weight::Strong, back), back),
+                    (layout.forward, Icon::Forward, Hit::Forward, ink(Weight::Strong, forward), forward),
                 ]);
             }
             if let Some(rect) = layout.home {
-                self.glass_group(canvas, view, palette, s, &[(rect, Icon::Home, Hit::Home, ink(Weight::Soft, true), true)]);
+                self.glass_group(canvas, view, palette, s, &[(rect, Icon::Home, Hit::Home, ink(Weight::Full, true), true)]);
             }
-            let real = tab.is_some_and(|t| !is_own_page(&t.url));
+            let real = !view.overview && tab.is_some_and(|t| !is_own_page(&t.url));
             let mut items = Vec::with_capacity(4);
             let downloads = layout.downloads.zip(view.downloads);
             if let Some((rect, _)) = downloads {
                 items.push((rect, Icon::Downloads, Hit::Downloads, ink(Weight::Full, true), true));
             }
-            let overview_ink = if view.overview { palette.blue } else { ink(Weight::Full, true) };
+
             items.extend([
                 (layout.share, Icon::Share, Hit::Share, ink(Weight::Full, real), real),
-                (layout.new_tab, Icon::NewTab, Hit::NewTab, ink(Weight::Soft, true), true),
-                (layout.overview, Icon::Overview, Hit::Overview, overview_ink, true),
+                (layout.new_tab, Icon::NewTab, Hit::NewTab, ink(Weight::Strong, true), true),
+                (layout.overview, Icon::Overview, Hit::Overview, ink(Weight::Full, true), true),
             ]);
             self.glass_group(canvas, view, palette, s, &items);
-            if let Some(rect) = layout.favorites_button {
+            for &(part, rect) in &layout.bar_buttons {
+                let hit = Hit::Bar(part);
+                if view.toolbar.is_away(hit) {
+                    continue;
+                }
+                let enabled = view.toolbar.is_on(hit);
+                if enabled {
+                    let motion = view.buttons.motion(hit);
+                    let settings = super::bar_buttons::BarPart::One(shell_core::sonari::bar_buttons::BarButton::SiteSettings);
+                    let open = part == settings && view.site_door == Some(super::site_panel::Door::Button);
+                    super::glass::well(canvas, rect, if open { motion.hover.max(1.0) } else { motion.hover }, motion.press, palette.dark, s);
+                }
+                let loading = tab.is_some_and(|t| t.loading);
+                self.draw_bar_sign(canvas, part, rect, ink(Weight::Full, enabled), (loading, view.reload_turn), s);
+            }
+            if let Some(rect) = layout.favorites_button.filter(|_| !view.toolbar.is_away(Hit::Favorites)) {
                 let motion = view.buttons.motion(Hit::Favorites);
                 super::glass::well(canvas, rect, motion.hover, motion.press, palette.dark, s);
                 let open = view.favorites_menu == Some(super::favorites_menu::Hung::Button);
                 let color = if open { palette.blue } else { ink(Weight::Full, true) };
                 super::marks::star_list(canvas, rect.center_x(), rect.center_y(), 17.5 * s, color);
             }
-            if let Some(rect) = layout.privacy {
+            if let Some(rect) = layout.privacy.filter(|_| !view.toolbar.is_away(Hit::Privacy)) {
                 let (open, on) = view.privacy;
                 let motion = view.buttons.motion(Hit::Privacy);
                 let held = if open { motion.hover.max(1.0) } else { motion.hover };
                 super::glass::well(canvas, rect, held, motion.press, palette.dark, s);
-                // As Safari's: its sides on whole pixels, and a little lower than the middle.
-                let wide = 13.6 * s;
-                let cx = (rect.center_x() - wide * 0.5).round() + wide * 0.5;
-                super::marks::shield(canvas, cx, rect.center_y() + 0.73 * s, wide, 16.5 * s, 1.39 * s, ink(Weight::Full, on));
+                let sign = RectF { width: rect.width.min((super::glass::ITEM * s).round()), ..rect };
+                super::customize_sheet::draw_shield(canvas, sign, ink(Weight::Full, on), s);
+                // How many trackers were kept off the page, as Safari's: small, and heavy.
+                if !view.toolbar.count.is_empty() && rect.width > sign.width + 1.0 {
+                    let words = RectF { x: sign.x + COUNT_X * s, width: rect.width, ..rect };
+                    self.text.draw_text_in_rect(canvas, view.toolbar.count, words, FontFace::Semibold, count_size(s), ink(Weight::Full, on));
+                }
             }
-            self.draw_extensions(canvas, layout, view, palette, layout.lead, 1.0);
+            self.draw_extensions(canvas, layout, view, palette, 1.0);
+            // The spaces are seen only while they can be moved.
+            if let Some(bar) = view.toolbar.editing {
+                for (at, rect) in &layout.placed.items {
+                    if !bar.items().get(*at).is_some_and(|item| item.repeats()) {
+                        continue;
+                    }
+                    let rect = inflate(*rect, -2.0 * s);
+                    if rect.width > 5.0 * s {
+                        super::customize_sheet::draw_space(canvas, rect, palette.dark, 1.0, s);
+                    }
+                }
+            }
             if let Some((rect, (true, done, got))) = downloads {
                 // The progress runs round the symbol's own circle, so it can never be cut by the
                 // capsule as a bar under it was.
@@ -597,7 +800,8 @@ impl Scene {
                     }
                 };
                 let (cx, cy, radius) = DOWNLOADS_RING;
-                super::marks::ring(canvas, rect.x + cx * s, rect.y + cy * s, radius * s, 1.9 * s, from, to, palette.blue);
+                let middle = super::toolbar_marks::centring(s);
+                super::marks::ring(canvas, rect.x + (cx + middle) * s, rect.y + (cy + middle) * s, radius * s, 1.9 * s, from, to, palette.blue);
             }
             if layout.compact_row.is_some() {
                 self.draw_tab_bar(canvas, layout, view, palette, dark);
@@ -629,9 +833,12 @@ impl Scene {
     /// not the toolbar's own colour (the glass, its shadow) is copied, so it never wipes what is
     /// beside it. `shown` is how much of it there is.
     #[allow(clippy::too_many_arguments)]
-    fn moving_capsule(&mut self, canvas: &mut Canvas<'_>, n: usize, rect: RectF, band_h: f32, colours: (u32, u32), glass: Shell, palette: &Palette, s: f32, shown: f32) {
+    fn moving_capsule(&mut self, canvas: &mut Canvas<'_>, n: usize, rect: RectF, band_h: f32, colours: (u32, u32), chrome: u32, glass: Shell, palette: &Palette, s: f32, shown: f32) {
         let (w, h) = (rect.width.round() as u32, rect.height.round() as u32);
-        let key = (w, h, rect.y.round() as u32, colours, glass, palette.dark);
+        let key = (w, h, rect.y.round() as u32, colours, chrome, glass, palette.dark);
+        if self.moving.len() <= n {
+            self.moving.resize_with(n + 1, || None);
+        }
         if self.moving[n].as_ref().is_none_or(|c| c.key != key) {
             let margin = (12.0 * s).ceil() as usize;
             let (width, height) = (w as usize + margin * 2, h as usize + margin * 2);
@@ -651,7 +858,7 @@ impl Scene {
                     }
                 }
                 let at = RectF::new(margin as f32, margin as f32, w as f32, h as f32);
-                shell(&mut c, at, palette, glass, s);
+                shell(&mut c, at, palette, glass, s, chrome, super::material::CapsuleKind::Glass);
             }
             self.moving[n] = Some(MovingCapsule { key, margin, width, height, pixels });
         }
@@ -681,18 +888,19 @@ impl Scene {
     /// The buttons inside a glass capsule, each with a pill that lights on its own springs.
     /// The extensions' buttons, each on its way to its place `inside` its capsule, and the "»".
     /// `by` is how large they are beside the toolbar's.
-    pub(super) fn draw_extensions(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &View<'_>, palette: &Palette, inside: RectF, by: f32) {
+    pub(super) fn draw_extensions(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, view: &View<'_>, palette: &Palette, by: f32) {
         let s = layout.scale * by;
         let shown = &view.extensions;
         let ink = super::glass::ink(palette.dark, Weight::Full, true, !shown.behind);
-        // One on its way from outside the capsule comes in from under its edge.
-        let mut within = canvas.with_clip(ClipRect::from_rect_f(inside));
-        for (n, (&rect, button)) in layout.extensions.iter().zip(&shown.buttons).enumerate() {
-            if button.away {
+        for (&super::bar_place::Cell { hit, rect }, button) in layout.extensions.iter().zip(&shown.buttons) {
+            if view.toolbar.is_away(hit) {
                 continue;
             }
+            // One on its way from outside its capsule comes in from under the edge.
+            let inside = layout.capsules.iter().find(|capsule| capsule.contains(rect.center_x(), rect.center_y())).copied().unwrap_or(rect);
+            let mut within = canvas.with_clip(ClipRect::from_rect_f(inside));
             let rect = RectF::new(rect.x + button.off, rect.y, rect.width, rect.height);
-            let motion = view.buttons.motion(Hit::Extension(n));
+            let motion = view.buttons.motion(hit);
             let held = if button.open { motion.hover.max(1.0) } else { motion.hover };
             super::glass::well(&mut within, rect, held, motion.press, palette.dark, s);
             match button.face {
@@ -726,6 +934,9 @@ impl Scene {
         items: &[(RectF, Icon, Hit, u32, bool)],
     ) {
         for &(rect, icon, hit, color, enabled) in items {
+            if rect.width <= 0.0 || view.toolbar.is_away(hit) {
+                continue;
+            }
             if enabled {
                 let motion = view.buttons.motion(hit);
                 super::glass::well(canvas, rect, motion.hover, motion.press, palette.dark, s);
@@ -758,7 +969,7 @@ impl Scene {
             let shrink = if loading { 0.78 } else { 1.0 };
             let side = side * shrink;
             let r = RectF::new((cx - side * 0.5).round(), (cy - side * 0.5).round(), side.round(), side.round());
-            canvas.blit_bitmap(icon, r, faded);
+            icon_ground::draw(canvas, icon, r, palette.dark, faded, false);
             return;
         }
         if loading {
@@ -790,10 +1001,47 @@ impl Scene {
     /// its own, at Safari's own colours.
     fn draw_reading(&self, canvas: &mut Canvas<'_>, field: RectF, radius: f32, over: bool, dark: bool, s: f32) {
         let button = super::reader_ui::segment(field);
-        let (fill, sheet) = if dark { (0xFF_9B9B9B, 0xFF_1E1E1E) } else { (0xFF_7D7D7D, 0xFF_FFFFFF) };
+        let (fill, sheet) = if dark { (0xFF_9B9B9B, super::night::dusk(super::material::GROUND)) } else { (0xFF_7D7D7D, 0xFF_FFFFFF) };
         let fill = if over { mix(fill, if dark { 0xFF_FFFFFF } else { 0xFF_000000 }, 0.12) } else { fill };
         canvas.with_clip(ClipRect::from_rect_f(button)).fill_rounded_rect(field, radius, fill);
         super::reader_marks::sheet_full(canvas, button.center_x(), button.center_y(), sheet, fill, s);
+    }
+
+    /// What stands at the start of the field as it is typed in: the icon of the page in front while
+    /// it is its address that is there, and the magnifier for any words.
+    fn page_sign(&mut self, canvas: &mut Canvas<'_>, view: &View<'_>, field: RectF, dark: bool, ink: u32, s: f32) {
+        let Some(tab) = view.tabs.active() else {
+            return;
+        };
+        if view.field.text() == editable_address(&tab.url) {
+            let icon = view.icons.get(&tab.id).or_else(|| site_key(&tab.url).and_then(|key| view.site_icons.get(&key)));
+            self.field_icon(canvas, icon, field, dark, view.slide.icon, ink, s);
+        } else {
+            let (large, seen) = view.slide.icon;
+            self.marks.draw(canvas, Icon::Search, field.x + (LENS_AT - LENS_INK) * s, field.y, with_alpha(ink, large * seen), s);
+        }
+    }
+
+    /// A page's icon at the start of the field, so `large` of its size and so much of it `seen`; a
+    /// globe for a page with none.
+    #[allow(clippy::too_many_arguments)]
+    fn field_icon(&mut self, canvas: &mut Canvas<'_>, icon: Option<&IconBitmap>, field: RectF, dark: bool, (large, seen): (f32, f32), ink: u32, s: f32) {
+        let whole = (16.0 * s).round();
+        let place = RectF::new((field.x + 16.0 * s - whole * 0.5).round(), (field.center_y() - whole * 0.5).round(), whole, whole);
+        let side = whole * large;
+        if side < 1.0 {
+            return;
+        }
+        match icon {
+            Some(icon) => {
+                let at = RectF::new(place.center_x() - side * 0.5, place.center_y() - side * 0.5, side, side);
+                icon_ground::draw(canvas, icon, at, dark, seen, large < 1.0);
+            }
+            None => {
+                let mask = self.glyphs.mask(cup::GLOBE, (14.0 * s).round() as u32);
+                canvas.blit_centered_mask(mask, place.center_x(), place.center_y(), with_alpha(ink, large * seen));
+            }
+        }
     }
 
     fn draw_address(
@@ -810,11 +1058,14 @@ impl Scene {
         if field.width < 40.0 * s {
             return;
         }
-        let radius = (field.height * 0.5).round();
+        if view.field_focused && !view.private {
+            super::glass::focus(canvas, field, dark, s);
+        }
+        let radius = super::glass::squircle_radius(field);
         let (top, bottom, text_ink) = if view.private {
             (super::night::dusk(PRIVATE_FIELD.0), super::night::dusk(PRIVATE_FIELD.1), 0xFF_FFFFFF)
         } else {
-            (0, 0, palette.primary)
+            (0, 0, super::glass::word_ink(palette))
         };
         if view.private {
             canvas.fill_rounded_gradient(field, radius, top, bottom);
@@ -822,10 +1073,16 @@ impl Scene {
         }
         // Otherwise the Smart Search field's fill is in the cached part.
         let _ = (top, bottom);
-        // No ring around the Smart Search field while typing, as in Safari 26: the caret says it.
         let tab = view.tabs.active();
-        let url = tab.map_or("", |tab| tab.url.as_str());
+        // With all the tabs in front the address is nobody's.
+        let url = tab.filter(|_| !view.overview).map_or("", |tab| tab.url.as_str());
         let sign_ink = field_ink(palette.dark);
+        let mut style = field_style(palette, s);
+        style.text = text_ink;
+        style.placeholder = with_alpha(text_ink, super::glass::HINT);
+        let typing = layout.typing_text();
+        let lens_ink = with_alpha(text_ink, super::glass::HINT);
+        let mut search_text_x = None;
         // The page menu.
         let menu = layout.page_menu;
         let over = matches!(view.hovered, Some(Hit::PageMenu));
@@ -839,13 +1096,34 @@ impl Scene {
         if reading {
             self.draw_reading(canvas, field, radius, over, dark, s);
         } else if over && !view.field_focused {
-            canvas.fill_rounded_rect(menu, (menu.height * 0.5).round(), with_alpha(text_ink, 0.10));
+            canvas.fill_rounded_rect(menu, super::glass::squircle_radius(menu), with_alpha(text_ink, 0.10));
+        }
+        let slide = view.slide;
+        let own = url.is_empty() || is_own_page(url);
+        // Safari's resting Start Page centres its magnifier and placeholder together, and both go to
+        // the start of the field as it is typed in.
+        let typed_lens = field.x + (LENS_AT - LENS_INK) * s;
+        let mut lens_x = typed_lens;
+        if own && !view.private && view.notice.is_none() && (!view.field_focused || slide.moves) {
+            let wide = self.text.measure_width(placeholder(view), style.face, style.size_px);
+            let (rests, words) = hint_at_rest(field, wide, s);
+            lens_x = rests + (typed_lens - rests) * slide.there;
+            search_text_x = Some(words + REST_PAD * s);
         }
         if reading {
             // Its button is there already.
-        } else if view.field_focused || url.is_empty() || is_own_page(url) && view.notice.is_none() {
-            self.marks.draw(canvas, Icon::Search, field.x, field.y, sign_ink, s);
+        } else if let Some(page) = view.said.and_then(|said| said.page.as_ref()) {
+            // Of the page Enter opens, its icon.
+            let icon = site_key(page).and_then(|key| view.site_icons.get(&key));
+            self.field_icon(canvas, icon, field, dark, (1.0, 1.0), sign_ink, s);
+        } else if own && (view.field_focused || view.notice.is_none() || url.is_empty()) {
+            self.marks.draw(canvas, Icon::Search, lens_x, field.y, lens_ink, s);
+        } else if view.field_focused {
+            self.page_sign(canvas, view, field, dark, lens_ink, s);
         } else {
+            if slide.icon.1 > 0.0 {
+                self.page_sign(canvas, view, field, dark, lens_ink, s);
+            }
             self.marks.draw(canvas, Icon::Page, field.x, field.y, with_alpha(sign_ink, 1.0 - told), s);
             self.marks.draw(canvas, Icon::Sheet, field.x, field.y, with_alpha(sign_ink, telling.reader), s);
             if telling.translation > 0.0 {
@@ -859,9 +1137,6 @@ impl Scene {
             super::adder::draw(canvas, plus, adder, text_ink, 1.0 - told, s);
         }
 
-        let mut style = field_style(palette, s);
-        style.text = text_ink;
-        style.placeholder = with_alpha(text_ink, 0.45);
         let mut room = layout.address_text;
         // An address that fills the field makes way for the "+" as it comes.
         if !view.field_focused {
@@ -871,11 +1146,14 @@ impl Scene {
         self.site_chip = None;
         self.star_chip = None;
         self.permit_chips.clear();
-        if view.field_focused {
-            self.draw_typing(canvas, view, room, field.center_y(), &style, s);
-        } else {
-            let (words, color) = if let Some(notice) = view.notice {
-                (notice.to_string(), with_alpha(text_ink, 0.7))
+        self.popup_chip = None;
+        // Where the words begin that are both in the resting address and in the typed one, and how
+        // much the first are seen as they go from one place to the other.
+        let mut from = None;
+        if !view.field_focused || slide.moves {
+            let typed_in = view.field_focused;
+            let (words, start, color) = if let Some(notice) = view.notice {
+                (notice.to_string(), 0, with_alpha(text_ink, 0.7))
             } else {
                 let shown = if view.full_address && !is_own_page(url) {
                     url.to_string()
@@ -883,27 +1161,45 @@ impl Scene {
                     display_address(url)
                 };
                 if shown.is_empty() {
-                    (placeholder(view).to_string(), style.placeholder)
+                    (placeholder(view).to_string(), 0, style.placeholder)
                 } else if (!is_secure(url) || view.doubted) && url.starts_with("http") {
-                    (format!("{} \u{2014} {shown}", view.strings.not_secure), text_ink)
+                    let before = format!("{} \u{2014} ", view.strings.not_secure);
+                    (format!("{before}{shown}"), before.len(), text_ink)
                 } else {
-                    (shown, text_ink)
+                    (shown, 0, text_ink)
                 }
             };
+            // The placeholder is the same in both places: it only moves.
+            let hint = view.notice.is_none() && start == 0 && words == placeholder(view);
+            let same = hint && view.field.is_empty();
+            let there = if same { 1.0 } else { 1.0 - slide.there };
             // What the page asked for (camera, microphone, location…) sits just before Reload, as
             // in Safari; a click opens the site panel, where it can be changed.
             let side = (20.0 * s).round();
             let mut x = layout.reload.x - (2.0 * s).round();
-            if view.notice.is_none() && !view.permits.is_empty() {
+            if !typed_in && view.notice.is_none() && !view.permits.is_empty() {
                 x = self.draw_permits(canvas, view, x, field.center_y(), text_ink, s);
                 room.width = (x - 2.0 * s - room.x).max(0.0);
             }
+            // The windows it was kept from opening, which a click opens.
+            if !typed_in && view.notice.is_none() && view.toolbar.popups > 0 {
+                x -= side + (2.0 * s).round();
+                let chip = RectF::new(x, field.center_y() - side * 0.5, side, side);
+                let motion = view.buttons.motion(Hit::Popups);
+                let glow = motion.hover.clamp(0.0, 1.0) * 0.12 + motion.press.clamp(0.0, 1.0) * 0.06;
+                if glow > 0.002 {
+                    canvas.fill_rounded_rect(chip, super::glass::squircle_radius(chip), with_alpha(text_ink, glow));
+                }
+                super::field_signs::window_on_window(canvas, (chip.center_x(), chip.center_y()), with_alpha(text_ink, 0.75), s);
+                self.popup_chip = Some(chip);
+                room.width = (x - 2.0 * s - room.x).max(0.0);
+            }
             // The star: a click keeps the page in Favorites, and says where once it is one.
-            if let Some(on) = view.star.filter(|_| view.notice.is_none() && !view.add_extension) {
+            if let Some(on) = view.star.filter(|_| !typed_in && view.notice.is_none() && !view.add_extension) {
                 x -= side;
                 let chip = RectF::new(x, field.center_y() - side * 0.5, side, side);
                 if self.star_hover {
-                    canvas.fill_rounded_rect(chip, side * 0.5, with_alpha(text_ink, 0.12));
+            canvas.fill_rounded_rect(chip, super::glass::squircle_radius(chip), with_alpha(text_ink, 0.12));
                 }
                 let r = 7.25 * s * (1.0 + 0.45 * view.star_pop);
                 let ink = if on { palette.blue } else { sign_ink };
@@ -911,12 +1207,14 @@ impl Scene {
                 self.star_chip = Some(chip);
                 room.width = (x - 4.0 * s - room.x).max(0.0);
             }
-            if view.notice.is_none() && !view.add_extension && view.translate != translate_ui::Mark::None {
+            if !typed_in && view.notice.is_none() && !view.add_extension && view.translate != translate_ui::Mark::None {
                 x = self.draw_translate(canvas, view, (x - (2.0 * s).round(), field.center_y()), (text_ink, sign_ink, palette.blue), 1.0 - telling.held, s);
                 room.width = (x - 4.0 * s - room.x).max(0.0);
             }
             // What the page in front says or plays: a click silences it, and the next lets it on.
-            if let Some(tab) = tab.filter(|tab| super::tab_bar::sounds(tab)) {
+            // While it is still, what the other tabs do. As Safari's: blue while it can be heard.
+            let here = tab.filter(|tab| super::tab_bar::sounds(tab)).map(|tab| tab.muted);
+            if let Some(muted) = here.or(view.toolbar.others).filter(|_| !typed_in) {
                 if view.add_extension {
                     x = x.min(layout.add_button().x - 2.0 * s);
                 }
@@ -927,15 +1225,17 @@ impl Scene {
                 let press = motion.press.clamp(0.0, 1.0);
                 let glow = motion.hover.clamp(0.0, 1.0) * 0.12 + press * 0.06;
                 if glow > 0.002 {
-                    canvas.fill_rounded_rect(chip, side * 0.5, with_alpha(text_ink, glow));
+            canvas.fill_rounded_rect(chip, super::glass::squircle_radius(chip), with_alpha(text_ink, glow));
                 }
-                super::tab_bar::tab_speaker(canvas, chip.center_x(), chip.center_y(), tab.muted, sign_ink, s * (1.0 - 0.12 * press));
+                let ink = if muted { sign_ink } else { palette.blue };
+                super::tab_bar::field_speaker(canvas, chip.center_x(), chip.center_y(), muted, ink, s * (1.0 - 0.12 * press));
                 self.sound_chip = Some(chip);
                 room.width = (x - 4.0 * s - room.x).max(0.0);
             }
-            let color = with_alpha(color, 1.0 - told);
+            let told = if typed_in { 0.0 } else { told };
+            let color = with_alpha(color, (1.0 - told) * there);
             for (words, there) in [(view.strings.reader_available, telling.reader), (view.strings.tr_available, telling.translation)] {
-                if there <= 0.0 {
+                if there <= 0.0 || typed_in {
                     continue;
                 }
                 let ink = with_alpha(text_ink, there);
@@ -955,37 +1255,69 @@ impl Scene {
             let centred = wide + chip_w + 8.0 * s < room.width
                 && field.center_x() - (wide + chip_w) * 0.5 > room.x
                 && field.center_x() + (wide + chip_w) * 0.5 < room.right();
-            let text_x = if centred { (field.center_x() - (wide - chip_w) * 0.5).round() } else { room.x + chip_w };
+        let text_x = search_text_x.unwrap_or_else(|| {
+            if centred { (field.center_x() - (wide - chip_w) * 0.5).round() } else { room.x + chip_w }
+        });
+            // On its way, the site's name goes to where it is in the whole address, letter on letter.
+            let mut text_x = text_x;
+            if slide.moves {
+                let shown = &words[start..];
+                let before = self.text.measure_width(&words[..start], style.face, style.size_px);
+                let typed = view.field.text();
+                let within = typed.find(shown).filter(|_| !hint).map_or(0.0, |at| self.text.measure_width(&typed[..at], style.face, style.size_px));
+                let (rest, goal) = (text_x - REST_PAD * s + before, typing.x + super::tab_compact::FIELD_PAD + within);
+                let (shift, by) = on_the_way(rest, goal, slide.there);
+                text_x += shift;
+                from = Some((by, same));
+            }
+            // On their way to the start they may pass the field's edge: they end there.
+            let mut canvas = canvas.with_clip(ClipRect::from_rect_f(field));
+            let canvas = &mut canvas;
             if lock {
                 let side = (20.0 * s).round();
                 let chip = RectF::new(text_x - chip_w - 1.0 * s, field.center_y() - side * 0.5, side, side);
-                if self.site_chip_hover || view.site_panel_open {
-                    canvas.fill_rounded_rect(chip, side * 0.5, with_alpha(text_ink, 0.12));
+                if !typed_in && (self.site_chip_hover || view.site_door == Some(super::site_panel::Door::Lock)) {
+                    canvas.fill_rounded_rect(chip, super::glass::squircle_radius(chip), with_alpha(text_ink, 0.12));
                 }
                 if file {
-                    self.symbols.draw(canvas, shell_ui::WebIcon::Document, (chip.center_x(), chip.center_y()), with_alpha(sign_ink, 1.0 - told), s);
+                    self.symbols.draw(canvas, shell_ui::WebIcon::Document, (chip.center_x(), chip.center_y()), with_alpha(sign_ink, (1.0 - told) * there), s);
                 } else {
                     let (icon, ink) = if is_secure(url) && !view.doubted { (Icon::Lock, sign_ink) } else { (Icon::OpenLock, 0xFF_FF9F0A) };
                     let half = ROOM * 0.5 * s;
-                    self.marks.draw(canvas, icon, chip.center_x() - half, chip.center_y() - half, with_alpha(ink, 1.0 - told), s);
+                    self.marks.draw(canvas, icon, chip.center_x() - half, chip.center_y() - half, with_alpha(ink, (1.0 - told) * there), s);
                 }
-                self.site_chip = Some(chip);
+                self.site_chip = (!typed_in).then_some(chip);
             }
-            let line = RectF::new(text_x - 4.0 * s, room.y, room.right() - text_x + 4.0 * s, room.height);
+            let line = RectF::new(text_x - REST_PAD * s, room.y, room.right() - text_x + REST_PAD * s, room.height);
             self.text.draw_text_in_rect(canvas, &words, line, style.face, style.size_px, color);
         }
+        if let Some((by, same)) = from {
+            let seen = |argb: u32| with_alpha(argb, slide.there);
+            let faded = FieldStyle {
+                text: seen(style.text),
+                placeholder: if same { 0 } else { seen(style.placeholder) },
+                selection: seen(style.selection),
+                caret: if view.field_focused { seen(style.caret) } else { 0 },
+                ..style
+            };
+            let mut inside = canvas.with_clip(ClipRect::from_rect_f(typing));
+            self.draw_typing(&mut inside, view, RectF { x: typing.x + by, ..typing }, field.center_y(), &faded, s);
+        } else if view.field_focused {
+            self.draw_typing(canvas, view, typing, field.center_y(), &style, s);
+        }
 
+        let tab = tab.filter(|_| !view.overview);
         let loading = tab.is_some_and(|tab| tab.loading);
         if tab.is_some_and(|t| !is_own_page(&t.url)) && (!view.field_focused || loading) {
             let motion = view.buttons.motion(Hit::Reload);
             let glow = motion.hover.clamp(0.0, 1.0) * 0.10 + motion.press.clamp(0.0, 1.0) * 0.06;
             let r = layout.reload;
             if glow > 0.002 {
-                canvas.fill_rounded_rect(r, (r.height * 0.5).round(), with_alpha(text_ink, glow));
+            canvas.fill_rounded_rect(r, super::glass::squircle_radius(r), with_alpha(text_ink, glow));
             }
             // Safari's place for each, from the end of the field; a press draws them in a little.
             let small = s * (1.0 - 0.12 * motion.press.clamp(0.0, 1.0));
-            let at = |(from_end, down): (f32, f32)| (field.right() - from_end * s, field.y + down * s);
+            let at = |(from_end, down): (f32, f32)| (field.right() - from_end * s, field.center_y() + down * s);
             // Stop while it loads; the arrow, which turns once as the page reloads, the rest of
             // the time.
             if loading && view.reload_turn == 0.0 {
@@ -999,7 +1331,7 @@ impl Scene {
         if view.add_extension {
             // An extension's page in the store: add it from here.
             let button = layout.add_button();
-            canvas.fill_rounded_rect(button, button.height * 0.5, palette.blue);
+            canvas.fill_rounded_rect(button, super::glass::squircle_radius(button), palette.blue);
             let px = (Typography::FOOTNOTE * s).round();
             self.text.draw_text_centered(canvas, view.strings.ext_add, button, FontFace::Semibold, px, 0xFF_FFFFFF);
         }
@@ -1029,7 +1361,7 @@ impl Scene {
         let lit = if view.translate_open { 1.0 } else { motion.hover.clamp(0.0, 1.0) };
         let glow = lit * 0.12 + press * 0.06;
         if glow > 0.002 {
-            canvas.fill_rounded_rect(chip, tall * 0.5, with_alpha(words, glow));
+            canvas.fill_rounded_rect(chip, super::glass::squircle_radius(chip), with_alpha(words, glow));
         }
         let (cx, cy) = (chip.center_x(), chip.center_y());
         match view.translate {
@@ -1054,18 +1386,35 @@ impl Scene {
 
     /// What is typed in the field, in `room` around `cy`.
     pub(super) fn draw_typing(&mut self, canvas: &mut Canvas<'_>, view: &View<'_>, room: RectF, cy: f32, style: &FieldStyle, s: f32) {
-        view.field.draw(&mut self.text, canvas, room, style, true, placeholder(view));
-        // Safari completes the Top Hit's address after the caret, selected.
-        if let Some(rest) = view.completion.filter(|r| !r.is_empty()) {
-            let typed = self.text.measure_width(view.field.text(), style.face, style.size_px);
-            // The field starts its text 4 px in at any scale.
-            let x = room.x + 4.0 + typed;
-            if x < room.right() - 8.0 * s {
-                let wide = self.text.measure_width(rest, style.face, style.size_px).min(room.right() - x);
-                let band = RectF::new(x, cy - style.size_px * 0.62, wide, style.size_px * 1.24);
-                canvas.fill_rect(band, style.selection);
-                self.text.draw_text_in_rect(canvas, rest, RectF::new(x, room.y, room.right() - x, room.height), style.face, style.size_px, style.text);
-            }
+        let whole = view.said.is_some_and(|said| said.whole);
+        if !whole {
+            view.field.draw(&mut self.text, canvas, super::tab_compact::typing_line(room, cy, s), style, true, placeholder(view));
+        }
+        // Safari goes on after what was typed with the rest of what Enter opens, selected, and says
+        // softly where that is or who looks for it. What was typed is still all there is in the field.
+        let Some(said) = view.said else {
+            return;
+        };
+        let typed = if whole { 0.0 } else { self.text.measure_width(view.field.text(), style.face, style.size_px) };
+        // The field starts its text 4 px in at any scale.
+        let x = room.x + 4.0 + typed;
+        let left = room.right() - x;
+        if left < 8.0 * s {
+            return;
+        }
+        let rest = self.text.measure_width(&said.rest, style.face, style.size_px).min(left);
+        let after = if said.after.is_empty() { String::new() } else { format!("\u{2014} {}", said.after) };
+        let gap = 3.0 * s;
+        let wide = if after.is_empty() { 0.0 } else { gap + self.text.measure_width(&after, style.face, style.size_px) + gap };
+        if !said.rest.is_empty() {
+            let band = RectF::new(x, cy - style.size_px * 0.62, (rest + wide).min(left), style.size_px * 1.24);
+            canvas.fill_rect(band, style.selection);
+            self.text.draw_text_in_rect(canvas, &said.rest, RectF::new(x, room.y, left, room.height), style.face, style.size_px, style.text);
+        }
+        // Not a few letters of it at the field's end.
+        if left - rest > 40.0 * s {
+            let line = RectF::new(x + rest + gap, room.y, left - rest - gap, room.height);
+            self.text.draw_text_in_rect(canvas, &after, line, style.face, style.size_px, with_alpha(style.text, 0.6));
         }
     }
 
@@ -1076,8 +1425,8 @@ impl Scene {
             x -= side;
             let chip = RectF::new(x, cy - side * 0.5, side, side);
             x -= gap;
-            if self.permit_hover == Some(n) || view.site_panel_open {
-                canvas.fill_rounded_rect(chip, side * 0.5, with_alpha(ink, 0.12));
+            if self.permit_hover == Some(n) || view.site_door == Some(super::site_panel::Door::Permit(n)) {
+                canvas.fill_rounded_rect(chip, super::glass::squircle_radius(chip), with_alpha(ink, 0.12));
             }
             let denied = said == Permission::Deny;
             let color = with_alpha(ink, if denied { 0.5 } else { 0.75 });
@@ -1225,6 +1574,8 @@ impl Scene {
         let s = layout.scale;
         let size = (Typography::FOOTNOTE * s).round();
         let round = (6.0 * s).round();
+        // As quiet as Safari's: what is under them comes through, whatever its colour.
+        let quiet = with_alpha(palette.primary, 0.55);
         // Lit under the pointer, more while its popover is open.
         let lit = |hit: Hit, open: bool| {
             let glow = if open { 0.14 } else if view.hovered == Some(hit) { 0.08 } else { 0.0 };
@@ -1235,12 +1586,15 @@ impl Scene {
             if let Some(glow) = lit(Hit::Favorite(n), folder && view.favorites_menu == Some(Hung::Bar(entry.favorite))) {
                 canvas.fill_rounded_rect(rect, round, glow);
             }
-            let side = (14.0 * s).round();
-            let icon = RectF::new(rect.x + 4.0 * s, (rect.center_y() - side * 0.5).round(), side, side);
+            let side = (super::layout::FAVORITE_ICON * s).round();
+            let slot = (super::layout::FAVORITE_PAD + super::layout::FAVORITE_SLOT * 0.5) * s;
+            let icon = RectF::new((rect.x + slot - side * 0.5).round(), (rect.center_y() - side * 0.5).round(), side, side);
             self.draw_line_icon(canvas, icon, entry, view.site_icons, palette);
-            let mark = if folder { 12.0 * s } else { 0.0 };
-            let text = RectF::new(icon.right() + 5.0 * s, rect.y, rect.right() - icon.right() - 8.0 * s - mark, rect.height);
-            self.text.draw_text_in_rect(canvas, &entry.title, text, FontFace::Regular, size, palette.primary);
+            let mark = if folder { super::layout::FAVORITE_FOLD * s } else { 0.0 };
+            let from = rect.x + (super::layout::FAVORITE_PAD + super::layout::FAVORITE_SLOT + super::layout::FAVORITE_WORD) * s;
+            // To the end of the padding: a width measured and rounded never costs a name its last letter.
+            let text = RectF::new(from, rect.y, rect.right() - from - mark - s, rect.height);
+            self.text.draw_text_in_rect(canvas, &entry.title, text, FontFace::Regular, size, quiet);
             if folder {
                 self.sign(canvas, cup::CHEVRON_DOWN, 8.0 * s, rect.right() - 9.0 * s, rect.center_y() + 0.5 * s, palette.secondary);
             }
@@ -1259,7 +1613,7 @@ impl Scene {
         if view.favorites.is_empty() && layout.favorites_more.is_none() {
             let hint = RectF::new(bar.x + 14.0 * s, bar.y, (bar.width - 28.0 * s).max(4.0), bar.height);
             let words = super::shortcuts::told(view.strings.fav_bar_empty, view.strings, super::Command::AddFavorite);
-            self.text.draw_text_in_rect(canvas, &words, hint, FontFace::Regular, size, palette.secondary);
+            self.text.draw_text_centered(canvas, &words, hint, FontFace::Regular, size, palette.secondary);
         }
         if let Some(over) = view.fav_drop.filter(|o| bar.contains(o.rect().center_x(), o.rect().center_y())) {
             super::favorites_menu::draw_drop(canvas, over, (0.0, 0.0), palette, s);
@@ -1286,17 +1640,34 @@ fn below(y: f32) -> ClipRect {
     }
 }
 
-/// A toolbar capsule with the Finder's glass.
 /// A capsule of the toolbar: of glass, or full of a colour over a profile's page.
-fn shell(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, (glass, full): Shell, s: f32) {
+#[allow(clippy::too_many_arguments)]
+fn shell(
+    canvas: &mut Canvas<'_>,
+    rect: RectF,
+    palette: &Palette,
+    (glass, full): Shell,
+    s: f32,
+    band: u32,
+    kind: super::material::CapsuleKind,
+) {
     match full {
         Some(fill) => super::glass::full(canvas, rect, fill, 1.0),
-        None => glass_shell(canvas, rect, palette, glass, s),
+        None => glass_shell(canvas, rect, palette, glass, s, band, kind),
     }
 }
 
-fn glass_shell(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, glass: GlassProfile, s: f32) {
-    super::glass::capsule(canvas, rect, glass, palette.dark, s);
+#[allow(clippy::too_many_arguments)]
+fn glass_shell(
+    canvas: &mut Canvas<'_>,
+    rect: RectF,
+    palette: &Palette,
+    glass: GlassProfile,
+    s: f32,
+    band: u32,
+    kind: super::material::CapsuleKind,
+) {
+    super::glass::capsule_over(canvas, rect, glass, palette.dark, s, band, kind);
 }
 
 pub(super) fn placeholder<'a>(view: &View<'a>) -> &'a str {
@@ -1304,6 +1675,41 @@ pub(super) fn placeholder<'a>(view: &View<'a>) -> &'a str {
         view.strings.private_placeholder
     } else {
         view.strings.address_placeholder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Safari 27.2's own: 50 over a page of 34, 51 over its Start Page of 35, 222 on white.
+    #[test]
+    fn the_toolbar_ends_in_safaris_line() {
+        for (band, dark, safari) in [(0xFF_222222, true, 50), (0xFF_232323, true, 51), (0xFF_FFFFFF, false, 222)] {
+            let line = page_line(band, dark) & 0xFF;
+            assert!(line.abs_diff(safari) <= 1, "{band:08x}: {line}, Safari's {safari}");
+        }
+    }
+
+    #[test]
+    fn what_the_field_waits_for_rests_where_safaris_does() {
+        // Safari 27.2, its field from 822 to 1365 and its words 184 wide: the lens' ink starts at 996
+        // and theirs at 1014. The ink of ours starts one after `LENS_INK`.
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let (lens, words) = hint_at_rest(RectF::new(822.0 * s, 0.0, 543.0 * s, 36.0 * s), 184.0 * s, s);
+            assert!((words - 1013.5 * s).abs() <= 1.0, "{words} at {s}");
+            assert!((lens + (LENS_INK + 1.0) * s - 996.0 * s).abs() <= 1.5, "{lens} at {s}");
+        }
+    }
+
+    #[test]
+    fn the_letters_of_an_address_on_its_way_lie_on_each_other() {
+        for step in 0..=20 {
+            let there = step as f32 / 20.0;
+            let (shift, by) = on_the_way(640.0, 397.0, there);
+            assert!((640.0 + shift - (397.0 + by)).abs() < 1e-3, "at {there}");
+        }
+        assert_eq!((on_the_way(640.0, 397.0, 0.0).0, on_the_way(640.0, 397.0, 1.0).1), (0.0, 0.0));
     }
 }
 
@@ -1381,14 +1787,15 @@ mod bench {
                 active: tabs.active_index(),
                 favorites: None,
                 sidebar: false,
+                sidebar_width: 240.0,
                 full_screen: false,
                 close_right: false,
                 downloads: false,
                 slide: None,
-                extensions: 0,
-                home: false,
-                favorites_button: false,
-                privacy_button: false,
+                extensions: &[],
+                bar: super::super::layout::plain_bar(),
+                trackers: 0.0,
+                glide: None,
                 buttons: Default::default(),
                 drops: &drops,
             });
@@ -1413,7 +1820,8 @@ mod bench {
                         tabs: &tabs,
                         field: &field,
                         field_focused: false,
-                        completion: None,
+                        slide: Default::default(),
+                        said: None,
                         hovered: None,
                         progress: None,
                         app: None,
@@ -1426,7 +1834,7 @@ mod bench {
                         full_address: false,
                         doubted: false,
                         add_extension: false,
-                        site_panel_open: false,
+                        site_door: None,
                         translate_open: false,
                         permits: Vec::new(),
                         star: Some(false),
@@ -1447,6 +1855,7 @@ mod bench {
                         overview: false,
                         downloads: None,
                         tint,
+                        chrome_tint: None,
                         buttons: &buttons,
                         glass: shell_core::GlassProfile::default(),
                         asleep: &asleep,
@@ -1455,10 +1864,11 @@ mod bench {
                         drop_drag: *drag,
                         drag_torn: false,
                         sliding: false,
+                        toolbar: Default::default(),
                         bar: Default::default(),
                         start: Default::default(),
                     };
-                    let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark || private);
+                    let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark || private));
                     let mut px = vec![palette.background | 0xFF00_0000; (w * (700.0 * scale) as u32) as usize];
                     let frames = 20;
                     let started = std::time::Instant::now();
@@ -1516,7 +1926,7 @@ mod bench {
             shell_core::IconBitmap::new(side, side, px)
         };
         type Look<'a> = (&'a str, bool, Option<u32>, bool);
-        let looks: [Look; 8] = [
+        let looks: [Look; 11] = [
             ("white", false, Some(0xFF_FFFFFF), false),
             ("dark", true, None, false),
             ("light", false, None, false),
@@ -1524,6 +1934,9 @@ mod bench {
             ("tinted", true, Some(0xFF_C8102E), false),
             ("grey", false, Some(0xFF_E6E6E6), false),
             ("night", true, Some(0xFF_1E1E1E), false),
+            ("orange", false, Some(0xFFFF_7200), false),
+            ("violet", false, Some(0xFF_B696FB), false),
+            ("black", true, Some(0xFF_050505), false),
             ("behind", false, None, false),
         ];
         for scale in [1.0f32, 1.5, 2.0] {
@@ -1581,14 +1994,15 @@ mod bench {
                 active: tabs.active_index(),
                 favorites: None,
                 sidebar: false,
+                sidebar_width: 240.0,
                 full_screen: false,
                 close_right: false,
                 downloads: false,
                 slide: None,
-                extensions: 0,
-                home: false,
-                favorites_button: false,
-                privacy_button: false,
+                extensions: &[],
+                bar: super::super::layout::plain_bar(),
+                trackers: 0.0,
+                glide: None,
                 buttons: Default::default(),
                 drops: &[],
             });
@@ -1650,7 +2064,8 @@ mod bench {
                         tabs,
                         field: if *state == "start" { &field } else { &typed },
                         field_focused: typing,
-                        completion: None,
+                        slide: super::super::field_slide::Shown::still(typing),
+                        said: None,
                         hovered: *hovered,
                         progress: None,
                         app: None,
@@ -1663,7 +2078,7 @@ mod bench {
                         full_address: false,
                         doubted: false,
                         add_extension: false,
-                        site_panel_open: false,
+                        site_door: None,
                         translate_open: false,
                         permits: Vec::new(),
                         star: Some(false),
@@ -1684,6 +2099,7 @@ mod bench {
                         overview: false,
                         downloads: None,
                         tint,
+                        chrome_tint: None,
                         buttons: &buttons,
                         glass: shell_core::GlassProfile::default(),
                         asleep: &asleep,
@@ -1692,10 +2108,11 @@ mod bench {
                         drop_drag: None,
                         drag_torn: false,
                         sliding: false,
+                        toolbar: Default::default(),
                         bar: super::super::tab_bar::Shown { crosses: over.into_iter().collect(), ..Default::default() },
                         start: Default::default(),
                     };
-                    let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark || private);
+                    let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark || private));
                     let mut px = vec![palette.background | 0xFF00_0000; (w * h) as usize];
                     {
                         let mut canvas = Canvas::new(&mut px, w as usize, h as usize);
@@ -1720,7 +2137,7 @@ mod bench {
                 }
                 // The tab pulled off the row, as it floats over the page.
                 {
-                    let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark || private);
+                    let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark || private));
                     let (gw, gh) = ((260.0 * scale) as usize, (60.0 * scale) as usize);
                     let mut ghost = vec![0u32; gw * gh];
                     let tab = &tabs.all()[2];
@@ -1755,28 +2172,34 @@ mod bench {
             active: 0,
             favorites: None,
             sidebar: false,
+            sidebar_width: 240.0,
             full_screen: false,
             close_right: false,
             downloads: true,
             slide: None,
-            extensions: 1,
-            home: false,
-            favorites_button: false,
-            privacy_button: false,
+            extensions: super::super::layout::some_extensions(1),
+            bar: super::super::layout::plain_bar(),
+            trackers: 0.0,
+            glide: None,
             buttons: Default::default(),
             drops: &[],
         });
         for (dark, from, others) in [
-            (true, 0xFF_1C1C1E, [0xFF_202830, 0xFF_000000, 0xFF_5A1030]),
-            (false, 0xFF_FFFFFF, [0xFF_FBFBFB, 0xFF_E0F0C8, 0xFF_90A0FF]),
+            // Dark chrome over neutral bands keeps the linear cache; a chromatic band now
+            // derives its capsule material from the colour, so its fade is drawn instead.
+            (true, 0xFF_1C1C1E, [0xFF_202020, 0xFF_262626, 0xFF_2B2B2B]),
+            // A light chrome over a coloured or cool-grey page draws exact glass; the straight-line
+            // cache covers near-white transitions (`248..=255`, zero 255-clipping drift).
+            (false, 0xFF_FFFFFF, [0xFF_FDFDFD, 0xFF_FBFBFB, 0xFF_F8F8F8]),
         ] {
-            let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+            let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
             let key = |colour: u32| BaseKey {
                 width: layout.width,
                 height: layout.toolbar.height,
                 toolbar_x: 0.0,
-                capsules: [layout.sidebar_button, RectF::default(), layout.nav_group, RectF::default(), RectF::default(), layout.address, layout.actions_group, RectF::default()],
+                capsules: capsules_of([layout.sidebar_button, layout.nav_group, layout.address, layout.actions_group]),
                 colours: (colour, colour),
+                chrome: colour,
                 glass: GlassProfile::default(),
                 full: None,
                 dark,
@@ -1785,7 +2208,7 @@ mod bench {
                 nav: true,
                 sliding: false,
             };
-            let far = far_from(from);
+            let far = far_neutral(from, dark);
             let tones = [(from, base_pixels(&layout, &key(from), &palette)), (far, base_pixels(&layout, &key(far), &palette))];
             let mut shown = Vec::new();
             for colour in others.into_iter().chain([from]) {
@@ -1817,7 +2240,7 @@ mod bench {
         let asleep = std::collections::HashSet::new();
         for scale in [1.0f32, 2.0] {
             let (w, h) = ((1920.0 * scale) as u32, (1040.0 * scale) as u32);
-            let palette = Palette::from_appearance(&shell_core::Appearance::default(), true);
+            let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), true));
             let mut px = vec![0u32; (w * h) as usize];
             let frames = 30;
             for still in [true, false] {
@@ -1834,14 +2257,15 @@ mod bench {
                     active: 0,
                     favorites: None,
                     sidebar: true,
+                    sidebar_width: 240.0,
                     full_screen: false,
                     close_right: false,
                     downloads: false,
                     slide: Some(super::super::transitions::Slide { sidebar: open, strip: 1.0, favorites: 0.0 }),
-                    extensions: 0,
-                    home: false,
-                    favorites_button: false,
-                    privacy_button: false,
+                    extensions: &[],
+                    bar: super::super::layout::plain_bar(),
+                    trackers: 0.0,
+                    glide: None,
                     buttons: Default::default(),
                     drops: &[],
                 });
@@ -1851,7 +2275,8 @@ mod bench {
                     tabs: &tabs,
                     field: &field,
                     field_focused: false,
-                    completion: None,
+                    slide: Default::default(),
+                    said: None,
                     hovered: None,
                     progress: None,
                     app: None,
@@ -1864,7 +2289,7 @@ mod bench {
                     full_address: false,
                     doubted: false,
                     add_extension: false,
-                    site_panel_open: false,
+                    site_door: None,
                     translate_open: false,
                     permits: Vec::new(),
                     star: Some(false),
@@ -1885,6 +2310,7 @@ mod bench {
                     overview: false,
                     downloads: None,
                     tint: None,
+                    chrome_tint: None,
                     buttons: &buttons,
                     glass: shell_core::GlassProfile::default(),
                     asleep: &asleep,
@@ -1893,6 +2319,7 @@ mod bench {
                     drop_drag: None,
                     drag_torn: false,
                     sliding: !still,
+                    toolbar: Default::default(),
                     bar: Default::default(),
                     start: Default::default(),
                 };
@@ -1932,14 +2359,15 @@ mod bench {
                 active: 0,
                 favorites: None,
                 sidebar: false,
+                sidebar_width: 240.0,
                 full_screen: false,
                 close_right: false,
                 downloads: false,
                 slide: None,
-                extensions: 0,
-                home: false,
-                favorites_button: false,
-                privacy_button: false,
+                extensions: &[],
+                bar: super::super::layout::plain_bar(),
+                trackers: 0.0,
+                glide: None,
                 buttons: Default::default(),
                 drops: &[],
             });
@@ -1950,7 +2378,8 @@ mod bench {
                 tabs: &tabs,
                 field: &field,
                 field_focused: false,
-                completion: None,
+                slide: Default::default(),
+                said: None,
                 hovered: Some(Hit::Back),
                 progress: Some(0.4),
                 app: None,
@@ -1963,7 +2392,7 @@ mod bench {
                 full_address: false,
                 doubted: false,
                 add_extension: false,
-                site_panel_open: false,
+                site_door: None,
                 translate_open: false,
                 permits: Vec::new(),
                 star: Some(false),
@@ -1984,6 +2413,7 @@ mod bench {
                 overview: false,
                 downloads: None,
                 tint: Some(0xFF_101010),
+                chrome_tint: Some(0xFF_101010),
                 buttons: &buttons,
                 glass: shell_core::GlassProfile::default(),
                 asleep: &asleep,
@@ -1992,10 +2422,11 @@ mod bench {
                 drop_drag: None,
                 drag_torn: false,
                 sliding: false,
+                toolbar: Default::default(),
                 bar: Default::default(),
                 start: Default::default(),
             };
-            let palette = Palette::from_appearance(&shell_core::Appearance::default(), true);
+            let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), true));
             let mut px = vec![0u32; (w * h) as usize];
             let frames = 30;
             let started = std::time::Instant::now();
@@ -2018,7 +2449,7 @@ mod bench {
             time("background", &mut px, &mut |c| c.fill_rounded_gradient(layout.chrome, 0.0, 0xFF_101010, 0xFF_101010));
             time("4 toolbar glass", &mut px, &mut |c| {
                 for r in [layout.sidebar_button, layout.nav_group, layout.address, layout.actions_group] {
-                    glass_shell(c, r, &palette, glass, scale);
+                    glass_shell(c, r, &palette, glass, scale, palette.background | 0xFF00_0000, super::super::material::CapsuleKind::Glass);
                 }
             });
             time("lights", &mut px, &mut |c| {

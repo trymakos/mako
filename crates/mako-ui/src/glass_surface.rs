@@ -8,7 +8,43 @@ use shell_core::{DockThemeMode, GlassProfile};
 use crate::canvas::{Canvas, ClipRect as RenderClip};
 use crate::color::{lerp_premul, straight_to_premul};
 use crate::geom::RectF;
-use crate::sdf::rounded_rect_sdf;
+use crate::sdf::{apple_pill_eligible, apple_pill_sdf, apple_pill_span, rounded_rect_sdf};
+
+/// The silhouette glass is laid into: an ordinary continuous rounded rectangle (cards, menus,
+/// controls) or Apple's continuous-corner pill (Safari's toolbar capsules and tabs).
+#[derive(Clone, Copy, Debug)]
+pub enum GlassShape {
+    Continuous { radius: f32 },
+    ApplePill,
+}
+
+impl GlassShape {
+    fn radius(self, rect: RectF) -> f32 {
+        match self {
+            Self::Continuous { radius } => radius,
+            Self::ApplePill => rect.height * 0.5,
+        }
+    }
+
+    fn span(self, rect: RectF) -> f32 {
+        match self {
+            Self::Continuous { radius } => tidal_glass::math::continuous_corner_span(
+                tidal_glass::math::Vec2::new(rect.width * 0.5, rect.height * 0.5),
+                radius,
+            ),
+            Self::ApplePill => apple_pill_span(rect),
+        }
+    }
+
+    #[inline]
+    fn sdf(self, x: f32, y: f32, rect: RectF) -> (f32, f32, f32) {
+        match self {
+            Self::Continuous { radius } => rounded_rect_sdf(x, y, rect, radius),
+            Self::ApplePill if apple_pill_eligible(rect) => apple_pill_sdf(x, y, rect),
+            Self::ApplePill => rounded_rect_sdf(x, y, rect, rect.height * 0.5),
+        }
+    }
+}
 
 #[derive(Default)]
 struct GlassScratch {
@@ -58,6 +94,20 @@ pub fn glass_panel(
     glass: GlassProfile,
     tint: u32,
 ) {
+    glass_panel_shaped(canvas, rect, s, glass, tint, GlassShape::Continuous { radius });
+}
+
+/// The same glass in `shape`: `Continuous { radius }` for cards and ordinary controls, or
+/// `ApplePill` for Safari's continuous-corner capsules and tabs.
+pub fn glass_panel_shaped(
+    canvas: &mut Canvas<'_>,
+    rect: RectF,
+    s: f32,
+    glass: GlassProfile,
+    tint: u32,
+    shape: GlassShape,
+) {
+    let radius = shape.radius(rect);
     let blur = frost_radius(s, glass);
     let bevel = bevel_of(radius, s, glass);
     let pull = bevel * 0.85 * glass.refraction_strength.clamp(0.0, 2.0);
@@ -85,7 +135,7 @@ pub fn glass_panel(
             blur,
             planes,
         };
-        frost.shade(canvas, rect, radius, s, glass, tint);
+        frost.shade(canvas, rect, shape, s, glass, tint);
         scratch.planes = frost.planes;
     });
 }
@@ -177,11 +227,12 @@ impl Frost {
         &self,
         canvas: &mut Canvas<'_>,
         rect: RectF,
-        radius: f32,
+        shape: GlassShape,
         s: f32,
         glass: GlassProfile,
         tint: u32,
     ) {
+        let radius = shape.radius(rect);
         let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
         let (sx0, sy0) = (self.window.x0, self.window.y0);
         let (sw, sh) = (
@@ -208,10 +259,7 @@ impl Frost {
         // alone: the same sums as below with no pull and no light, so the same pixel, sooner.
         let (cx, cy) = (rect.center_x(), rect.center_y());
         let (half_w, half_h) = (rect.width * 0.5, rect.height * 0.5);
-        let span = tidal_glass::math::continuous_corner_span(
-            tidal_glass::math::Vec2::new(half_w, half_h),
-            radius,
-        );
+        let span = shape.span(rect);
         let deep = bevel.max(0.5) + 1.0;
         let keep = 1.0 - tint_a;
         let shade = |c: &mut [f32; 4]| {
@@ -257,7 +305,7 @@ impl Frost {
             }
             for x in (bounds.x0..deep_x0).chain(deep_x1..bounds.x1) {
                 let px = x as f32 + 0.5;
-                let (d, nx, ny) = rounded_rect_sdf(px, py, rect, radius);
+                let (d, nx, ny) = shape.sdf(px, py, rect);
                 let coverage = (0.5 - d).clamp(0.0, 1.0);
                 if coverage <= 0.0 {
                     continue;
@@ -371,7 +419,7 @@ impl GlassKeep {
         }
         match &self.page {
             Some(page) if page.blur == frost_radius(s, glass) => {
-                page.shade(canvas, rect, radius, s, glass, tint);
+                page.shade(canvas, rect, GlassShape::Continuous { radius }, s, glass, tint);
             }
             _ => glass_panel(canvas, rect, radius, s, glass, tint),
         }

@@ -535,14 +535,14 @@ mod tests {
                 sheet.focus = Some(Part::Login);
             }
             let (w, h) = ((900.0 * s) as usize, (560.0 * s) as usize);
-            let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+            let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
             let mut px = vec![palette.background | 0xFF00_0000; w * h];
             let words = super::super::dialog::words(t, &sheet.ask);
             let AskKind::App(new) = &sheet.ask.kind else { unreachable!() };
             let geom = geometry(&mut scene.text, &words, new, t, (w as f32, h as f32), s);
             let mut canvas = Canvas::new(&mut px, w, h);
             canvas.fill_rect(RectF::new(0.0, 0.0, w as f32, h as f32), super::super::dialog::veil(&sheet));
-            canvas.fill_rounded_rect(geom.panel, super::super::dialog::panel_radius(&sheet, s), if dark { 0xFF_2B2B2D } else { 0xFF_FFFFFF });
+            canvas.fill_rounded_rect(geom.panel, super::super::dialog::panel_radius(&sheet, s), if dark { palette.background } else { 0xFF_FFFFFF });
             scene.draw_new_app(&mut canvas, &words, &sheet, &geom, t, &palette, s);
             let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
             std::fs::write(dir.join(format!("newapp-{name}.png")), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
@@ -607,7 +607,7 @@ mod tests {
                     let g = geometry(&mut scene.text, &words, &new, t, (w, h), s);
                     let (wide, high) = (w as usize, h as usize);
                     scene.text.watch_cut();
-                    let palette = Palette::from_appearance(&shell_core::Appearance::default(), false);
+                    let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), false));
                     scene.draw_new_app(&mut Canvas::new(&mut vec![0; wide * high], wide, high), &words, &sheet, &g, t, &palette, s);
                     assert_eq!(scene.text.take_cut(), Vec::<String>::new(), "{lang:?} {s}");
                     let text = &mut scene.text;

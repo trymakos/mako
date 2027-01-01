@@ -4,17 +4,32 @@
 //! Each has a number of its own, kept in the library's file: what is on screen, dragged or open
 //! goes by it, so that a change made meanwhile (in another window too) never hits the wrong one.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::display_address;
 use super::library::{Library, is_remembered, page_key};
+use crate::i18n::SonariStrings;
 
 /// The first level, where a folder's number is asked for.
 pub const TOP: u64 = 0;
 /// How deep folders go. The file they are kept in is read to a limit too, far past this.
 pub const MOST_DEPTH: usize = 16;
+
+/// What favorites are put in order by, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FavOrder {
+    Name,
+    Address,
+    /// The most visited first.
+    Visits,
+}
+
+impl FavOrder {
+    pub const ALL: [Self; 3] = [Self::Name, Self::Address, Self::Visits];
+}
 
 /// A saved page, or a folder of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +214,36 @@ fn take(list: &mut Vec<Bookmark>, items: Vec<Bookmark>, known: &mut HashSet<Stri
     taken
 }
 
+/// The Favorites of a new Sonari that speaks as `t`: Safari's own, so that its Start Page is Safari's
+/// from the first time it is seen.
+fn first_favorites(t: &SonariStrings) -> Vec<Bookmark> {
+    t.first_sites.iter().zip(t.first_addresses).map(|(name, url)| Bookmark::page(name, url)).collect()
+}
+
 impl Library {
+    /// The one of a new Sonari that speaks as `t`.
+    pub fn first(t: &SonariStrings) -> Self {
+        let mut library = Self { favorites: first_favorites(t), ..Self::default() };
+        library.tidy_favorites();
+        library
+    }
+
+    /// The first Favorites go with the language, `before` until now, while none of them was
+    /// touched. Whether they did.
+    pub fn first_speak(&mut self, before: &SonariStrings, now: &SonariStrings) -> bool {
+        let same = |list: &[Bookmark], other: &[Bookmark]| {
+            list.len() == other.len() && list.iter().zip(other).all(|(a, b)| !a.is_folder() && a.title == b.title && a.url == b.url)
+        };
+        let next = first_favorites(now);
+        if !same(&self.favorites, &first_favorites(before)) || same(&self.favorites, &next) {
+            return false;
+        }
+        for (kept, next) in self.favorites.iter_mut().zip(next) {
+            (kept.title, kept.url) = (next.title, next.url);
+        }
+        true
+    }
+
     /// Numbers the favorites that have none: read from an older file, or just brought in.
     pub(super) fn tidy_favorites(&mut self) {
         let mut next = highest(&self.favorites);
@@ -373,13 +417,22 @@ impl Library {
         true
     }
 
-    /// Puts what `folder` holds in order: folders first, then by name.
-    pub fn sort_favorites(&mut self, folder: u64) -> bool {
+    /// Puts what `folder` holds in order: folders first, then `by` that, and by name.
+    pub fn sort_favorites(&mut self, folder: u64, by: FavOrder) -> bool {
+        // A favorite is visited with all there is under its address.
+        let visited = |url: &str| self.history.iter().filter(|visit| !url.is_empty() && visit.url.starts_with(url)).map(|visit| u64::from(visit.count)).sum::<u64>();
+        let visits: HashMap<u64, u64> = match self.favorites_in(folder).filter(|_| by == FavOrder::Visits) {
+            Some(list) => list.iter().map(|b| (b.id, visited(&b.url))).collect(),
+            None => HashMap::new(),
+        };
         let Some(list) = self.favorites_in_mut(folder) else {
             return false;
         };
         let before: Vec<u64> = list.iter().map(|b| b.id).collect();
-        list.sort_by_cached_key(|b| (!b.is_folder(), b.label().to_lowercase()));
+        list.sort_by_cached_key(|b| {
+            let address = if by == FavOrder::Address { b.url.to_lowercase() } else { String::new() };
+            (!b.is_folder(), Reverse(visits.get(&b.id).copied().unwrap_or(0)), address, b.label().to_lowercase())
+        });
         list.iter().map(|b| b.id).ne(before)
     }
 
@@ -462,6 +515,33 @@ mod tests {
         };
         lib.tidy_favorites();
         lib
+    }
+
+    #[test]
+    fn a_new_sonari_has_safaris_favorites_in_its_language() {
+        use crate::i18n::{Language, sonari_strings_in};
+        for lang in Language::ALL {
+            let new = Library::first(sonari_strings_in(lang));
+            assert_eq!(new.favorites.len(), 12, "{lang:?}");
+            assert!(new.favorites.iter().all(|b| b.id != 0 && is_remembered(&b.url) && b.url.starts_with("https://")), "{lang:?}");
+            let sites: HashSet<_> = new.favorites.iter().map(|b| page_key(&b.url)).collect();
+            assert_eq!(sites.len(), 12, "{lang:?}: each of another site");
+        }
+        let (ours, theirs) = (sonari_strings_in(Language::PtBr), sonari_strings_in(Language::EnUs));
+        let mut lib = Library::first(ours);
+        let names: Vec<_> = lib.favorites.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(names[..5], ["Apple", "iCloud", "Yahoo", "Bing", "Google"]);
+        assert_eq!(names[5..], ["Wikipedia", "Facebook", "Twitter", "LinkedIn", "The Weather Channel", "Yelp", "TripAdvisor"]);
+
+        // Another language chosen on the welcome screen: they go with it, and keep their numbers.
+        let ids: Vec<_> = lib.favorites.iter().map(|b| b.id).collect();
+        assert!(lib.first_speak(ours, theirs) && !lib.first_speak(ours, theirs));
+        assert_eq!(lib.favorites[0].url, "https://www.apple.com/");
+        assert_eq!(lib.favorites.iter().map(|b| b.id).collect::<Vec<_>>(), ids);
+        // Once one of them was touched they are the user's.
+        lib.favorites.remove(3);
+        let kept = lib.favorites.clone();
+        assert!(!lib.first_speak(theirs, ours) && lib.favorites == kept);
     }
 
     fn id(lib: &Library, name: &str) -> u64 {
@@ -592,12 +672,26 @@ mod tests {
     #[test]
     fn sorting_puts_folders_first() {
         let mut lib = library();
-        assert!(lib.sort_favorites(TOP));
+        assert!(lib.sort_favorites(TOP, FavOrder::Name));
         assert_eq!(names(&lib, TOP), ["Dev", "GitHub", "news.com"]);
-        assert!(!lib.sort_favorites(TOP), "already in order");
+        assert!(!lib.sort_favorites(TOP, FavOrder::Name), "already in order");
         let dev = id(&lib, "dev");
-        assert!(lib.sort_favorites(dev));
+        assert!(lib.sort_favorites(dev, FavOrder::Name));
         assert_eq!(names(&lib, dev), ["Docs", "Rust"]);
+    }
+
+    #[test]
+    fn the_most_visited_come_first_with_all_that_is_under_them() {
+        use crate::sonari::library::Visit;
+        let mut lib = library();
+        let visit = |url: &str, count: u32| Visit { url: url.into(), count, ..Visit::default() };
+        lib.history = vec![visit("https://news.com/", 90), visit("https://news.com/today", 2), visit("https://github.com/", 1), visit("https://github.com/trymakos", 4)];
+        assert!(lib.sort_favorites(TOP, FavOrder::Visits));
+        assert_eq!(names(&lib, TOP), ["Dev", "GitHub", "news.com"], "a page is not its whole site");
+        lib.history[1].count = 6;
+        assert!(lib.sort_favorites(TOP, FavOrder::Visits));
+        assert_eq!(names(&lib, TOP), ["Dev", "news.com", "GitHub"]);
+        assert!(!lib.sort_favorites(99, FavOrder::Visits), "one that is gone");
     }
 
     #[test]

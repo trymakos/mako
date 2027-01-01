@@ -15,10 +15,20 @@ pub enum Template {
     Dashboard,
     /// Pages to read and to come back to.
     Reader,
+    /// What there is to learn and to do today.
+    Study,
+    /// What a site says, and the day outside.
+    News,
+    /// Hours, money and weather of somewhere else.
+    Travel,
+    Photos,
+    /// What works things out.
+    Tools,
 }
 
 impl Template {
-    pub const ALL: [Self; 5] = [Self::Classic, Self::Minimal, Self::Focus, Self::Dashboard, Self::Reader];
+    pub const ALL: [Self; 10] =
+        [Self::Classic, Self::Minimal, Self::Focus, Self::Dashboard, Self::Reader, Self::Study, Self::News, Self::Travel, Self::Photos, Self::Tools];
 
     /// Its page, with widgets numbered from `next`.
     pub fn page(self, next: WidgetId, today: Date) -> StartBoard {
@@ -29,11 +39,10 @@ impl Template {
         let of = |kind: Kind| WidgetKind::new(kind, today);
         match self {
             Self::Classic => {
-                put(of(Kind::Search), -300, 56, 600, 46);
-                put(of(Kind::Monitor), -398, 128, 796, 80);
-                put(of(Kind::Favorites), -398, 230, 796, 168);
-                put(of(Kind::Frequent), -398, 414, 796, 266);
-                put(of(Kind::Closed), -398, 696, 796, 200);
+                put(of(Kind::Favorites), -364, 64, 728, 292);
+                put(of(Kind::Privacy), -364, 393, 728, 320);
+                put(of(Kind::Reading), -364, 750, 728, 154);
+                put(of(Kind::Closed), -364, 941, 728, 178);
             }
             Self::Minimal => {
                 put(WidgetKind::Clock { face: ClockFace::Digital, seconds: false }, -262, 150, 524, 150);
@@ -66,6 +75,53 @@ impl Template {
                 put(of(Kind::Tabs), 8, 344, 390, 202);
                 put(of(Kind::Favorites), -398, 562, 796, 168);
             }
+            Self::Study => {
+                put(of(Kind::Search), -352, 40, 704, 46);
+                put(of(Kind::Focus), -352, 102, 344, 344);
+                put(of(Kind::Todos), 8, 102, 344, 164);
+                put(of(Kind::Habits), 8, 282, 344, 164);
+                put(of(Kind::Calendar), -352, 462, 344, 344);
+                put(of(Kind::Countdown), 8, 462, 164, 164);
+                put(of(Kind::Note), 188, 462, 164, 164);
+                put(of(Kind::Reading), 8, 642, 344, 164);
+            }
+            Self::News => {
+                put(of(Kind::Search), -352, 40, 704, 46);
+                put(of(Kind::Feed), -352, 102, 524, 344);
+                put(of(Kind::Date), 188, 102, 164, 164);
+                put(of(Kind::Weather), 188, 282, 164, 164);
+                put(of(Kind::Reading), -352, 462, 344, 164);
+                put(of(Kind::History), 8, 462, 344, 164);
+                put(of(Kind::Frequent), -352, 642, 704, 168);
+            }
+            Self::Travel => {
+                put(of(Kind::World), -352, 40, 344, 164);
+                put(of(Kind::Weather), 8, 40, 344, 164);
+                put(of(Kind::Countdown), -352, 220, 164, 164);
+                put(of(Kind::Sun), -172, 220, 164, 164);
+                put(of(Kind::Currency), 8, 220, 344, 164);
+                put(of(Kind::Slides), -352, 400, 344, 344);
+                put(of(Kind::Todos), 8, 400, 344, 164);
+                put(of(Kind::Convert), 8, 580, 344, 164);
+            }
+            Self::Photos => {
+                put(of(Kind::Slides), -532, 40, 704, 524);
+                put(WidgetKind::Clock { face: ClockFace::Digital, seconds: false }, 188, 40, 344, 164);
+                put(of(Kind::Photo), 188, 220, 344, 344);
+                put(of(Kind::Favorites), -532, 580, 1064, 168);
+            }
+            Self::Tools => {
+                put(of(Kind::Search), -352, 40, 704, 46);
+                put(of(Kind::Calculator), -352, 102, 344, 344);
+                put(of(Kind::Convert), 8, 102, 344, 164);
+                put(of(Kind::Currency), 8, 282, 344, 164);
+                put(of(Kind::Qr), -352, 462, 164, 164);
+                put(of(Kind::Timer), -172, 462, 164, 164);
+                put(of(Kind::Stopwatch), 8, 462, 164, 164);
+                put(of(Kind::Battery), 188, 462, 164, 164);
+                put(of(Kind::Computer), -352, 642, 344, 164);
+                put(of(Kind::Storage), 8, 642, 344, 164);
+            }
         }
         for widget in &mut widgets {
             let kind = widget.kind.kind();
@@ -74,6 +130,9 @@ impl Template {
                 Self::Reader => kind == Kind::Favorites,
                 _ => false,
             };
+            if self == Self::Classic {
+                widget.look.material = Some(Material::Flat);
+            }
             if self == Self::Minimal && kind != Kind::Search {
                 widget.look = WidgetLook { material: Some(Material::Bare), ..WidgetLook::default() };
                 widget.title = false;

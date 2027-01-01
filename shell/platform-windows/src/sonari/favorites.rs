@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 use mako_ui::geom::RectF;
 use shell_core::SonariStrings;
 use shell_core::i18n::fill;
-use shell_core::sonari::library::{Bookmark, Library, Place, TOP};
+use shell_core::sonari::library::{Bookmark, FavOrder, Library, Place, TOP};
 use shell_core::sonari::settings::site_key;
 use shell_core::sonari::{FAVORITES_URL, OwnPage, display_address, is_own_page, own_page};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, WebIcon};
 
 use super::dialog::{Answer, Ask, AskKind};
+use super::group_side::plain_line;
 use super::menus::{Action, Builder};
-use super::pages::{Entry, SideRow};
+use super::pages::{Entry, SideRow, SidebarList};
 use super::shortcuts::of as keys;
+use super::tab_groups::Places;
 use super::{Command, Damage, SonariApp, Surface, glass};
 use crate::app_window::MakoAppWindow;
 
@@ -50,7 +52,10 @@ pub(super) enum FavAction {
     AddLink { url: String, title: String },
     /// Every page open in this window, in a new folder.
     AddTabs,
-    Sort(u64),
+    /// What a folder holds goes in order: by name, or by address.
+    Sort { folder: u64, by: FavOrder },
+    /// Asks whether all of the Reading List goes.
+    ClearReading,
     Delete(u64),
     Undo,
     Import(usize),
@@ -76,6 +81,8 @@ pub(super) enum FavoriteAsk {
     NewFolder { folder: u64, name: String, takes: Takes },
     Delete { id: u64, name: String, pages: usize },
     OpenMany { pages: Vec<String> },
+    /// All of the Reading List goes.
+    ClearReading,
 }
 
 impl FavoriteAsk {
@@ -85,7 +92,7 @@ impl FavoriteAsk {
             Self::Add { .. } => vec![String::new(), String::new()],
             Self::Edit { name, address, .. } => vec![name.clone(), address.clone()],
             Self::Rename { name, .. } | Self::NewFolder { name, .. } => vec![name.clone()],
-            Self::Delete { .. } | Self::OpenMany { .. } => Vec::new(),
+            Self::Delete { .. } | Self::OpenMany { .. } | Self::ClearReading => Vec::new(),
         }
     }
 
@@ -106,6 +113,7 @@ impl FavoriteAsk {
                 t.fav_many_message.to_string(),
                 t.menu_open,
             ),
+            Self::ClearReading => (t.reading_clear_title.to_string(), t.reading_clear_message.to_string(), t.menu_remove),
         }
     }
 }
@@ -145,6 +153,16 @@ pub(super) struct Ghost {
     pub pad: f32,
 }
 
+/// A list that scrolls under what is dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Under {
+    Sidebar,
+    Favorites,
+    Start,
+    /// What a widget of it lists.
+    Widget(shell_core::sonari::start::WidgetId),
+}
+
 /// A favorite with the button down on it: dragged once `moved`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Held {
@@ -153,6 +171,11 @@ pub(super) struct Held {
     pub at: (f32, f32),
     pub moved: bool,
     pub over: Option<Drop>,
+    /// The place it has among the Start Page's tiles while it is over them: the folder they are of, and
+    /// which of them.
+    pub slot: Option<(u64, usize)>,
+    /// Where on its tile it was taken, when it was one of those.
+    pub grab: Option<super::tile_drag::Grab>,
 }
 
 /// Where `(x, y)` falls among `spots`: side by side in a row (`across`), or one under another. The
@@ -217,7 +240,7 @@ fn move_menu(b: &mut Builder, t: &SonariStrings, library: &Library, item: &Bookm
 }
 
 /// What there is to know for a menu about Favorites.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Around {
     /// Something was deleted and can come back.
     pub undo: bool,
@@ -225,44 +248,54 @@ pub(super) struct Around {
     pub page: bool,
     /// The Favorites bar shows.
     pub bar: bool,
+    /// The Tab Groups a page can be opened in.
+    pub places: Places,
 }
 
-/// The menu of favorite `id`, wherever it was clicked.
+/// "Sort By": what `folder` holds, when there is `more` than one thing.
+pub(super) fn sort_menu(b: &mut Builder, t: &SonariStrings, folder: u64, more: bool) {
+    let none = GlassMenuIcon::None;
+    b.submenu(t.fav_sort, none, |b| {
+        for (label, by) in [t.shortcut_name, t.shortcut_address, t.fav_sort_visits].into_iter().zip(FavOrder::ALL) {
+            b.item_with(label, none, None, Action::Favorite(FavAction::Sort { folder, by }), false, more);
+        }
+    });
+}
+
+/// The menu of favorite `id`, wherever it was clicked, in Safari's order; what it has not is last.
 pub(super) fn favorite_menu(t: &SonariStrings, library: &Library, id: u64, around: Around) -> Option<Builder> {
     let item = library.favorite(id)?;
-    let act = Action::Favorite;
+    let (act, none) = (Action::Favorite, GlassMenuIcon::None);
     let mut b = Builder::default();
+    // A folder's menu is about what it holds, and a page's about where it is.
+    let within = if item.is_folder() { id } else { library.favorite_place(id).map_or(TOP, |p| p.folder) };
+    let pages: Vec<String> = if item.is_folder() { item.items().iter().filter(|i| !i.is_folder()).map(|i| i.url.clone()).collect() } else { vec![item.url.clone()] };
     if item.is_folder() {
-        let pages = item.items().iter().any(|i| !i.is_folder());
-        b.item(t.fav_open_folder, WebIcon::Open, None, act(FavAction::ShowFolder(id)))
-            .item_with(t.fav_open_all, WebIcon::NewTab, None, act(FavAction::OpenAll(id)), false, pages)
-            .separator()
-            .item(t.fav_rename, WebIcon::Pencil, None, act(FavAction::Edit(id)));
-        move_menu(&mut b, t, library, item);
-        b.separator()
-            .item_with(t.fav_add_this, WebIcon::BookAdd, None, act(FavAction::AddThis(id)), false, around.page)
-            .item(t.fav_new_folder_menu, WebIcon::FolderAdd, None, act(FavAction::NewFolder { folder: id, takes: None }))
-            .item_with(t.fav_sort, WebIcon::Arrange, None, act(FavAction::Sort(id)), false, item.items().len() > 1);
+        b.item_with(t.fav_open_all, none, None, act(FavAction::OpenAll(id)), false, !pages.is_empty());
     } else {
-        b.item(t.menu_open, WebIcon::Open, None, act(FavAction::Open { id, new_tab: false }))
-            .item(t.menu_open_new_tab, WebIcon::NewTab, None, act(FavAction::Open { id, new_tab: true }))
-            .item(t.fav_open_window, WebIcon::ToWindow, None, act(FavAction::OpenWindow(id)))
-            .separator()
-            .item(t.fav_edit, WebIcon::Pencil, None, act(FavAction::Edit(id)))
-            .item(t.menu_copy_link, WebIcon::Link, None, act(FavAction::Copy(id)));
-        move_menu(&mut b, t, library, item);
-        b.separator().item(
-            t.fav_new_folder_menu,
-            WebIcon::FolderAdd,
-            None,
-            act(FavAction::NewFolder { folder: library.favorite_place(id).map_or(TOP, |p| p.folder), takes: None }),
-        );
+        b.item(t.menu_open_new_tab, none, None, act(FavAction::Open { id, new_tab: true })).item(t.fav_open_window, none, None, act(FavAction::OpenWindow(id)));
     }
-    b.separator().item(t.menu_delete, WebIcon::Trash, None, act(FavAction::Delete(id)));
+    around.places.open_in(&mut b, t, t.open_in_group, &pages);
+    b.separator().item(if item.is_folder() { t.fav_rename } else { t.fav_edit }, none, None, act(FavAction::Edit(id))).separator();
+    if !item.is_folder() {
+        b.item(t.ctx_copy, none, None, act(FavAction::Copy(id)));
+    }
+    b.item(t.menu_delete, none, None, act(FavAction::Delete(id)));
+    move_menu(&mut b, t, library, item);
+    b.separator().item(t.fav_new_folder_menu, none, None, act(FavAction::NewFolder { folder: within, takes: None })).separator();
+    sort_menu(&mut b, t, within, library.favorites_in(within).is_some_and(|items| items.len() > 1));
+    b.separator();
+    if item.is_folder() && around.page {
+        b.item(t.fav_add_this, none, None, act(FavAction::AddThis(id)));
+    }
     if around.undo {
-        b.item(t.fav_undo, WebIcon::Undo, None, act(FavAction::Undo));
+        b.item(t.fav_undo, none, None, act(FavAction::Undo));
     }
-    b.separator().item(t.fav_show_all, WebIcon::Book, keys(t, Command::ShowFavorites).as_deref(), Action::ShowFavorites);
+    if item.is_folder() {
+        b.item(t.fav_open_folder, none, None, act(FavAction::ShowFolder(id)));
+    } else {
+        b.item(t.fav_show_all, none, None, Action::ShowFavorites);
+    }
     Some(b)
 }
 
@@ -271,13 +304,15 @@ pub(super) fn folder_menu(t: &SonariStrings, library: &Library, folder: u64, aro
     let act = Action::Favorite;
     let items = library.favorites_in(folder).unwrap_or_default();
     let mut b = Builder::default();
-    b.item_with(t.fav_add_this, WebIcon::BookAdd, None, act(FavAction::AddThis(folder)), false, around.page)
+    let pages: Vec<String> = items.iter().filter(|i| !i.is_folder()).map(|i| i.url.clone()).collect();
+    b.item_with(t.fav_open_all, WebIcon::NewTab, None, act(FavAction::OpenAll(folder)), false, !pages.is_empty());
+    around.places.open_in(&mut b, t, t.open_in_group, &pages);
+    b.separator().item(t.fav_new_folder_menu, WebIcon::FolderAdd, None, act(FavAction::NewFolder { folder, takes: None })).separator();
+    sort_menu(&mut b, t, folder, items.len() > 1);
+    b.separator()
+        .item_with(t.fav_add_this, WebIcon::BookAdd, None, act(FavAction::AddThis(folder)), false, around.page)
         .item(t.fav_add_page, WebIcon::Add, None, act(FavAction::AddPage(folder)))
-        .item(t.fav_new_folder_menu, WebIcon::FolderAdd, None, act(FavAction::NewFolder { folder, takes: None }))
-        .item(t.fav_add_tabs, WebIcon::TabsAdd, None, act(FavAction::AddTabs))
-        .separator()
-        .item_with(t.fav_open_all, WebIcon::NewTab, None, act(FavAction::OpenAll(folder)), false, items.iter().any(|i| !i.is_folder()))
-        .item_with(t.fav_sort, WebIcon::Arrange, None, act(FavAction::Sort(folder)), false, items.len() > 1);
+        .item(t.fav_add_tabs, WebIcon::TabsAdd, None, act(FavAction::AddTabs));
     if around.undo {
         b.separator().item(t.fav_undo, WebIcon::Undo, None, act(FavAction::Undo));
     }
@@ -323,7 +358,8 @@ pub(super) fn entry_of(item: &Bookmark) -> Entry {
     entry.favorite = item.id;
     entry.folder = item
         .is_folder()
-        .then(|| item.pages().iter().take(4).map(|p| (p.url.clone(), p.label())).collect());
+        .then(|| item.pages().iter().take(9).map(|p| (p.url.clone(), p.label())).collect());
+    entry.count = item.items().len();
     entry
 }
 
@@ -337,7 +373,7 @@ impl SonariApp {
 
     /// What it has, as the Start Page shows it.
     pub(super) fn start_favorites(&self) -> Vec<Entry> {
-        self.library.favorites_in(self.start_folder()).unwrap_or_default().iter().map(entry_of).collect()
+        self.with_room(self.library.favorites_in(self.start_folder()).unwrap_or_default().iter().map(entry_of).collect())
     }
 
     /// The first `most` favorites of the first level, as the bar shows them.
@@ -350,6 +386,7 @@ impl SonariApp {
             undo: self.fav_removed.is_some(),
             page: self.page_to_add().is_some(),
             bar: self.settings().favorites_bar,
+            places: self.open_places(),
         }
     }
 
@@ -376,7 +413,7 @@ impl SonariApp {
     pub(super) fn seek_line_icons(&mut self) {
         let sites: Vec<String> = self.lines.iter().map(|line| line.target.clone()).collect();
         for url in &sites {
-            self.seek_icon(url);
+            self.seek_kept_icon(url);
         }
     }
 
@@ -394,6 +431,7 @@ impl SonariApp {
         } else {
             self.touch_library();
         }
+        self.refresh_start_card();
         self.relayout();
     }
 
@@ -668,6 +706,7 @@ impl SonariApp {
             }
             FavoriteAsk::Delete { id, .. } => self.delete_favorite(*id),
             FavoriteAsk::OpenMany { pages } => self.open_pages(window, pages, true),
+            FavoriteAsk::ClearReading => self.change_reading_list(|library| library.reading_list.clear()),
         }
         self.damage.mark(Damage::Full);
     }
@@ -755,11 +794,13 @@ impl SonariApp {
                     self.ask_favorite(window, FavoriteAsk::NewFolder { folder: TOP, name, takes: Takes::Pages(pages) });
                 }
             }
-            FavAction::Sort(folder) => {
-                if self.library.sort_favorites(folder) {
+            FavAction::Sort { folder, by } => {
+                self.tiles_go();
+                if self.library.sort_favorites(folder, by) {
                     self.favorites_changed();
                 }
             }
+            FavAction::ClearReading => self.ask_favorite(window, FavoriteAsk::ClearReading),
             FavAction::Delete(id) => {
                 let Some(item) = self.library.favorite(id) else {
                     return;
@@ -834,6 +875,8 @@ impl SonariApp {
             at: (x, y),
             moved: false,
             over: None,
+            slot: None,
+            grab: self.tile_grab(id, (x, y)),
         });
     }
 
@@ -854,6 +897,10 @@ impl SonariApp {
             return Some((shown.map(|(at, (&rect, item))| spot(rect, item, Place { folder: TOP, at })).collect(), true));
         }
         if self.layout.sidebar.is_some_and(|r| r.contains(x, y)) && self.surface() != Surface::Overview {
+            // What was looked for is in no order to be changed.
+            if !self.side_panel.find.is_empty() {
+                return None;
+            }
             let (geom, lines) = self.surfaces.sidebar.as_ref()?;
             let spots = lines
                 .iter()
@@ -903,7 +950,7 @@ impl SonariApp {
                     let s = self.scale;
                     Drop::Between(Place { folder: TOP, at: 0 }, RectF::new(bar.x + 8.0 * s, bar.y + 4.0 * s, (2.0 * s).round(), bar.height - 8.0 * s))
                 }
-                None => return None,
+                None => self.drop_in_empty_folder()?,
             }
         };
         let folder = match drop {
@@ -913,6 +960,14 @@ impl SonariApp {
         // A folder does not go into itself.
         let itself = id.is_some_and(|id| folder == id || self.library.favorite_path(folder).contains(&id));
         (!itself).then_some(drop)
+    }
+
+    /// The first place of the folder whose page is open in the sidebar, when it holds nothing yet.
+    fn drop_in_empty_folder(&self) -> Option<Drop> {
+        let (geom, lines) = self.surfaces.sidebar.as_ref().filter(|_| self.sidebar_list == Some(SidebarList::Bookmarks))?;
+        let row = *geom.rows.get(lines.iter().position(|line| line.row == SideRow::Nothing)?)?;
+        let line = RectF::new(row.x, row.y, row.width, (2.0 * self.scale).round());
+        Some(Drop::Between(Place { folder: self.side_folder(), at: 0 }, line))
     }
 
     /// The pointer moved with a favorite held. True while it is dragged.
@@ -933,12 +988,20 @@ impl SonariApp {
             self.hovered = None;
             self.page_hover = None;
         }
-        let over = self.drop_for(Some(held.id), x, y);
-        if over != held.over || !self.fav_held.is_some_and(|h| h.moved) {
+        let (over, slot) = match self.drop_for(Some(held.id), x, y) {
+            Some(drop) => (Some(drop), None),
+            None => self.among_tiles(&held, x, y).map_or((None, None), |(drop, slot)| (Some(drop), slot)),
+        };
+        let starts = !self.fav_held.is_some_and(|h| h.moved);
+        if slot != held.slot || starts {
+            self.tiles_go();
+        }
+        if over != held.over || starts {
             held.over = over;
             self.list_dirty = true;
             self.damage.mark(Damage::Redraw);
         }
+        held.slot = slot;
         self.fav_held = Some(held);
         self.show_favorite_ghost();
         true
@@ -953,6 +1016,7 @@ impl SonariApp {
             return false;
         }
         self.hide_ghost();
+        self.tiles_go();
         let place = match held.over {
             Some(Drop::Into(folder, _)) => Some(Place { folder, at: usize::MAX }),
             Some(Drop::Between(place, _)) => Some(place),
@@ -971,35 +1035,68 @@ impl SonariApp {
         let dragged = self.fav_held.take().is_some_and(|h| h.moved);
         if dragged {
             self.hide_ghost();
+            self.tiles_go();
             self.list_dirty = true;
             self.damage.mark(Damage::Full);
         }
         dragged
     }
 
-    /// How fast a list under what is dragged scrolls, near its top or its foot: pixels a second.
-    pub(super) fn drag_scroll(&self) -> Option<(bool, f32)> {
+    /// The list under what is dragged and how fast it scrolls, near its top or its foot: pixels a
+    /// second.
+    pub(super) fn drag_scroll(&self) -> Option<(Under, f32)> {
         let held = self.fav_held.filter(|h| h.moved)?;
         let (x, y) = held.at;
         let sidebar = self.layout.sidebar.is_some_and(|r| r.contains(x, y));
         let page = self.surface() == Surface::Favorites && self.layout.page.contains(x, y);
-        let area = if sidebar { self.surfaces.sidebar.as_ref()?.0.list } else if page { self.layout.page } else { return None };
         let edge = 32.0 * self.scale;
-        let by = if y < area.y + edge { y - area.y - edge } else if y > area.bottom() - edge { y - area.bottom() + edge } else { return None };
-        Some((sidebar, by.clamp(-edge, edge) / edge * 700.0 * self.scale))
+        let past = |area: RectF, edge: f32| {
+            let by = if y < area.y + edge { y - area.y - edge } else if y > area.bottom() - edge { y - area.bottom() + edge } else { return None };
+            Some(by.clamp(-edge, edge) / edge)
+        };
+        let tiles = !sidebar && self.surface() == Surface::Start && held.slot.is_some() && self.layout.page.contains(x, y);
+        // Of a widget with more than it shows, that before the page.
+        if let Some((id, inside)) = self.tiles_over(x, y).filter(|_| tiles)
+            && let Some(by) = past(inside, edge.min(inside.height * 0.25))
+        {
+            return Some((Under::Widget(id), by * 420.0 * self.scale));
+        }
+        let start = tiles && self.start_most() > 0.0;
+        let (under, area) = if sidebar {
+            (Under::Sidebar, self.surfaces.sidebar.as_ref()?.0.list)
+        } else if page || start {
+            (if page { Under::Favorites } else { Under::Start }, self.layout.page)
+        } else {
+            return None;
+        };
+        Some((under, past(area, edge)? * 700.0 * self.scale))
+    }
+
+    /// How far the Start Page scrolls.
+    fn start_most(&self) -> f32 {
+        self.surfaces.start.as_ref().map_or(0.0, |(_, geom)| (geom.height - self.layout.page.height).max(0.0))
     }
 
     /// Held near the top or the foot of a list, what is dragged scrolls it.
     pub(super) fn scroll_dragging(&mut self, dt: f32) {
-        let Some((sidebar, speed)) = self.drag_scroll() else {
+        let Some((under, speed)) = self.drag_scroll() else {
             return;
         };
-        let (now, most) = if sidebar {
-            let most = self.surfaces.sidebar.as_ref().map_or(0.0, |(g, _)| g.height - g.list.height);
-            (&mut self.sidebar_scroll, most)
-        } else {
-            let most = self.surfaces.favorites.as_ref().map_or(0.0, |g| g.height - self.layout.page.height);
-            (&mut self.fav_page.scroll, most)
+        let (now, most) = match under {
+            Under::Sidebar => {
+                let most = self.surfaces.sidebar.as_ref().map_or(0.0, |(g, _)| g.height - g.list.height);
+                (&mut self.sidebar_scroll, most)
+            }
+            Under::Favorites => {
+                let most = self.surfaces.favorites.as_ref().map_or(0.0, |g| g.height - self.layout.page.height);
+                (&mut self.fav_page.scroll, most)
+            }
+            Under::Start => {
+                let most = self.start_most();
+                (&mut self.start_scroll, most)
+            }
+            // Its own scroll is in DIPs.
+            Under::Widget(id) => return self.scroll_widget(id, speed / self.scale * dt),
         };
         let to = (*now + speed * dt).clamp(0.0, most.max(0.0));
         if to != *now {
@@ -1008,32 +1105,38 @@ impl SonariApp {
         }
     }
 
-    /// The sidebar's lines for `items`, each folder open there with what it holds under it.
+    /// The sidebar's lines for `items`; where folders open in place, with what an open one holds under it.
     pub(super) fn favorite_lines(&self, items: &[Bookmark], depth: usize, lines: &mut Vec<super::pages::SideLine>) {
-        let shown = if self.surface() == Surface::Favorites { self.favorites_folder() } else { TOP };
-        for item in items {
-            let open = item.is_folder() && self.fav_open.contains(&item.id);
-            lines.push(super::pages::SideLine {
-                row: SideRow::Favorite(item.id),
-                entry: entry_of(item),
-                glyph: None,
-                selected: item.is_folder() && shown == item.id,
-                expanded: open,
-                depth,
-            });
+        let mut shown: Vec<&Bookmark> = items.iter().collect();
+        if self.settings().sidebar_folders_first {
+            shown.sort_by_key(|item| !item.is_folder());
+        }
+        for item in shown {
+            let line = self.favorite_line(item, depth);
+            let open = line.expanded;
+            lines.push(line);
             if open && item.items().is_empty() {
-                lines.push(super::pages::SideLine {
-                    row: SideRow::Nothing,
-                    entry: Entry::new(self.strings().sidebar_empty, ""),
-                    glyph: None,
-                    selected: false,
-                    expanded: false,
-                    depth: depth + 1,
-                });
+                let nothing = plain_line(SideRow::Nothing, Entry::new(self.strings().sidebar_empty, ""));
+                lines.push(super::pages::SideLine { depth: depth + 1, height: super::side_panel::COMPACT, ..nothing });
             }
             if open {
                 self.favorite_lines(item.items(), depth + 1, lines);
             }
+        }
+    }
+
+    /// The sidebar's line of `item`: with its picture, for a page, unless they are one line each.
+    pub(super) fn favorite_line(&self, item: &Bookmark, depth: usize) -> super::pages::SideLine {
+        let compact = self.settings().sidebar_compact;
+        let front = item.is_folder() && self.surface() == Surface::Favorites && self.favorites_folder() == item.id;
+        let line = plain_line(SideRow::Favorite(item.id), entry_of(item));
+        super::pages::SideLine {
+            selected: front,
+            expanded: compact && item.is_folder() && self.fav_open.contains(&item.id),
+            depth,
+            height: if compact { super::side_panel::COMPACT } else { line.height },
+            large: (!compact && !item.is_folder()).then_some((1, 0)),
+            ..line
         }
     }
 
@@ -1061,6 +1164,9 @@ impl SonariApp {
         let Some(entry) = self.library.favorite(held.id).map(entry_of) else {
             return;
         };
+        if let Some(grab) = held.grab {
+            return self.show_tile_ghost(&entry, grab, held.at);
+        }
         let s = self.scale;
         let Ghost { width: cw, height: ch, pad } = self.draw_entry_ghost(&entry, false);
         let (w, h) = (cw as f32 - pad * 2.0, ch as f32 - pad * 2.0);
@@ -1163,8 +1269,8 @@ mod tests {
                 GlassMenuEntry::Submenu { label, items, .. } => {
                     std::iter::once(format!("{label} >")).chain(labels(items).into_iter().map(|l| format!("  {l}"))).collect()
                 }
-                GlassMenuEntry::Section { label } => vec![format!("[{label}]")],
-                GlassMenuEntry::Separator => Vec::new(),
+                GlassMenuEntry::Section { label } | GlassMenuEntry::Heading { title: label, .. } => vec![format!("[{label}]")],
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -1175,13 +1281,16 @@ mod tests {
         let lib = library();
         let page = favorite_menu(t, &lib, 3, Around::default()).unwrap();
         let shown = labels(&page.entries);
-        for want in [t.menu_open, t.menu_open_new_tab, t.fav_open_window, t.fav_edit, t.menu_copy_link, t.menu_delete, t.fav_show_all] {
-            assert!(shown.iter().any(|l| l == want), "{want} in {shown:?}");
-        }
+        assert_eq!(shown[..5], [t.menu_open_new_tab, t.fav_open_window, t.fav_edit, t.ctx_copy, t.menu_delete]);
+        assert_eq!(shown.last().map(String::as_str), Some(t.fav_show_all));
+        let sorts = |menu: &Builder| menu.actions.iter().filter_map(|(_, a)| if let Action::Favorite(FavAction::Sort { folder, by }) = a { Some((*folder, *by)) } else { None }).collect::<Vec<_>>();
+        let within = library().favorite_place(3).unwrap().folder;
+        assert_eq!(sorts(&page), FavOrder::ALL.map(|by| (within, by)), "of the folder it is in");
         assert!(!shown.iter().any(|l| l == t.fav_undo), "nothing was deleted");
-        let folder = favorite_menu(t, &lib, 2, Around { undo: true, page: true, bar: true }).unwrap();
+        let folder = favorite_menu(t, &lib, 2, Around { undo: true, page: true, bar: true, places: Places::default() }).unwrap();
         let shown = labels(&folder.entries);
-        for want in [t.fav_open_all, t.fav_rename, t.fav_add_this, t.fav_sort, t.fav_undo] {
+        assert_eq!(sorts(&folder), FavOrder::ALL.map(|by| (2, by)), "of what it holds");
+        for want in [t.fav_open_all, t.fav_rename, t.fav_add_this, t.fav_undo, t.fav_open_folder] {
             assert!(shown.iter().any(|l| l == want), "{want} in {shown:?}");
         }
         assert!(favorite_menu(t, &lib, 99, Around::default()).is_none(), "one that is gone has none");

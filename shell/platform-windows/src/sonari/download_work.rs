@@ -18,7 +18,7 @@ use super::dialog::{Answer, Ask, AskKind};
 use super::downloads_view::{self, DownloadHit, Part, main_part};
 use super::together::Order;
 use super::web::{Again, DownloadEnd};
-use super::{Command, Damage, SonariApp, Surface, downloads_page, in_parts, is_safe_file, menus, now_secs, opener};
+use super::{Damage, SonariApp, Surface, downloads_page, in_parts, is_safe_file, menus, now_secs, opener};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 
 /// What a window tells the others like it of the files in its list.
@@ -41,10 +41,12 @@ fn got_further(shown: Surface) -> Damage {
 impl SonariApp {
     pub(super) fn downloads_geom(&self) -> Option<downloads_view::PopoverGeom> {
         let button = self.layout.downloads.filter(|_| self.downloads_open)?;
-        Some(downloads_view::geometry(button, self.layout.width, self.scale, &self.library.downloads.items))
+        let clear = super::widgets::sections::words_wide(self.strings().downloads_clear);
+        let window = (self.layout.width, self.height as f32);
+        Some(downloads_view::geometry(button, window, self.scale, &self.library.downloads.items, self.download_list.scroll, clear))
     }
 
-    fn engine_key(&self, id: u64) -> Option<u64> {
+    pub(super) fn engine_key(&self, id: u64) -> Option<u64> {
         self.download_keys.iter().find(|(_, v)| **v == id).map(|(k, _)| *k)
     }
 
@@ -79,6 +81,11 @@ impl SonariApp {
         if let Some(item) = self.library.downloads.get_mut(id) {
             item.sample(received, now);
         }
+        self.download_went(window, id);
+    }
+
+    /// File `id` got further.
+    pub(super) fn download_went(&mut self, window: &MakoAppWindow, id: u64) {
         self.tell_file(window, id);
         self.list_dirty |= self.downloads_open;
         self.download_came();
@@ -90,6 +97,11 @@ impl SonariApp {
             // Canceled here: the page kept for it may go.
             return self.web.settle_parked();
         };
+        if matches!(state, DownloadEnd::Interrupted { .. }) && self.library.downloads.get(id).is_some_and(Download::is_shared) {
+            // It is whole: only the others get no more of it.
+            self.web.forget_download(key);
+            return self.stop_sharing(window, id);
+        }
         let kept = self.prefs.settings.downloads_kept;
         let now = now_secs();
         let before = self.library.downloads.get(id).cloned();
@@ -97,7 +109,8 @@ impl SonariApp {
         let over = match state {
             DownloadEnd::Completed => {
                 list.finish(id, DownloadState::Completed, now, kept);
-                true
+                // Others may still get it from here.
+                !list.get(id).is_some_and(Download::is_shared)
             }
             DownloadEnd::Canceled => {
                 list.finish(id, DownloadState::Canceled, now, kept);
@@ -132,13 +145,20 @@ impl SonariApp {
         if state == DownloadEnd::Completed {
             self.fresh_tried.remove(&before.path);
             self.show_done();
-            if before.open_done || (self.prefs.settings.open_safe_downloads && is_safe_file(&before.path)) {
+            // Nothing out of a torrent opens by itself.
+            if before.open_done || (before.torrent.is_none() && self.prefs.settings.open_safe_downloads && is_safe_file(&before.path)) {
                 opener::open(&before.path);
             }
         }
+        self.changed_or_gone(window, before);
+    }
+
+    /// Something of file `was` changed, which may have taken it off the list: the settings may keep
+    /// no file that is in.
+    pub(super) fn changed_or_gone(&mut self, window: &MakoAppWindow, was: Download) {
+        let id = was.id;
         if self.library.downloads.get(id).is_none() {
-            // The settings keep no file that is in.
-            self.tell_files(window, vec![FileNews::Gone(before)]);
+            self.tell_files(window, vec![FileNews::Gone(was)]);
         }
         self.file_changed(window, id);
     }
@@ -222,6 +242,9 @@ impl SonariApp {
     /// The list opens as a file is in, where the settings say so.
     fn show_done(&mut self) {
         if self.prefs.settings.downloads_show_done && self.surface() != Surface::Downloads && !self.library.downloads.is_empty() {
+            if !self.downloads_open {
+                self.download_list = downloads_view::Listed::default();
+            }
             self.downloads_open = true;
             self.rest_pointer();
         }
@@ -234,7 +257,7 @@ impl SonariApp {
     }
 
     /// Something of file `id` changed here: it is written, drawn, and the other windows are told.
-    fn file_changed(&mut self, window: &MakoAppWindow, id: u64) {
+    pub(super) fn file_changed(&mut self, window: &MakoAppWindow, id: u64) {
         self.tell_file(window, id);
         self.touch_library();
         self.list_dirty |= self.downloads_open;
@@ -256,7 +279,7 @@ impl SonariApp {
 
     /// The files the engine has, for a window that just opened.
     pub(super) fn coming_files(&self) -> Vec<FileNews> {
-        let coming = self.library.downloads.items.iter().filter(|d| d.live);
+        let coming = self.library.downloads.items.iter().filter(|d| d.live || d.is_shared());
         coming.map(|d| FileNews::Is { key: self.engine_key(d.id), item: d.clone() }).collect()
     }
 
@@ -266,7 +289,7 @@ impl SonariApp {
         for news in news {
             match news {
                 FileNews::Is { key, item } => {
-                    let live = item.live;
+                    let live = item.live || item.is_shared();
                     let id = self.library.downloads.adopt(item.clone());
                     self.download_keys.retain(|_, line| *line != id);
                     if let Some(key) = key.filter(|_| live) {
@@ -303,6 +326,7 @@ impl SonariApp {
     pub(super) fn toggle_downloads(&mut self, window: &mut MakoAppWindow) {
         self.downloads_open = !self.downloads_open && !self.library.downloads.is_empty();
         self.download_hover = None;
+        self.download_list = downloads_view::Listed::default();
         self.list_dirty = true;
         if self.downloads_open {
             self.rest_pointer();
@@ -319,11 +343,6 @@ impl SonariApp {
     pub(super) fn download_action(&mut self, window: &mut MakoAppWindow, hit: DownloadHit) {
         match hit {
             DownloadHit::Clear => self.clear_downloads(window),
-            DownloadHit::ShowAll => {
-                self.downloads_open = false;
-                self.list_dirty = true;
-                self.run(window, Command::ShowDownloads);
-            }
             DownloadHit::Item(id, part) => self.download_part(window, id, part),
         }
     }
@@ -340,8 +359,8 @@ impl SonariApp {
         };
         match key {
             vk::ESCAPE => self.toggle_downloads(window),
-            vk::UP | vk::DOWN => self.download_hover = geom.next_line(line, key == vk::DOWN),
-            vk::TAB => self.download_hover = geom.next(chosen, !mods.shift),
+            vk::UP | vk::DOWN => self.choose_download(&geom, geom.next_line(line, key == vk::DOWN)),
+            vk::TAB => self.choose_download(&geom, geom.next(chosen, !mods.shift)),
             vk::ENTER | vk::SPACE => match chosen {
                 Some(DownloadHit::Item(id, Part::Body)) => {
                     if let Some(part) = self.library.downloads.get(id).and_then(main_part) {
@@ -373,6 +392,37 @@ impl SonariApp {
         }
         self.list_dirty = true;
         true
+    }
+
+    /// The keyboard is on `hit`: its line is lit, and scrolled into sight.
+    fn choose_download(&mut self, geom: &downloads_view::PopoverGeom, hit: Option<DownloadHit>) {
+        self.download_hover = hit;
+        self.download_list.by_keys = true;
+        if let Some(DownloadHit::Item(id, _)) = hit
+            && let Some(to) = geom.brought_in(id, self.download_list.scroll)
+        {
+            self.glide_to(super::glide::Scrolls::DownloadList, to);
+        }
+    }
+
+    /// The pointer is at `(x, y)` over the popover.
+    pub(super) fn download_list_hover(&mut self, x: f32, y: f32) {
+        let hit = self.downloads_geom().and_then(|geom| geom.hit(x, y));
+        let hit = self.pointer_rest.choose(hit, self.download_hover);
+        if hit != self.download_hover {
+            self.download_hover = hit;
+            self.download_list.by_keys = false;
+            self.list_dirty = true;
+        }
+    }
+
+    /// The wheel over the popover. True when it was over it.
+    pub(super) fn download_list_wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
+        let over = self.downloads_geom().is_some_and(|geom| geom.panel.contains(x, y));
+        if over {
+            self.glide_by(super::glide::Scrolls::DownloadList, by);
+        }
+        over
     }
 
     /// The file's menu under `(x, y)` of the popover or of the Downloads page. True when there is
@@ -434,6 +484,8 @@ impl SonariApp {
             Part::Resume => {
                 if key.is_some_and(|key| self.web.resume_download(key)) {
                     self.library.downloads.resume(id);
+                } else if item.kept && item.torrent.is_some() {
+                    return self.torrent_goes_on(window, &item);
                 } else if item.kept {
                     // Of another day: the page nobody sees brings the address and the cookies of now.
                     return self.ask_for(window, &item, Some(Again { path: item.path.clone(), whole: false }));
@@ -454,6 +506,7 @@ impl SonariApp {
                 }
             }
             Part::Remove => return self.forget_downloads(window, &[id]),
+            Part::StopSharing => return self.stop_sharing(window, id),
         }
         self.file_changed(window, id);
     }
@@ -467,8 +520,8 @@ impl SonariApp {
             self.retries.remove(&page);
             self.web.close(page);
         }
-        if key.is_none() && item.kept {
-            in_parts::discard(&item.path);
+        if key.is_none() {
+            self.discard_left(item);
         }
         let kept = self.prefs.settings.downloads_kept;
         // One the engine no longer has may be whole already.
@@ -485,6 +538,9 @@ impl SonariApp {
         }
         self.let_file_go(item);
         self.library.downloads.keep(item.id, false);
+        if item.torrent.is_some() {
+            return self.torrent_again(window, item);
+        }
         self.ask_for(window, item, None);
     }
 
@@ -493,8 +549,17 @@ impl SonariApp {
         if let Some(key) = self.engine_key(item.id) {
             self.download_keys.remove(&key);
             self.web.cancel_download(key);
-        } else if item.kept {
-            in_parts::discard(&item.path);
+        } else {
+            self.discard_left(item);
+        }
+    }
+
+    /// What is left on the disk of a file nobody brings now goes.
+    fn discard_left(&self, item: &Download) {
+        match &item.torrent {
+            Some(torrent) if item.kept || item.state == DownloadState::Interrupted => self.web.discard_torrent(&torrent.hash),
+            None if item.kept => in_parts::discard(&item.path),
+            _ => {}
         }
     }
 
@@ -508,7 +573,19 @@ impl SonariApp {
     }
 
     fn trash_download(&mut self, window: &mut MakoAppWindow, id: u64, path: &str) {
-        match crate::finder_fs::Win32Filesystem.trash_items(&[PathBuf::from(path)]) {
+        let shared = self.library.downloads.get(id).is_some_and(Download::is_shared);
+        self.stop_sharing(window, id);
+        let trash = || crate::finder_fs::Win32Filesystem.trash_items(&[PathBuf::from(path)]);
+        let mut done = trash();
+        // Who shared it lets go of it in a moment.
+        for _ in 0..if shared { 12 } else { 0 } {
+            if done.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            done = trash();
+        }
+        match done {
             Ok(()) => self.forget_downloads(window, &[id]),
             Err(_) => self.say(sonari_strings_in(self.lang).download_trash_failed),
         }

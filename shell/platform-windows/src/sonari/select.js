@@ -1,7 +1,7 @@
 // Sonari's lists for a page's <select>: the window shows its own menu in place of the engine's
 // plain one, and the page gets back what was picked. Only the top document takes part, and a list
-// longer than the screen holds keeps the engine's, which scrolls. In a page that another of the same
-// site opened the engine takes no message to the window: there it is the engine's list too.
+// without end keeps the engine's. In a page that another of the same site opened the engine takes no
+// message to the window: there it is the engine's list too.
 (() => {
   const view = window.chrome && window.chrome.webview;
   if (window.top !== window || !view) return;
@@ -29,12 +29,13 @@
     }
     return items;
   };
-  const fits = (items) => items.length <= Math.max(12, Math.floor((screen.availHeight - 80) / 30));
+  // The menu scrolls: this is only for it to open at once.
+  const MOST = 600;
   const show = (sel) => {
     if (!(sel instanceof HTMLSelectElement) || sel.multiple || sel.size > 1 || sel.disabled) return false;
     if (deaf) return false;
     const items = listOf(sel);
-    if (!items.length || !fits(items)) return false;
+    if (!items.length || items.length > MOST) return false;
     const r = sel.getBoundingClientRect();
     open = sel;
     post({ k: 'open', r: [r.left, r.top, r.width, r.height], dpr: window.devicePixelRatio, at: sel.selectedIndex, items });

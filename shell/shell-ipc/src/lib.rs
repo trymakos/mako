@@ -376,6 +376,12 @@ pub fn desktop_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-desktop-{suffix}")
 }
 
+/// Send only a browser navigation request to the local Passwords UI.
+pub fn open_passwords(action: &str, host: &str) -> Result<(), IpcError> {
+    let pipe = format!(r"\\.\pipe\mako-passwords-{}", sanitize_username(&current_user()));
+    say(&pipe, &serde_json::json!({"type":"sonari", "action":action, "host":host})).map(|_| ())
+}
+
 fn current_user() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))

@@ -61,6 +61,7 @@ sonari::guard::tests::the_lists_make_rules_the_engine_has_room_for
 sonari::guard::tests::what_the_engine_is_given_is_whole_and_made_once
 sonari::menu_marks::tests::every_mark_keeps_its_place_and_its_size_at_every_scale_and_weight
 sonari::start_slide::tests::kept_the_page_looks_as_it_does_drawn_again
+sonari::start_slide::tests::a_page_that_is_scrolled_is_only_moved_and_draws_what_comes_in
 sonari::update::tests::a_look_that_fails_says_why_and_leaves_what_was_ready
 sonari::widgets::sample::tests::every_kind_is_drawn_as_wide_and_as_low_as_it_can_be_pulled
 

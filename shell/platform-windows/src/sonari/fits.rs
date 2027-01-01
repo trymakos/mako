@@ -32,6 +32,7 @@ use super::privacy_sheet::{self, SheetState};
 use super::scene::Scene;
 use super::site_panel::{self, SitePanel};
 use super::translate_card;
+use super::words_card;
 use crate::finder_fonts::Win32FontSource;
 
 const SITE: &str = "https://example.com/";
@@ -220,11 +221,13 @@ fn the_questions() {
         favorite(FavoriteAsk::NewFolder { folder: 0, name: name(), takes: Takes::Nothing }),
         favorite(FavoriteAsk::Delete { id: 1, name: name(), pages: 12 }),
         favorite(FavoriteAsk::OpenMany { pages: vec![SITE.into(); 30] }),
+        favorite(FavoriteAsk::ClearReading),
         AskKind::Group(GroupAsk { id: 1, name: name(), first: SITE.into(), others: 0 }),
         AskKind::Group(GroupAsk { id: 1, name: name(), first: SITE.into(), others: 1 }),
         AskKind::Group(GroupAsk { id: 1, name: name(), first: SITE.into(), others: 12 }),
         AskKind::Files,
         AskKind::Help,
+        AskKind::VaultImport,
         AskKind::Downloads { files: 1, kept: false },
         AskKind::Downloads { files: 3, kept: true },
         AskKind::Restart { files: true, private: true },
@@ -283,6 +286,8 @@ fn the_site_panel() {
         let t = sonari_strings_in(lang);
         let panel = SitePanel {
             tab: 1,
+            door: site_panel::Door::Lock,
+            from: None,
             url: SITE.into(),
             site: "example.com".into(),
             secure,
@@ -399,6 +404,28 @@ fn the_small_panels_and_a_page_that_did_not_open() {
             }
         }
         all.extend(found.into_iter().map(|words| format!("{lang:?}: {words}")));
+    }
+    none(&all);
+}
+
+#[test]
+fn the_card_of_words_in_another_language() {
+    let mut text = texts();
+    let mut all = Vec::new();
+    for lang in Language::ALL {
+        let t = sonari_strings_in(lang);
+        for (from, into) in [("en", "pt"), ("no", "zh_hant"), ("hbs", "de")] {
+            for mut card in words_card::every_card(from, into) {
+                let geom = words_card::geometry(&mut text, t, &mut card, RectF::new(0.0, 52.0, 1200.0, 748.0), 1.0);
+                let found = with_language(lang, || {
+                    cut(&mut text, geom.layer.width, geom.layer.height, |canvas, text| {
+                        let mut pens = translate_card::Pens { text, symbols: &mut Default::default(), palette: &ThemeTokens::light(), glass: Default::default() };
+                        words_card::draw(canvas, &mut pens, t, &card, &geom, 1.0);
+                    })
+                });
+                all.extend(found.into_iter().map(|words| format!("{lang:?} {from} {into}: {words}")));
+            }
+        }
     }
     none(&all);
 }

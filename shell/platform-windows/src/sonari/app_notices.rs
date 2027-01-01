@@ -18,8 +18,8 @@ use windows::UI::Notifications::{ToastDismissalReason, ToastNotification, ToastN
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, DestroyIcon, HICON, LR_DEFAULTCOLOR};
-use windows::core::HSTRING;
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, DestroyIcon, HICON, LR_DEFAULTCOLOR, RegisterWindowMessageW};
+use windows::core::{HSTRING, w};
 
 use super::web::{Note, read, read_bool};
 use super::{SonariApp, app_identity, image};
@@ -249,8 +249,15 @@ fn mark(badge: Badge, side: u32, text: &mut TextEngine) -> IconBitmap {
     IconBitmap::new(side, side, pixels)
 }
 
+/// What Windows tells a window once its button is in the taskbar: before that nothing can be put on it.
+pub(super) fn button_made_message() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: Registers, or looks up, a message by its name.
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) })
+}
+
 /// Puts `picture` over the app's icon in Windows' taskbar, or takes away what is there.
-fn put_over(window: HWND, picture: Option<&IconBitmap>, says: &str) -> windows::core::Result<()> {
+pub(super) fn put_over(window: HWND, picture: Option<&IconBitmap>, says: &str) -> windows::core::Result<()> {
     // SAFETY: Windows copies the icon, which is this function's own and goes at its end.
     unsafe {
         let bar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
@@ -285,6 +292,7 @@ impl SonariApp {
             && here.notices.answered()
         {
             let app = here.app.id.clone();
+            self.web.notice_clicked();
             self.open_web_app(&app, None);
         }
     }
@@ -305,9 +313,21 @@ impl SonariApp {
         }
     }
 
+    /// The window's button is in Windows' taskbar. An app's shows its count; Sonari's own shows none:
+    /// one pinned there keeps for good what the window of an app left on it, also once Sonari is
+    /// closed and opened again.
+    pub(super) fn button_made(&mut self, window: &MakoAppWindow) {
+        if self.is_app() {
+            self.show_badge(window);
+        } else {
+            let _ = put_over(window.hwnd(), None, "");
+        }
+    }
+
     /// Shows on the app's icon what is new in it, in Mako's Dock and in Windows' taskbar.
     pub(super) fn show_badge(&mut self, window: &MakoAppWindow) {
-        let Some(here) = self.web_app.as_ref() else {
+        // One that says no more whose it is would put it on Sonari's own icon.
+        let Some(here) = self.web_app.as_ref().filter(|here| here.is_worn()) else {
             return;
         };
         let badge = here.badge;
@@ -318,7 +338,7 @@ impl SonariApp {
         });
         let picture = (badge != Badge::None).then(|| mark(badge, OVERLAY, &mut self.scene.text));
         // A PC without Windows' taskbar, or one that has no button for the window yet, has nowhere
-        // to show it: it is said again when the window comes to the front.
+        // to show it: it is said again once it has (`button_made`).
         let _ = put_over(window.hwnd(), picture.as_ref(), &badge.words());
     }
 }

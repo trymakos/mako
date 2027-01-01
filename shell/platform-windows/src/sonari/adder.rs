@@ -23,7 +23,7 @@ const THICK: f32 = 1.2;
 /// What answers to the pointer around it.
 const SIDE: f32 = 20.0;
 /// From the page's button to it.
-const GAP: f32 = 2.0;
+const GAP: f32 = 0.0;
 /// How long it takes to come and to go.
 const FADE: f32 = 0.20;
 /// Held for this long, it asks where to.
@@ -249,7 +249,7 @@ mod tests {
         for (dark, s) in [(false, 1.0f32), (true, 1.0), (false, 1.5), (true, 1.5), (false, 2.0), (true, 2.0)] {
             let (wide, high) = ((40.0 * s) as usize, (32.0 * s) as usize);
             let w = wide * states.len();
-            let (behind, ink) = if dark { (0xFF_303034u32, 0xFF_FFFFFF) } else { (0xFF_FFFFFF, 0xFF_1D1D1F) };
+            let (behind, ink) = if dark { (super::super::material::GROUND, 0xFF_FFFFFF) } else { (0xFF_FFFFFF, 0xFF_1D1D1F) };
             let mut px = vec![behind; w * high];
             for (n, (over, pressed, kept)) in states.into_iter().enumerate() {
                 let field = RectF::new((n * wide) as f32, 0.0, wide as f32, high as f32);

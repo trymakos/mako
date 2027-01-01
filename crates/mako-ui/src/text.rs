@@ -200,12 +200,43 @@ struct GlyphKey {
     ch: char,
     /// Size quantized in half-pixels (`(px * 2.0).round() as u16`).
     size_half_px: u16,
+    /// How many quarters of a pixel to the right it is drawn.
+    quarter: usize,
 }
 
 #[derive(Debug, Clone)]
 struct CachedGlyph {
     metrics: Metrics,
     bitmap: Vec<u8>,
+}
+
+/// The pixel where a letter at `x` begins, and how many quarters of one after that.
+fn quarter_of(x: f32) -> (i32, usize) {
+    let quarters = (x * 4.0).round() as i32;
+    (quarters.div_euclid(4), quarters.rem_euclid(4) as usize)
+}
+
+/// `ch` as `font` draws it `quarter` quarters of a pixel to the right: drawn four times as large, and
+/// each pixel is the share of its sixteen that is covered.
+fn drawn_between(font: &Font, ch: char, px: f32, quarter: usize) -> (Metrics, Vec<u8>) {
+    let metrics = font.metrics(ch, px);
+    let (large, covered) = font.rasterize(ch, px * 4.0);
+    if large.width == 0 || large.height == 0 {
+        return (metrics, Vec::new());
+    }
+    let begins = large.xmin + quarter as i32;
+    let (left, right) = (begins.div_euclid(4), (begins + large.width as i32 + 3).div_euclid(4));
+    let top = large.ymin + large.height as i32;
+    let (bottom, above) = (large.ymin.div_euclid(4), (top + 3).div_euclid(4));
+    let (width, height) = ((right - left) as usize, (above - bottom) as usize);
+    let mut sums = vec![0u16; width * height];
+    for (n, &share) in covered.iter().enumerate() {
+        let x = (begins - left * 4) as usize + n % large.width;
+        let y = (above * 4 - top) as usize + n / large.width;
+        sums[y / 4 * width + x / 4] += u16::from(share);
+    }
+    let bitmap = sums.into_iter().map(|sum| ((sum + 8) / 16) as u8).collect();
+    (Metrics { xmin: left, ymin: bottom, width, height, ..metrics }, bitmap)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -223,6 +254,8 @@ fn is_bold(face: FontFace) -> bool {
     matches!(face, FontFace::Semibold | FontFace::Bold | FontFace::BoldItalic)
 }
 
+/// The largest size, in half-pixels, with its letters between the pixels: larger ones do not show it.
+const BETWEEN_MOST: u16 = 80;
 /// How many faces and sizes keep their ASCII letters at once.
 const ASCII_TABLES_MAX: usize = 64;
 
@@ -230,12 +263,22 @@ const ASCII_TABLES_MAX: usize = 64;
 /// lookups on 99% of characters in Finder file names, sizes, dates, and code.
 struct AsciiGlyphTable {
     slots: Box<[Option<CachedGlyph>; 95]>,
+    /// The same one, two and three quarters of a pixel to the right, once one is drawn there.
+    between: [Option<Box<[Option<CachedGlyph>; 95]>>; 3],
 }
 
 impl AsciiGlyphTable {
     fn new() -> Self {
         Self {
             slots: Box::new(std::array::from_fn(|_| None)),
+            between: [const { None }; 3],
+        }
+    }
+
+    fn at(&self, slot: usize, quarter: usize) -> Option<&CachedGlyph> {
+        match quarter.checked_sub(1) {
+            Some(n) => self.between[n].as_ref()?[slot].as_ref(),
+            None => self.slots[slot].as_ref(),
         }
     }
 }
@@ -426,6 +469,8 @@ pub struct TextEngine {
     lines: HashMap<(FontFace, u16), HashMap<String, Arc<Line>>>,
     set_letters: usize,
     set_pixels: usize,
+    /// Whether it writes as the Mac does ([`TextEngine::like_the_macs`]).
+    macs: bool,
     /// Gentle stem-darkening gamma LUT for crisp macOS-like legibility on dark & light surfaces.
     gamma_lut: [u8; 256],
     /// A light letter while it is drawn, kept for its room.
@@ -464,10 +509,20 @@ impl TextEngine {
             set_letters: 0,
             set_pixels: 0,
             ascii_tables: HashMap::with_capacity(16),
+            macs: false,
             gamma_lut,
             strong: Vec::new(),
             cut: None,
         }
+    }
+
+    /// Writes as the Mac does. Each letter goes to the quarter of a pixel it falls on, and not to the
+    /// nearest whole one: they stay as far from each other as the font has them, and their stems,
+    /// over two pixels, look as heavy as the Mac's. In a field, what is chosen has square corners,
+    /// and the caret is as tall as that.
+    #[must_use]
+    pub fn like_the_macs(self) -> Self {
+        Self { macs: true, ..self }
     }
 
     fn resolve_slot(&self, slot: FontFaceSlot) -> Option<&Arc<Font>> {
@@ -632,16 +687,52 @@ impl TextEngine {
             }
             return self.ascii_table(face, size_half_px).slots[slot].as_ref();
         }
-        let key = GlyphKey { face, ch, size_half_px };
+        let key = GlyphKey { face, ch, size_half_px, quarter: 0 };
         if !self.cache.contains_key(&key) {
-            if self.cache.len() >= GLYPH_CACHE_MAX_ENTRIES {
-                self.cache.clear();
-                self.cache.shrink_to(GLYPH_CACHE_SHRINK_CAP);
-            }
+            self.make_room();
             let drawn = self.rasterize(face, ch, size_half_px)?;
             self.cache.insert(key, drawn);
         }
         self.cache.get(&key)
+    }
+
+    fn make_room(&mut self) {
+        if self.cache.len() >= GLYPH_CACHE_MAX_ENTRIES {
+            self.cache.clear();
+            self.cache.shrink_to(GLYPH_CACHE_SHRINK_CAP);
+        }
+    }
+
+    /// Draws `ch` that many quarters of a pixel to the right, once. Not what the fallback draws: it
+    /// stays on the whole ones.
+    fn warm_between(&mut self, face: FontFace, ch: char, size_half_px: u16, quarter: usize) {
+        let Some(n) = quarter.checked_sub(1) else {
+            return;
+        };
+        let slot = matches!(ch, ' '..='~').then(|| ch as usize - 0x20);
+        let key = GlyphKey { face, ch, size_half_px, quarter };
+        let there = match slot {
+            Some(slot) => self.ascii_table(face, size_half_px).at(slot, quarter).is_some(),
+            None => self.cache.contains_key(&key),
+        };
+        if there || script::is_hidden(ch) {
+            return;
+        }
+        let Some(font) = self.font_with(face, ch).filter(|font| font.lookup_glyph_index(ch) != 0) else {
+            return;
+        };
+        let (metrics, mut bitmap) = drawn_between(font, ch, f32::from(size_half_px) * 0.5, quarter);
+        for covered in &mut bitmap {
+            *covered = self.gamma_lut[usize::from(*covered)];
+        }
+        let drawn = CachedGlyph { metrics, bitmap };
+        if let Some(slot) = slot {
+            let letters = &mut self.ascii_table(face, size_half_px).between[n];
+            letters.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)))[slot] = Some(drawn);
+        } else {
+            self.make_room();
+            self.cache.insert(key, drawn);
+        }
     }
 
     /// Draws the ASCII letters of `text` that its table lacks, so that a loop over `text` can read
@@ -1010,7 +1101,7 @@ impl TextEngine {
                         (right - left).max(2.0),
                         (rect.height - 4.0).max(6.0),
                     ),
-                    3.0,
+                    if self.macs { 0.0 } else { 3.0 },
                     selection_bg,
                 );
             }
@@ -1020,8 +1111,9 @@ impl TextEngine {
         self.draw_baseline(&mut sub, text, draw_x, baseline_y, face, size_px, text_argb);
 
         let cx = (draw_x + caret_rel_x).round();
+        let off = if self.macs { 2.0 } else { 3.0 };
         sub.fill_rect(
-            RectF::new(cx, rect.y + 3.0, 1.5, (rect.height - 6.0).max(8.0)),
+            RectF::new(cx, rect.y + off, 1.5, (rect.height - off * 2.0).max(8.0)),
             caret_argb,
         );
     }
@@ -1122,6 +1214,16 @@ impl TextEngine {
         self.ellipsize_measured(text, face, size_px, max_width)
             .0
             .into_owned()
+    }
+
+    /// `text` in one line of `max_w`, or in two, the second cut short when there is still more. The
+    /// second is empty when one is enough.
+    pub fn two_lines(&mut self, text: &str, face: FontFace, size_px: f32, max_w: f32) -> (String, String) {
+        if self.measure_width(text, face, size_px) <= max_w {
+            return (text.to_string(), String::new());
+        }
+        let (first, _, second, _) = self.split_two_lines_measured(text, face, size_px, max_w);
+        (first.to_string(), second.into_owned())
     }
 
     fn split_two_lines_measured<'a>(
@@ -1290,9 +1392,18 @@ impl TextEngine {
     ) {
         let curve = letter_curve(argb);
         let mut strong = std::mem::take(&mut self.strong);
+        let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
+        let between = self.macs && size_half_px <= BETWEEN_MOST;
         if has_a_table(text) {
-            let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
             self.warm_ascii_table(face, size_half_px, text);
+            if between {
+                let mut pen_x = x0;
+                for ch in text.chars() {
+                    self.warm_between(face, ch, size_half_px, quarter_of(pen_x).1);
+                    let letter = self.ascii_table(face, size_half_px).slots[ch as usize - 0x20].as_ref();
+                    pen_x += letter.map_or(0.0, |letter| letter.metrics.advance_width);
+                }
+            }
             if let Some(tbl) = self.ascii_tables.get(&AsciiTableKey { face, size_half_px }) {
                 let mut pen_x = x0;
                 let clip_x0 = canvas.clip.x0;
@@ -1301,10 +1412,16 @@ impl TextEngine {
                     if pen_x > clip_x1 {
                         break;
                     }
-                    let Some(glyph) = &tbl.slots[(b - 0x20) as usize] else {
+                    let slot = usize::from(b - 0x20);
+                    let Some(glyph) = &tbl.slots[slot] else {
                         continue;
                     };
-                    let gx = (pen_x + glyph.metrics.xmin as f32).round() as i32;
+                    let advance = glyph.metrics.advance_width;
+                    let (at, quarter) = quarter_of(pen_x);
+                    let (gx, glyph) = match tbl.at(slot, quarter).filter(|_| between) {
+                        Some(there) => (at + there.metrics.xmin, there),
+                        None => ((pen_x + glyph.metrics.xmin as f32).round() as i32, glyph),
+                    };
                     let gy = (baseline_y - glyph.metrics.height as f32 - glyph.metrics.ymin as f32)
                         .round() as i32;
                     let gw = glyph.metrics.width;
@@ -1313,7 +1430,7 @@ impl TextEngine {
                         let letter = through(curve, &glyph.bitmap, &mut strong);
                         canvas.blit_alpha_mask(letter, gw, gh, gx, gy, argb);
                     }
-                    pen_x += glyph.metrics.advance_width;
+                    pen_x += advance;
                 }
                 self.strong = strong;
                 return;
@@ -1325,16 +1442,27 @@ impl TextEngine {
             if pen_x > canvas.clip.x1 as f32 {
                 break;
             }
-            let glyph = match self.get_or_rasterize(face, ch, size_px) {
-                Some(g) => g,
-                None => continue,
+            let Some(adv) = self.get_or_rasterize(face, ch, size_px).map(|glyph| glyph.metrics.advance_width) else {
+                continue;
             };
-            let gx = (pen_x + glyph.metrics.xmin as f32).round() as i32;
+            let (at, quarter) = if between { quarter_of(pen_x) } else { (0, 0) };
+            self.warm_between(face, ch, size_half_px, quarter);
+            let there = match ch {
+                _ if quarter == 0 => None,
+                ' '..='~' => self.ascii_tables.get(&AsciiTableKey { face, size_half_px }).and_then(|table| table.at(ch as usize - 0x20, quarter)),
+                _ => self.cache.get(&GlyphKey { face, ch, size_half_px, quarter }),
+            };
+            let (gx, glyph) = match there {
+                Some(there) => (at + there.metrics.xmin, there),
+                None => match self.get_or_rasterize(face, ch, size_px) {
+                    Some(glyph) => ((pen_x + glyph.metrics.xmin as f32).round() as i32, glyph),
+                    None => continue,
+                },
+            };
             let gy = (baseline_y - glyph.metrics.height as f32 - glyph.metrics.ymin as f32).round()
                 as i32;
             let gw = glyph.metrics.width;
             let gh = glyph.metrics.height;
-            let adv = glyph.metrics.advance_width;
 
             if gw > 0 && gh > 0 && gx + gw as i32 > canvas.clip.x0 {
                 let letter = through(curve, &glyph.bitmap, &mut strong);

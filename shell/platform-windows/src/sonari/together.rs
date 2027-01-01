@@ -161,6 +161,8 @@ pub(super) enum Order {
     Merge { window: HWND },
     /// The settings changed in `from`: the others follow.
     Follow { from: HWND, settings: Box<SonariSettings>, pins: Pins },
+    /// A glass slider moves in `from`: how opaque the dark glass is now, and how thick its edge.
+    Glass { from: HWND, glass: (f32, f32) },
     /// What `from` has to say of the files in its list.
     Files { from: HWND, kin: Kin, news: Vec<FileNews> },
     /// Files still coming to a window that closed.
@@ -300,6 +302,25 @@ impl Shared {
         glass.clone()
     }
 
+    /// Glass is likely to come soon on `display`: what is behind it is looked at from now on.
+    pub(super) fn glass_may_come(&self, display: ScreenRect) {
+        if let Some(glass) = self.menu_glass.borrow().as_ref()
+            && let Some(Some(source)) = glass.get()
+        {
+            source.be_ready(display);
+        }
+    }
+
+    /// The pointer left what opens any. The next one comes on `display` still: its wallpaper is kept.
+    pub(super) fn glass_is_unlikely(&self, display: ScreenRect) {
+        if let Some(glass) = self.menu_glass.borrow().as_ref()
+            && let Some(Some(source)) = glass.get()
+        {
+            source.be_ready_no_more();
+            source.expect_on(display);
+        }
+    }
+
     /// The display's device was lost, and the glass with it: the next menu starts another.
     pub(super) fn lose_menu_glass(&self) {
         *self.menu_glass.borrow_mut() = None;
@@ -421,6 +442,7 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         return Ok(());
     };
     let broke = crate::trouble::begin(version);
+    super::spare::begin();
     let shared = Rc::new(Shared::of(version));
     shared.updates.tidy();
     let kept = kept_preferences();
@@ -471,7 +493,7 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
         window.with(|_, app| deleted.into_iter().for_each(|name| app.web.delete_profile(name)));
     }
     loop {
-        run_hosted(&mut windows, |windows| between(&shared, windows));
+        run_hosted(&mut windows, super::web::hear_key, |windows| between(&shared, windows));
         // Told to quit with windows still open.
         while let Some(window) = windows.pop() {
             finish(&shared, window, &mut windows);
@@ -483,6 +505,7 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
             drop(shared);
             crate::app_kit::clipboard::clear_secret_left();
             crate::trouble::end();
+            super::spare::end();
             settle::leave(erase);
             return Ok(());
         }
@@ -492,6 +515,7 @@ pub(super) fn run(args: &[String], version: &str) -> Result<(), PortError> {
             crate::app_kit::clipboard::clear_secret_left();
             shared.updates.put_in_place();
             super::opener::finish(OPENING_WAITS);
+            super::spare::end();
             crate::trouble::end();
             return Ok(());
         }
@@ -566,8 +590,7 @@ fn open(shared: &Rc<Shared>, opening: Opening, others: &[Window]) -> Result<Wind
 
 /// The settings on disk, which any window may have changed since they were last read.
 fn kept_preferences() -> SonariPreferences {
-    let raw = std::fs::read_to_string(super::default_sonari_prefs_path());
-    raw.ok().and_then(|raw| SonariPreferences::from_json(&raw)).unwrap_or_default()
+    super::read_or_keep(&super::default_sonari_prefs_path(), SonariPreferences::from_json).unwrap_or_default()
 }
 
 /// The settings at `place`, or where they were, in front: there is one window of them, opened now when
@@ -923,6 +946,11 @@ fn carry_out(shared: &Rc<Shared>, order: Order, windows: &mut Vec<Window>) {
         Order::Follow { from, settings, pins } => {
             for other in windows.iter().filter(|w| w.hwnd() != from && !w.is_leaving()) {
                 other.with(|window, app| app.follow(window, &settings, &pins));
+            }
+        }
+        Order::Glass { from, glass } => {
+            for other in windows.iter().filter(|w| w.hwnd() != from && !w.is_leaving()) {
+                other.with(|window, app| app.see_glass(window, glass));
             }
         }
         Order::Files { from, kin, news } => {

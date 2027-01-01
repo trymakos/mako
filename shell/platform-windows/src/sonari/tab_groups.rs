@@ -19,8 +19,8 @@ use shell_core::i18n::{counted, fill};
 use shell_core::sonari::groups::{GroupId, NAME_MOST, TabGroups, Told, is_start};
 use shell_core::sonari::open_tabs::OpenTab;
 use shell_core::sonari::settings::site_key;
-use shell_core::sonari::{START_URL, Tab, display_address, is_own_page};
-use shell_ui::{GlassMenuIcon, WebIcon};
+use shell_core::sonari::{Closed, START_URL, Tab, display_address, is_own_page};
+use shell_ui::{GlassMenuEntry, GlassMenuIcon, WebIcon};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
 use windows::Win32::UI::WindowsAndMessaging::{WM_SYSCHAR, WM_SYSKEYDOWN};
@@ -229,6 +229,14 @@ pub(super) struct State {
     width: f32,
 }
 
+impl State {
+    /// `front` is the tab in front, and its address. Once it is another the set's line lets go, and
+    /// is not lit again when the first one is back.
+    pub(super) fn sees(&mut self, front: Option<(u64, &str)>) {
+        self.on_set.take_if(|(id, url)| front != Some((*id, url.as_str())));
+    }
+}
+
 /// Something chosen in a menu about them.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum GroupAction {
@@ -246,10 +254,13 @@ pub(super) enum GroupAction {
     /// The tab goes to a group, or to a new one, the window going with it.
     Move(u64, Option<GroupId>),
     MoveToNew(u64),
+    /// These pages open in the group, behind, or in a new one, the window going with it.
+    OpenIn(Vec<String>, GroupId),
+    OpenInNew(Vec<String>),
 }
 
 /// What a tab's menu says of the groups: each one's name, and whether the tab is in it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Places(Vec<(Option<GroupId>, String, bool)>);
 
 impl Places {
@@ -257,12 +268,33 @@ impl Places {
         if self.0.is_empty() {
             return;
         }
-        b.submenu(t.group_move_tab, WebIcon::Open, |b| {
-            b.item(t.group_new, WebIcon::Duplicate, None, Action::Groups(GroupAction::MoveToNew(tab))).separator();
+        let none = GlassMenuIcon::None;
+        b.submenu(t.group_move_tab, none, |b| {
+            b.item(t.group_new, none, None, Action::Groups(GroupAction::MoveToNew(tab))).separator();
             for (group, name, here) in &self.0 {
-                b.item_with(name, GlassMenuIcon::None, None, Action::Groups(GroupAction::Move(tab, *group)), *here, !*here);
+                b.item_with(name, none, None, Action::Groups(GroupAction::Move(tab, *group)), *here, !*here);
             }
         });
+    }
+
+    /// The submenu `label`, that opens `pages` in a new group or in one there is.
+    pub(super) fn open_in(&self, b: &mut Builder, t: &SonariStrings, label: &str, pages: &[String]) {
+        if self.0.is_empty() || pages.is_empty() {
+            return;
+        }
+        let none = GlassMenuIcon::None;
+        b.submenu(label, none, |b| {
+            b.item(t.group_new, none, None, Action::Groups(GroupAction::OpenInNew(pages.to_vec())));
+            for (group, name) in self.0.iter().filter_map(|(group, name, _)| Some(((*group)?, name))) {
+                b.item(name, none, None, Action::Groups(GroupAction::OpenIn(pages.to_vec(), group)));
+            }
+        });
+        // A line after the first, when there is more.
+        if let Some(GlassMenuEntry::Submenu { items, .. }) = b.entries.last_mut()
+            && items.len() > 1
+        {
+            items.insert(1, GlassMenuEntry::Separator);
+        }
     }
 }
 
@@ -422,6 +454,7 @@ impl SonariApp {
         self.rest.forget(id);
         self.asleep.remove(&id);
         self.forms_tab_closed(id);
+        self.print.forget(id);
         if self.find.as_ref().is_some_and(|b| b.tab == id) {
             self.find = None;
             self.find_focused = false;
@@ -434,6 +467,7 @@ impl SonariApp {
         self.forget_sheets(id);
         self.errors.remove(&id);
         self.copies_shown.remove(&id);
+        self.kept_popups.remove(&id);
         self.privacy.forget_tab(id);
         self.reader.forget_tab(id);
         self.translation.forget_tab(id);
@@ -564,7 +598,7 @@ impl SonariApp {
 
     /// Opens the menu of the arrow, or of "Add Tab Group".
     pub(super) fn open_groups_menu(&mut self, hit: Hit) {
-        let Some(well) = self.layout.start.well(hit, self.scale) else {
+        let Some(well) = self.layout.hangs(hit, self.layout.start.well(hit)) else {
             return;
         };
         let builder = match hit {
@@ -586,15 +620,15 @@ impl SonariApp {
         for (id, name) in self.all_groups() {
             b.item_with(&name, GlassMenuIcon::None, None, show(Some(id)), front == Some(id), true);
         }
-        b.separator().item(t.group_new_empty, WebIcon::Duplicate, super::shortcuts::of(t, super::Command::NewGroup).as_deref(), Action::Groups(GroupAction::New));
+        b.separator().item(t.group_new_empty, GlassMenuIcon::None, None, Action::Groups(GroupAction::New));
         self.add_with_tabs(&mut b);
         self.profile_foot(&mut b);
-        b
+        b.bare()
     }
 
     fn add_group_menu(&self) -> Builder {
         let mut b = Builder::default();
-        b.item(self.strings().group_new_empty, WebIcon::Duplicate, super::shortcuts::of(self.strings(), super::Command::NewGroup).as_deref(), Action::Groups(GroupAction::New));
+        b.item(self.strings().group_new_empty, GlassMenuIcon::None, None, Action::Groups(GroupAction::New));
         self.add_with_tabs(&mut b);
         b
     }
@@ -607,7 +641,7 @@ impl SonariApp {
             return;
         }
         let label = if count == 1 { t.group_new_with_tab.to_string() } else { fill(t.group_new_with_tabs, &[&count]) };
-        b.item(&label, WebIcon::Duplicate, None, Action::Groups(GroupAction::NewWithTabs));
+        b.item(&label, GlassMenuIcon::None, None, Action::Groups(GroupAction::NewWithTabs));
     }
 
     /// The menu of a set's line: of a group, or of the window's own tabs.
@@ -619,8 +653,8 @@ impl SonariApp {
         b.item_with(label, WebIcon::Link, None, Action::Groups(GroupAction::CopyLinks(set)), false, links > 0).separator();
         match set {
             Some(id) => {
-                b.item(t.group_rename, WebIcon::Pencil, None, Action::Groups(GroupAction::Rename(id)))
-                    .item(t.menu_delete, WebIcon::Trash, None, Action::Groups(GroupAction::Delete(id)));
+                b.item(t.group_rename, GlassMenuIcon::None, None, Action::Groups(GroupAction::Rename(id)))
+                    .item(t.menu_delete, GlassMenuIcon::None, None, Action::Groups(GroupAction::Delete(id)));
             }
             None => self.add_with_tabs(&mut b),
         }
@@ -628,8 +662,8 @@ impl SonariApp {
         let overview = if front && self.overview { t.group_hide_overview } else { t.group_show_overview };
         let lines = if self.groups.open.contains(&set) { t.group_hide_tabs } else { t.group_show_tabs };
         b.separator()
-            .item(overview, WebIcon::Overview, None, Action::Groups(GroupAction::Overview(set)))
-            .item(lines, WebIcon::Lines, None, Action::Groups(GroupAction::Lines(set)));
+            .item(overview, GlassMenuIcon::None, None, Action::Groups(GroupAction::Overview(set)))
+            .item(lines, GlassMenuIcon::None, None, Action::Groups(GroupAction::Lines(set)));
         b
     }
 
@@ -643,8 +677,18 @@ impl SonariApp {
         Places(out)
     }
 
+    /// Where the menu of a page that is not open offers to open it: nowhere from a private window.
+    pub(super) fn open_places(&self) -> Places {
+        if self.private {
+            return Places::default();
+        }
+        let mut out = vec![(None, self.own_label(), false)];
+        out.extend(self.all_groups().into_iter().map(|(id, name)| (Some(id), name, false)));
+        Places(out)
+    }
+
     /// Titles and addresses of the pages of `set`.
-    fn links_of(&self, set: Option<GroupId>) -> Vec<(String, String)> {
+    pub(super) fn links_of(&self, set: Option<GroupId>) -> Vec<(String, String)> {
         if let Some((tabs, _)) = self.tabs.set(set) {
             return pages(tabs).map(|t| (t.title.clone(), t.url.clone())).collect();
         }
@@ -683,6 +727,20 @@ impl SonariApp {
                 self.move_tab_to(window, tab, set, None);
             }
             GroupAction::MoveToNew(tab) => self.new_group(window, &[tab]),
+            GroupAction::OpenIn(pages, group) => {
+                for url in &pages {
+                    if self.tabs.group() == Some(group) {
+                        self.open_linked(window, url, false);
+                    } else {
+                        self.open_in_set(Some(group), None, url);
+                    }
+                }
+                self.persist(window);
+            }
+            GroupAction::OpenInNew(pages) => {
+                let opened: Vec<u64> = pages.iter().map(|url| self.open_tab(window, url, false)).collect();
+                self.new_group(window, &opened);
+            }
         }
     }
 
@@ -713,7 +771,8 @@ impl SonariApp {
         // The overview stays, with the tabs of the other set.
         if self.overview {
             self.overview_scroll = 0.0;
-            self.picture_overview();
+            self.lay_overview();
+            self.picture_all();
         } else if to_page {
             self.after_switch(window);
         }
@@ -937,20 +996,34 @@ impl SonariApp {
             if closed.group.is_some_and(|id| !self.hold_group(id)) {
                 continue;
             }
-            self.overview = false;
-            if closed.group != self.tabs.group() {
-                self.show_set(window, closed.group, false);
-            }
-            let id = self.open_tab(window, &closed.url, true);
-            if let Some(now) = self.tabs.index_of(id)
-                && self.tabs.move_tab(now, closed.at.min(self.tabs.len().saturating_sub(1)))
-            {
-                self.animate_next = true;
-                self.relayout();
-            }
-            self.focus_page(window);
-            return;
+            return self.reopen_closed(window, &closed);
         }
+    }
+
+    /// The tab closed so many before the last one comes back the same way; here, when its group is
+    /// no more.
+    pub(super) fn reopen_nth(&mut self, window: &mut MakoAppWindow, n: usize) {
+        if let Some(mut closed) = self.tabs.take_closed_nth(n) {
+            if closed.group.is_some_and(|id| !self.hold_group(id)) {
+                closed.group = self.tabs.group();
+            }
+            self.reopen_closed(window, &closed);
+        }
+    }
+
+    fn reopen_closed(&mut self, window: &mut MakoAppWindow, closed: &Closed) {
+        self.overview = false;
+        if closed.group != self.tabs.group() {
+            self.show_set(window, closed.group, false);
+        }
+        let id = self.open_tab(window, &closed.url, true);
+        if let Some(now) = self.tabs.index_of(id)
+            && self.tabs.move_tab(now, closed.at.min(self.tabs.len().saturating_sub(1)))
+        {
+            self.animate_next = true;
+            self.relayout();
+        }
+        self.focus_page(window);
     }
 
     /// Group `id` goes before the `before`th of them, or after the last.
@@ -1040,6 +1113,19 @@ mod tests {
     use super::*;
     use shell_core::Language;
     use shell_core::i18n::sonari_strings_in;
+
+    #[test]
+    fn the_sets_line_is_not_lit_again_when_its_first_tab_is_back() {
+        let mut groups = State { on_set: Some((1, "https://a.com/".into())), ..State::default() };
+        groups.sees(Some((1, "https://a.com/")));
+        assert!(groups.on_set.is_some(), "nothing was chosen yet");
+        groups.sees(Some((2, "mako://start")));
+        groups.sees(Some((1, "https://a.com/")));
+        assert_eq!(groups.on_set, None);
+        groups.on_set = Some((1, "https://a.com/".into()));
+        groups.sees(Some((1, "https://a.com/b")));
+        assert_eq!(groups.on_set, None, "it went to another page");
+    }
 
     #[test]
     fn links_are_copied_with_their_groups_name_as_safari_copies_them() {

@@ -3,10 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
+use mako_ui::text::FontFace;
 use shell_core::SonariStrings;
 use shell_core::i18n::sonari_strings_in;
 use shell_core::sonari::fedcm::site_host;
@@ -14,13 +15,16 @@ use shell_core::sonari::is_own_page;
 use shell_core::sonari::privacy::PrivacyReport;
 use shell_core::sonari::settings::{SonariSettings, site_key};
 
+use super::glass_layer::{Hung, Place};
 use super::glide::Scrolls;
 use super::guard::Wanted;
+use super::layout::Hit;
 use super::privacy_panel::{self, PanelState, Standing};
 use super::privacy_sheet::{self, Data, SheetState};
 use super::{Damage, SonariApp, now_secs, tokens};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
 use crate::comp_backdrop::{Sheet, SheetLayer};
+use crate::mac_popover;
 
 /// The report's file, beside the library.
 pub(super) const FILE: &str = "sonari-privacy.json";
@@ -29,7 +33,7 @@ const KEY_STEP: f32 = 48.0;
 
 #[derive(Default)]
 pub(super) struct Privacy {
-    report: PrivacyReport,
+    pub(super) report: PrivacyReport,
     path: PathBuf,
     /// When this window last read or wrote the file.
     seen: Option<SystemTime>,
@@ -52,12 +56,57 @@ pub(super) struct Privacy {
     sheet_from: Option<RectF>,
     /// Where the report shows, once it has been opened.
     layer: Option<SheetLayer>,
+    counted: Counted,
+}
+
+/// How long the number beside the shield waits for more of them before it grows, as Safari's.
+const COUNT_WAITS: Duration = Duration::from_secs(1);
+
+/// The number of trackers kept off the page in front, as the toolbar says it.
+#[derive(Default)]
+struct Counted {
+    tab: Option<u64>,
+    count: usize,
+    /// When it is to say the number there is now.
+    due: Option<Instant>,
+    text: String,
+    width: f32,
+    scale: f32,
+}
+
+impl Counted {
+    /// The page in `tab` was kept from `now` of them. Whether the toolbar is to say so already: a page
+    /// that goes on loading meets one after the other.
+    fn told(&mut self, tab: Option<u64>, now: usize, at: Instant) -> bool {
+        if (self.tab, self.count) == (tab, now) {
+            self.due = None;
+            return false;
+        }
+        if self.tab == tab && now > self.count && at < *self.due.get_or_insert(at + COUNT_WAITS) {
+            return false;
+        }
+        (self.tab, self.due) = (tab, None);
+        std::mem::replace(&mut self.count, now) != now
+    }
 }
 
 impl Privacy {
+    /// What the toolbar says of them beside the shield; empty with nothing to say.
+    pub(super) fn count_text(&self) -> &str {
+        &self.counted.text
+    }
+
+    pub(super) fn count_width(&self) -> f32 {
+        self.counted.width
+    }
+
+    pub(super) fn count_waits(&self) -> bool {
+        self.counted.due.is_some()
+    }
+
     /// Reads the file at `path`, without what is older than `days`.
     pub(super) fn load(path: PathBuf, days: Option<i64>) -> Self {
-        let mut report = std::fs::read_to_string(&path).ok().and_then(|text| PrivacyReport::from_json(&text)).unwrap_or_default();
+        let mut report = super::read_whole(&path, PrivacyReport::from_json).unwrap_or_default();
         report.prune(days, now_secs());
         Self { report, seen: super::file_stamp(&path), path, ..Self::default() }
     }
@@ -244,6 +293,27 @@ impl SonariApp {
         }
     }
 
+    /// Has the number beside the shield say what there is to say, and the toolbar make room for it.
+    pub(super) fn count_trackers(&mut self) {
+        let front = self.tabs.active_id();
+        let counts = self.settings().counts_trackers(self.private) && !self.is_app() && matches!(self.standing(), Standing::On);
+        let now = front.filter(|_| counts).and_then(|id| self.privacy.met.get(&id)).map_or(0, Vec::len);
+        let s = self.scale;
+        let resized = now > 0 && self.privacy.counted.scale != s;
+        let news = self.privacy.counted.told(front, now, Instant::now());
+        if !(news || resized) {
+            return;
+        }
+        let text = if now > 0 { now.to_string() } else { String::new() };
+        let wide = if now > 0 { (self.scene.text.measure_width(&text, FontFace::Semibold, super::scene::count_size(s)) + 1.5 * s).ceil() } else { 0.0 };
+        let counted = &mut self.privacy.counted;
+        (counted.text, counted.scale) = (text, s);
+        if std::mem::replace(&mut counted.width, wide) != wide {
+            self.lay_out(false);
+        }
+        self.mark_chrome();
+    }
+
     /// The shield was clicked: its popover opens, or closes.
     pub(super) fn toggle_privacy(&mut self, window: &mut MakoAppWindow) {
         if self.privacy.panel.is_some() {
@@ -281,15 +351,17 @@ impl SonariApp {
         let on = |button: Option<RectF>| button.is_some_and(|r| r.contains(x, y));
         (self.downloads_open && on(self.layout.downloads))
             || (self.privacy.panel_open() && on(self.layout.privacy))
-            || (self.site_panel.is_some() && self.on_site_chips(x, y))
+            || self.on_site_door(x, y)
             || (self.translation.card.is_some() && on(self.scene.translate_chip))
             || self.on_favorites_menu_button(x, y)
+            || self.on_start_edit_button(x, y)
     }
 
     /// The other things that hang over the page give their place up.
     pub(super) fn close_popovers(&mut self) {
         self.downloads_open = false;
         self.close_favorites_menu();
+        self.close_start_edit();
         self.close_site_panel();
         self.close_translate_card();
         self.close_popup();
@@ -521,7 +593,7 @@ impl SonariApp {
             return false;
         };
         if !geom.contains(x, y) {
-            let on_shield = self.layout.privacy.is_some_and(|r| r.contains(x, y));
+            let on_shield = self.layout.hangs(Hit::Privacy, self.layout.privacy).is_some_and(|r| r.contains(x, y));
             self.close_privacy();
             if on_shield {
                 self.focus_page(window);
@@ -754,7 +826,7 @@ impl SonariApp {
 
     fn show_privacy_panel(&mut self) -> bool {
         let front = self.tabs.active_id();
-        let button = self.layout.privacy.filter(|_| self.layout.has_chrome() && !self.overview);
+        let button = self.layout.hangs(Hit::Privacy, self.layout.privacy).filter(|_| self.layout.has_chrome() && !self.overview);
         let open = self.privacy.panel.as_ref().is_some_and(|p| Some(p.tab) == front);
         let Some(button) = button.filter(|_| open) else {
             self.privacy.panel = None;
@@ -787,13 +859,34 @@ impl SonariApp {
         }
         let shown = geom.in_window();
         if let Some(layer) = self.top_layer.as_mut() {
-            let glass = super::glass::panel_glass(shown, geom.layer, privacy_panel::radius(self.scale));
-            let _ = layer.show_panel(geom.layer.x as i32, geom.layer.y as i32, w as u32, h as u32, &self.list_pixels, Some(glass));
+            let glass = super::glass::panel_glass(shown, geom.layer, mac_popover::RADIUS * self.scale);
+            let _ = layer.show_balloon(Hung::Privacy, button, Place::of(geom.layer), &self.list_pixels, glass);
         }
         self.list = None;
         self.popover_panel = Some(shown);
         self.privacy.panel_geom = Some(geom);
         self.damage.mark(Damage::Clean);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_number_grows_a_second_late_and_changes_at_once_with_the_page() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut counted = Counted::default();
+        assert!(!counted.told(Some(1), 0, start) && counted.due.is_none(), "with none there is nothing to say");
+        assert!(!counted.told(Some(1), 3, after(10)) && counted.due.is_some());
+        assert!(!counted.told(Some(1), 5, after(900)) && counted.count == 0);
+        assert!(counted.told(Some(1), 6, after(1010)) && counted.count == 6 && counted.due.is_none(), "all that came until then");
+        assert!(!counted.told(Some(1), 6, after(9000)) && counted.due.is_none());
+        assert!(counted.told(Some(2), 2, after(9010)) && counted.count == 2, "another page's at once");
+        assert!(counted.told(Some(2), 0, after(9020)) && counted.count == 0, "and so when it is another page in the same tab");
+        assert!(!counted.told(Some(2), 1, after(9030)));
+        assert!(!counted.told(Some(2), 0, after(9040)) && counted.due.is_none(), "it stops waiting for what is gone");
     }
 }

@@ -1,5 +1,5 @@
-//! What is written straight on a widget: a note, and the lines of a to-do list. It is kept as it is
-//! written, and drawn as the rest of the widget is.
+//! What is written straight on a widget: a note, the lines of a list, and what a tool is asked. It is
+//! kept as it is written, and drawn as the rest of the widget is.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -9,9 +9,11 @@ use mako_ui::geom::RectF;
 use mako_ui::script;
 use mako_ui::text::FontFace;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, FieldStyle, TextField};
-use shell_core::sonari::start::{Todo, WidgetId, WidgetKind};
+use shell_core::sonari::start::habits::Habit;
+use shell_core::sonari::start::{Shows, Todo, WidgetId, WidgetKind};
 
-use super::{Item, Panel, Part, View};
+use super::days::DayView;
+use super::{Item, Panel, Part, View, tools};
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
@@ -26,6 +28,8 @@ const NOTE_PAD: f32 = 16.0;
 /// How long a note and a line of a list may be.
 const LONGEST_NOTE: usize = 20_000;
 const LONGEST_TODO: usize = 400;
+/// And what a tool is asked: what a QR code can say.
+const LONGEST_ASKED: usize = 200;
 /// How often what is being written is kept on disk.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
 /// How many steps back a note goes.
@@ -161,11 +165,25 @@ pub(super) fn row_at(rows: &[Range<usize>], caret: usize) -> usize {
     rows.iter().rposition(|row| row.start <= caret).unwrap_or(0)
 }
 
+/// How a note is set: how large its letters are to the pixels, and whether they go in its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Set {
+    /// Pixels to a DIP of its letters and its lines.
+    pub s: f32,
+    pub middle: bool,
+}
+
+impl Set {
+    pub(super) fn new(shows: &Shows, s: f32) -> Self {
+        Self { s: s * shows.letters.letters(), middle: shows.middle }
+    }
+}
+
 /// Where the words of a note on a widget at `rect` go, and how many rows are seen.
-pub(super) fn note_room(rect: RectF, s: f32) -> (RectF, usize) {
+pub(super) fn note_room(rect: RectF, set: Set, s: f32) -> (RectF, usize) {
     let by = (NOTE_PAD * s).round();
     let inside = RectF::new(rect.x + by, rect.y + by, (rect.width - by * 2.0).max(1.0), (rect.height - by * 2.0).max(1.0));
-    (inside, ((inside.height / (NOTE_LINE * s)) as usize).max(1))
+    (inside, ((inside.height / (NOTE_LINE * set.s)) as usize).max(1))
 }
 
 /// The first of `count` rows seen, scrolled by so many DIPs.
@@ -196,11 +214,21 @@ impl Scene {
         rows_of(text, width, &mut |part| self.text.measure_width(part, FontFace::Semibold, size))
     }
 
+    /// How far in `row` begins, in a room `width` pixels across.
+    pub(super) fn note_in(&mut self, text: &str, row: &Range<usize>, width: f32, set: Set) -> f32 {
+        if !set.middle {
+            return 0.0;
+        }
+        let wide = self.text.measure_width(text[row.clone()].trim_end(), note_face(text, row), (NOTE_SIZE * set.s).round());
+        ((width - wide) * 0.5).max(0.0).round()
+    }
+
     /// Which letter of `text`, on the rows of a note, is at a point of its room.
-    fn letter_at(&mut self, text: &str, rows: &[Range<usize>], first: usize, inside: RectF, (x, y): (f32, f32), s: f32) -> usize {
-        let line = NOTE_LINE * s;
+    fn letter_at(&mut self, text: &str, rows: &[Range<usize>], first: usize, inside: RectF, (x, y): (f32, f32), set: Set) -> usize {
+        let line = NOTE_LINE * set.s;
         let n = (first as f32 + ((y - inside.y) / line).floor()).clamp(0.0, rows.len().saturating_sub(1) as f32) as usize;
-        self.letter_on(text, &rows[n], x - inside.x, s)
+        let x = x - inside.x - self.note_in(text, &rows[n], inside.width, set);
+        self.letter_on(text, &rows[n], x, set.s)
     }
 
     /// Which letter of `row` is `x` pixels from its beginning.
@@ -214,12 +242,13 @@ impl Scene {
     }
 }
 
-/// Which line of a to-do list is written, and what of a note.
+/// Which line of a list is written, and what of a note or of a tool.
 #[derive(Clone, Debug, PartialEq)]
 enum Text {
     Note(Pad),
     /// The `n`th line, or a new one after the last.
     Todo(usize, TextField),
+    Own(TextField),
 }
 
 /// Something being written on a widget.
@@ -243,6 +272,13 @@ impl Writing {
     pub(super) fn todo(&self, id: WidgetId) -> Option<(usize, TextField)> {
         match &self.text {
             Text::Todo(n, field) if self.id == id => Some((*n, field.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn own(&self, id: WidgetId) -> Option<TextField> {
+        match &self.text {
+            Text::Own(field) if self.id == id => Some(field.clone()),
             _ => None,
         }
     }
@@ -283,7 +319,9 @@ impl SonariApp {
         }
         matches!(
             (self.shown_widget(id).map(|(item, _)| &item.view), part),
-            (Some(View::Note { .. }), Part::Body) | (Some(View::Todos { .. }), Part::Row(_) | Part::Add)
+            (Some(View::Note { .. }), Part::Body)
+                | (Some(View::Todos { .. } | View::Day(DayView::Habits(_))), Part::Row(_) | Part::Add)
+                | (Some(View::Tool(_)), Part::Write)
         )
     }
 
@@ -296,13 +334,14 @@ impl SonariApp {
         };
         let line = match part {
             Part::Row(n) => Some(n),
-            Part::Add => self.todos(id).map(|items| items.len()),
+            Part::Add => self.lines(id).map(|lines| lines.len()),
             _ => None,
         };
         let on = self.writing.as_ref().is_some_and(|w| w.id == id && line == w.todo(id).map(|(n, _)| n));
         if !on {
             match line {
                 Some(n) => self.write_todo(window, id, n),
+                None if part == Part::Write => self.write_own(window, id),
                 None => self.write_note(window, id),
             }
         }
@@ -316,7 +355,7 @@ impl SonariApp {
                     let word = pad.word_at(pad.caret);
                     (pad.anchor, pad.caret, writing.choosing) = (word.start, word.end, false);
                 }
-                Text::Todo(_, field) if double => {
+                Text::Todo(_, field) | Text::Own(field) if double => {
                     field.select_all();
                     writing.choosing = false;
                 }
@@ -327,10 +366,36 @@ impl SonariApp {
         true
     }
 
-    fn todos(&self, id: WidgetId) -> Option<&Vec<Todo>> {
+    /// The keyboard was on `hit`, which is written on: it is begun, at its end.
+    pub(super) fn write_reached(&mut self, window: &MakoAppWindow, hit: PageHit) {
+        let PageHit::Widget(id, part) = hit else {
+            return;
+        };
+        match part {
+            Part::Row(n) => self.write_todo(window, id, n),
+            Part::Add => self.write_todo(window, id, usize::MAX),
+            Part::Write => self.write_own(window, id),
+            _ => self.write_note(window, id),
+        }
+        self.see_caret();
+        self.mark_widgets();
+    }
+
+    /// The lines of the list `id`: what is to do, or its habits.
+    fn lines(&self, id: WidgetId) -> Option<Vec<&str>> {
         match &self.board()?.widget(id)?.kind {
-            WidgetKind::Todos { items } => Some(items),
+            WidgetKind::Todos { items } => Some(items.iter().map(|item| item.text.as_str()).collect()),
+            WidgetKind::Habits { habits } => Some(habits.iter().map(|habit| habit.name.as_str()).collect()),
             _ => None,
+        }
+    }
+
+    /// Begins to write what the tool `id` is asked, or goes on with it.
+    fn write_own(&mut self, window: &MakoAppWindow, id: WidgetId) {
+        self.end_writing(window);
+        let asked = self.board().and_then(|b| b.widget(id)).and_then(|w| own_text(&mut w.kind.clone()).cloned());
+        if let Some(asked) = asked {
+            self.writing = Some(Writing { id, text: Text::Own(TextField::new(&asked, LONGEST_ASKED)), choosing: false, kept: Instant::now() });
         }
     }
 
@@ -345,9 +410,9 @@ impl SonariApp {
     /// Begins to write the `n`th line of the list `id`, or a new one.
     fn write_todo(&mut self, window: &MakoAppWindow, id: WidgetId, n: usize) {
         self.end_writing(window);
-        if let Some(items) = self.todos(id) {
-            let n = n.min(items.len());
-            let field = TextField::new(items.get(n).map_or("", |item| item.text.as_str()), LONGEST_TODO);
+        if let Some(lines) = self.lines(id) {
+            let n = n.min(lines.len());
+            let field = TextField::new(lines.get(n).copied().unwrap_or_default(), LONGEST_TODO);
             self.writing = Some(Writing { id, text: Text::Todo(n, field), choosing: false, kept: Instant::now() });
         }
     }
@@ -368,17 +433,29 @@ impl SonariApp {
         };
         match &mut writing.text {
             Text::Note(pad) => {
-                let (inside, seen) = note_room(geom.panels[n].rect, s);
-                let rows = self.scene.note_rows(&pad.text, inside.width, s);
+                let set = Set::new(&data.items[n].shows, s);
+                let (inside, seen) = note_room(geom.panels[n].rect, set, s);
+                let rows = self.scene.note_rows(&pad.text, inside.width, set.s);
                 let first = first_row(data.items[n].scroll, rows.len(), seen);
-                let to = self.scene.letter_at(&pad.text, &rows, first, inside, (x, y), s);
+                let to = self.scene.letter_at(&pad.text, &rows, first, inside, (x, y), set);
                 pad.go(to, extend);
             }
             Text::Todo(line, field) => {
-                let count = if let View::Todos { items, .. } = &data.items[n].view { items.len() } else { 0 };
+                let count = match &data.items[n].view {
+                    View::Todos { items, .. } => items.len(),
+                    View::Day(DayView::Habits(habits)) => habits.items.len(),
+                    _ => 0,
+                };
                 let part = if *line < count { Part::Row(*line) } else { Part::Add };
                 if let Some(spot) = geom.spots.iter().find(|spot| spot.hit == PageHit::Widget(id, part)) {
                     let at = field.index_at(&mut self.scene.text, todo_words(spot.rect, s), x, &style);
+                    field.move_to(at, extend);
+                }
+            }
+            Text::Own(field) => {
+                if let View::Tool(view) = &data.items[n].view {
+                    let line = tools::written(view, geom.panels[n].rect, s);
+                    let at = field.index_at(&mut self.scene.text, line.rect, x, &line.plain_style(s));
                     field.move_to(at, extend);
                 }
             }
@@ -407,19 +484,27 @@ impl SonariApp {
             return;
         };
         let (scroll, rect, over, tall) = (item.scroll, panel.rect, panel.over / s, panel.inside.height / s);
+        let set = Set::new(&item.shows, s);
+        // How many lines are over it: what is done may not be shown.
+        let before = |n: usize| match &item.view {
+            View::Todos { items, .. } if item.shows.undone => items.iter().take(n).filter(|todo| !todo.done).count(),
+            _ => n,
+        };
         let to = match &writing.text {
             Text::Note(pad) => {
-                let (inside, seen) = note_room(rect, s);
-                let rows = self.scene.note_rows(&pad.text, inside.width, s);
+                let (inside, seen) = note_room(rect, set, s);
+                let rows = self.scene.note_rows(&pad.text, inside.width, set.s);
                 let (first, at) = (first_row(scroll, rows.len(), seen), row_at(&rows, pad.caret));
                 let first = if at < first { at } else { first.max((at + 1).saturating_sub(seen)) };
                 first as f32 * NOTE_LINE
             }
             Text::Todo(n, _) => {
-                let (top, foot) = (*n as f32 * 32.0, (*n + 1) as f32 * 32.0 + 12.0);
+                let n = before(*n);
+                let (top, foot) = (n as f32 * 32.0, (n + 1) as f32 * 32.0 + 12.0);
                 // A line just added is yet to be laid out.
                 scroll.min(top).max(foot - tall).clamp(0.0, over + 32.0)
             }
+            Text::Own(_) => return,
         };
         if to != scroll {
             self.live.scroll.insert(id, to);
@@ -429,23 +514,24 @@ impl SonariApp {
     /// How much more of note `id` there is than is seen, in DIPs.
     pub(super) fn note_over(&mut self, id: WidgetId) -> f32 {
         let s = self.scale;
-        let Some((View::Note { text, .. }, rect)) = self.shown_widget(id).map(|(item, panel)| (item.view.clone(), panel.rect)) else {
+        let Some((View::Note { text, .. }, set, rect)) = self.shown_widget(id).map(|(item, panel)| (item.view.clone(), Set::new(&item.shows, s), panel.rect)) else {
             return 0.0;
         };
-        let (inside, seen) = note_room(rect, s);
-        self.scene.note_rows(&text, inside.width, s).len().saturating_sub(seen) as f32 * NOTE_LINE
+        let (inside, seen) = note_room(rect, set, s);
+        self.scene.note_rows(&text, inside.width, set.s).len().saturating_sub(seen) as f32 * NOTE_LINE
     }
 
     /// What is written now is what the widget has.
     fn keep_written(&mut self, window: &MakoAppWindow) {
         let Some((id, text)) = self.writing.as_ref().and_then(|w| match &w.text {
             Text::Note(pad) => Some((w.id, pad.text.clone())),
+            Text::Own(field) => Some((w.id, field.text().to_string())),
             Text::Todo(..) => None,
         }) else {
             return self.mark_widgets();
         };
         self.each_pages(|pages| {
-            if let Some(WidgetKind::Note { text: kept }) = pages.widget_mut(id).map(|w| &mut w.kind) {
+            if let Some(kept) = pages.widget_mut(id).and_then(|w| own_text(&mut w.kind)) {
                 kept.clone_from(&text);
             }
         });
@@ -464,17 +550,17 @@ impl SonariApp {
             return;
         };
         match writing.text {
-            Text::Note(_) => {
+            Text::Note(_) | Text::Own(_) => {
                 if self.pages_dirty {
                     self.persist(window);
                 }
             }
             Text::Todo(n, field) => {
                 let text = field.text().trim().to_string();
-                self.change_widget(window, writing.id, |kind| {
-                    if let WidgetKind::Todos { items } = kind {
-                        put_todo(items, n, text);
-                    }
+                self.change_widget(window, writing.id, |kind| match kind {
+                    WidgetKind::Todos { items } => put_todo(items, n, text),
+                    WidgetKind::Habits { habits } => put_habit(habits, n, text),
+                    _ => {}
                 });
             }
         }
@@ -492,7 +578,7 @@ impl SonariApp {
         match &mut writing.text {
             Text::Note(pad) if !ch.is_control() => pad.put(ch.encode_utf8(&mut [0; 4]), true),
             Text::Note(_) => return true,
-            Text::Todo(_, field) => {
+            Text::Todo(_, field) | Text::Own(field) => {
                 field.char(ch);
             }
         }
@@ -520,7 +606,38 @@ impl SonariApp {
         match &writing.text {
             Text::Note(_) => self.note_key(window, key, mods),
             Text::Todo(..) => self.todo_key(window, key, mods),
+            Text::Own(_) => self.own_key(window, key, mods),
         }
+    }
+
+    fn own_key(&mut self, window: &MakoAppWindow, key: u16, mods: WinModifiers) -> bool {
+        let mark = self.strings().decimal_mark;
+        let Some(id) = self.writing.as_ref().map(|w| w.id) else {
+            return false;
+        };
+        let sum = matches!(self.board().and_then(|b| b.widget(id)).map(|w| &w.kind), Some(WidgetKind::Calculator { .. }));
+        // A calculator goes on from what it came to; anything else is said.
+        if key == vk::ENTER && !sum {
+            self.end_writing(window);
+            return true;
+        }
+        let Some(Writing { text: Text::Own(field), .. }) = &mut self.writing else {
+            return false;
+        };
+        if key == vk::ENTER {
+            let came = tools::sum(field.text(), mark);
+            if !came.is_empty() {
+                field.set_text(&came);
+                field.move_to(usize::MAX, false);
+            }
+        } else {
+            let mut clipboard = SystemClipboard;
+            if field.key(to_ui_key(key), to_ui_modifiers(mods), &mut clipboard) == FieldEvent::Ignored {
+                return !mods.ctrl && !mods.alt && !is_function(key);
+            }
+        }
+        self.keep_written(window);
+        true
     }
 
     fn note_key(&mut self, window: &MakoAppWindow, key: u16, mods: WinModifiers) -> bool {
@@ -528,13 +645,13 @@ impl SonariApp {
         let Some(id) = self.writing.as_ref().map(|w| w.id) else {
             return false;
         };
-        let Some(rect) = self.shown_widget(id).map(|(_, panel)| panel.rect) else {
+        let Some((rect, set)) = self.shown_widget(id).map(|(item, panel)| (panel.rect, Set::new(&item.shows, s))) else {
             return false;
         };
         let Some(Writing { text: Text::Note(pad), .. }) = &mut self.writing else {
             return false;
         };
-        let (width, seen) = (note_room(rect, s).0.width, note_room(rect, s).1);
+        let (RectF { width, .. }, seen) = note_room(rect, set, s);
         let mut clipboard = SystemClipboard;
         match key {
             vk::LEFT | vk::RIGHT => {
@@ -551,7 +668,7 @@ impl SonariApp {
                 pad.go(to, mods.shift);
             }
             vk::UP | vk::DOWN | vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => {
-                let rows = self.scene.note_rows(&pad.text, width, s);
+                let rows = self.scene.note_rows(&pad.text, width, set.s);
                 let at = row_at(&rows, pad.caret);
                 let row = rows[at].clone();
                 let by = if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) { seen.max(1) } else { 1 };
@@ -566,12 +683,13 @@ impl SonariApp {
                     vk::UP | vk::PAGE_UP if at == 0 => 0,
                     vk::DOWN | vk::PAGE_DOWN if at + 1 == rows.len() => pad.text.len(),
                     _ => {
-                        let size = (NOTE_SIZE * s).round();
+                        let size = (NOTE_SIZE * set.s).round();
                         let letters = pad.text[row.start..pad.caret].chars().count();
                         let edges = self.scene.text.letter_edges(row_words(&pad.text, &row), note_face(&pad.text, &row), size);
-                        let x = edges.caret(letters);
+                        let x = edges.caret(letters) + self.scene.note_in(&pad.text, &row, width, set);
                         let to = if matches!(key, vk::UP | vk::PAGE_UP) { at.saturating_sub(by) } else { (at + by).min(rows.len() - 1) };
-                        self.scene.letter_on(&pad.text, &rows[to], x, s)
+                        let x = x - self.scene.note_in(&pad.text, &rows[to], width, set);
+                        self.scene.letter_on(&pad.text, &rows[to], x, set.s)
                     }
                 };
                 pad.go(to, mods.shift);
@@ -613,9 +731,9 @@ impl SonariApp {
         match key {
             vk::ENTER | vk::DOWN | vk::UP => {
                 let empty = field.text().trim().is_empty();
-                let new = self.todos(id).is_some_and(|items| n >= items.len());
+                let new = self.lines(id).is_some_and(|lines| n >= lines.len());
                 self.end_writing(window);
-                let count = self.todos(id).map_or(0, Vec::len);
+                let count = self.lines(id).map_or(0, |lines| lines.len());
                 match key {
                     vk::UP if n > 0 => self.write_todo(window, id, n - 1),
                     vk::UP => self.write_todo(window, id, 0),
@@ -661,6 +779,28 @@ impl SonariApp {
 
 fn is_function(key: u16) -> bool {
     (0x70..=0x87).contains(&key)
+}
+
+/// What is written on a widget of `kind`, where that is all it has.
+fn own_text(kind: &mut WidgetKind) -> Option<&mut String> {
+    match kind {
+        WidgetKind::Note { text } | WidgetKind::Qr { text } => Some(text),
+        WidgetKind::Calculator { asked } => Some(asked),
+        WidgetKind::Convert { amount, .. } | WidgetKind::Currency { amount, .. } => Some(amount),
+        _ => None,
+    }
+}
+
+/// As [`put_todo`], of habits: one keeps its days when it is called something else.
+fn put_habit(habits: &mut Vec<Habit>, n: usize, name: String) {
+    match (habits.get_mut(n), name.is_empty()) {
+        (Some(_), true) => {
+            habits.remove(n);
+        }
+        (Some(habit), false) => habit.name = name,
+        (None, false) => habits.push(Habit::new(&name)),
+        (None, true) => {}
+    }
 }
 
 /// The `n`th line says `text`; one that says nothing goes.

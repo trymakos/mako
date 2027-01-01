@@ -228,6 +228,11 @@ impl Here {
     pub(super) fn is_beside(&self) -> bool {
         self.beside
     }
+
+    /// Whether Windows takes the window for the app's.
+    pub(super) fn is_worn(&self) -> bool {
+        self.worn.is_some()
+    }
 }
 
 impl SonariApp {

@@ -702,6 +702,8 @@ const SONARI_URL_PROGID: &str = "SonariURL";
 const SONARI_URL_ASSOCIATIONS: &[(&str, &str)] = &[
     ("http", SONARI_URL_PROGID),
     ("https", SONARI_URL_PROGID),
+    // Listed for whoever chooses it there: Windows' own button for the default browser leaves it be.
+    ("magnet", SONARI_URL_PROGID),
 ];
 
 const SONARI_FILE_ASSOCIATIONS: &[(&str, &str)] = &[
@@ -713,6 +715,7 @@ const SONARI_FILE_ASSOCIATIONS: &[(&str, &str)] = &[
     (".svg", SONARI_HTML_PROGID),
     (".webp", SONARI_HTML_PROGID),
     (".pdf", SONARI_HTML_PROGID),
+    (".torrent", SONARI_HTML_PROGID),
 ];
 
 /// Formats the shell open command used for Sonari URL/HTML handlers.
@@ -818,19 +821,21 @@ fn unregister_sonari_under(root: &str, exe: &Path) -> bool {
 pub(crate) const SONARI_ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MakoSonari";
 
 /// Has Windows' list of apps say `version` of the installed Sonari, when that is `exe`: one that
-/// updated itself is not the one its installer wrote there.
+/// updated itself is not the one its installer wrote there. Windows is told then, or it goes on
+/// showing the icon the version before had.
 pub fn refresh_sonari_entry(exe: &Path, version: &str) {
-    refresh_entry(SONARI_ENTRY, exe, version);
+    if refresh_entry(SONARI_ENTRY, exe, version) {
+        notify_shell_associations_changed();
+    }
 }
 
-fn refresh_entry(entry: &str, exe: &Path, version: &str) {
+/// Whether it said another version until now.
+fn refresh_entry(entry: &str, exe: &Path, version: &str) -> bool {
     let folder = hkcu_str(entry, Some("InstallLocation"));
     let here = folder.is_some_and(|folder| {
         exe.parent().is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(folder.trim_end_matches('\\')))
     });
-    if here && hkcu_str(entry, Some("DisplayVersion")).as_deref() != Some(version) {
-        let _ = set_hkcu_str(entry, Some("DisplayVersion"), version);
-    }
+    here && hkcu_str(entry, Some("DisplayVersion")).as_deref() != Some(version) && set_hkcu_str(entry, Some("DisplayVersion"), version).is_ok()
 }
 
 /// Deletes `subkey` of `HKCU` with what is below it. Only for keys Mako's own programs made.
@@ -977,14 +982,15 @@ mod tests {
         let test = TestRoot::new("entry");
         let entry = format!("{}Entry", test.0);
         let exe = Path::new(r"C:\Users\me\AppData\Local\Programs\Sonari\mako-sonari.exe");
-        refresh_entry(&entry, exe, "0.2.0");
+        assert!(!refresh_entry(&entry, exe, "0.2.0"));
         assert_eq!(hkcu_str(&entry, Some("DisplayVersion")), None, "never installed: nothing is made");
         set_hkcu_str(&entry, Some("InstallLocation"), r"C:\Users\me\AppData\Local\Programs\Sonari\").unwrap();
         set_hkcu_str(&entry, Some("DisplayVersion"), "0.1.0").unwrap();
-        refresh_entry(&entry, Path::new(r"D:\dist\mako-sonari.exe"), "0.3.0");
+        assert!(!refresh_entry(&entry, Path::new(r"D:\dist\mako-sonari.exe"), "0.3.0"));
         assert_eq!(hkcu_str(&entry, Some("DisplayVersion")).as_deref(), Some("0.1.0"), "that one is another");
-        refresh_entry(&entry, exe, "0.2.0");
+        assert!(refresh_entry(&entry, exe, "0.2.0"), "Windows is to look at its icon again");
         assert_eq!(hkcu_str(&entry, Some("DisplayVersion")).as_deref(), Some("0.2.0"));
+        assert!(!refresh_entry(&entry, exe, "0.2.0"), "and once is enough");
     }
 
     #[test]
@@ -1001,6 +1007,8 @@ mod tests {
         assert!(SONARI_URL_ASSOCIATIONS.iter().any(|(s, _)| *s == "http"));
         assert!(SONARI_URL_ASSOCIATIONS.iter().any(|(s, _)| *s == "https"));
         assert!(SONARI_FILE_ASSOCIATIONS.iter().any(|(e, _)| *e == ".html"));
+        assert!(SONARI_URL_ASSOCIATIONS.iter().any(|(s, _)| *s == "magnet"));
+        assert!(SONARI_FILE_ASSOCIATIONS.iter().any(|(e, _)| *e == ".torrent"));
         assert!(SONARI_DEFAULT_APPS_URI.contains(SONARI_APP_NAME));
     }
 

@@ -30,6 +30,8 @@ pub(super) enum Place {
     Pref,
     GroupName,
     Side,
+    /// A number of the print sheet.
+    Print,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +103,7 @@ impl SonariApp {
             Place::Pref => self.pref_field.as_mut().map(|(_, field)| field),
             Place::GroupName => self.groups.naming.as_mut().map(|(_, field)| field),
             Place::Side => self.responsive.field_mut(),
+            Place::Print => self.print.field_mut(),
         }
     }
 
@@ -117,6 +120,7 @@ impl SonariApp {
         match place {
             Place::Find => x - self.find_geom.as_ref().map_or(0.0, |geom| geom.layer.x),
             Place::Sheet => x - self.layout.page.x,
+            Place::Print => self.in_print(x),
             _ => x,
         }
     }
@@ -127,10 +131,6 @@ impl SonariApp {
         let within = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
         let clicks = self.hand.clicks(place, (x, y), double, Instant::now(), within, NEAR * self.scale);
         self.field_changed(place);
-        if place == Place::Address && clicks > 1 {
-            self.hand.let_go();
-            return self.select_address();
-        }
         let from = self.inside(place, x);
         let choosing = self.with_field(place, |field, text| field.press_at(text, from, clicks, extend)).flatten();
         self.hand.held = Some(Held { place, from, choosing, moved: false });
@@ -203,7 +203,7 @@ impl SonariApp {
     fn field_changed(&mut self, place: Place) {
         match place {
             Place::Address => self.mark_chrome(),
-            Place::Find | Place::Sheet => {
+            Place::Find | Place::Sheet | Place::Print => {
                 self.list_dirty = true;
                 self.mark_chrome();
             }

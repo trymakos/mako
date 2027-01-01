@@ -1,8 +1,8 @@
 //! What stands right after the marbles: the sidebar's button and, beside it, the arrow that opens
-//! the Tab Groups' menu. Two controls, as in Safari 26, where they were measured: with no group in
-//! front they share one capsule; the group in front has a capsule of its own, with its name; a
-//! private window says so there, and has no arrow. With the sidebar open both are icons on it, with
-//! no glass, and the arrow gives its place to "Add Tab Group".
+//! the Tab Groups' menu. Two controls, as in Safari: with no profile pill or group in front they
+//! share one capsule; the group in front has a capsule of its own, with its name; a private window
+//! says so there, and has no arrow. With the sidebar open the capsule is on it, as in macOS 27, and
+//! has "Add Tab Group" before the icon in place of the arrow.
 //!
 //! With several profiles that second capsule is always there, in the profile's colour: its symbol,
 //! and its name or that of the group in front ([`Face`]).
@@ -17,11 +17,12 @@ use super::glass::Weight;
 use super::layout::{Hit, Layout};
 use super::profile_face::Face;
 use super::scene::{Scene, View};
-use super::toolbar_marks::{Icon, ROOM};
+use super::toolbar_marks::{Icon, ROOM, centring};
 
-/// Sizes in DIPs. The capsule with both, the icon's part of it and the arrow's, which overlap.
-const BOTH_W: f32 = 67.0;
-const ICON_W: f32 = 40.0;
+/// Sizes in DIPs. The sidebar's disk is as tall as every toolbar capsule.
+const ICON_W: f32 = super::glass::ITEM;
+/// Without a profile pill, the sidebar and its arrow share one capsule.
+const BOTH_W: f32 = 63.0;
 const ARROW_W: f32 = 36.0;
 /// Between the icon's capsule and the group's.
 const APART: f32 = 8.0;
@@ -33,18 +34,17 @@ const NAMED_MOST: f32 = 200.0;
 /// for a name the symbol is alone.
 const SYMBOL_X: f32 = 20.0;
 const LABEL_X: f32 = 31.5;
+/// What the profile pill adds around its symbol and name: the public build's compact capsule,
+/// not the roomier 143-DIP "Personal" of the first Safari 27 capture. "Personal" now reads as
+/// one compact pill beside the sidebar's disk, like Safari's Apple News pill.
 const LABEL_ROOM: f32 = 59.0;
 /// How tall the symbol is.
 const SYMBOL: f32 = 14.0;
 /// A private window's word: where it starts in the capsule, and what is after it.
 const WORD_X: f32 = 40.0;
 const WORD_AFTER: f32 = 11.0;
-/// On the open sidebar: how far the two icons' middles are from its right edge, and the pill that
-/// lights under them.
-const OPEN_ICON: f32 = 21.5;
-const OPEN_ADD: f32 = 54.0;
-const OPEN_W: f32 = 33.0;
-const OPEN_PILL: (f32, f32) = (34.0, 23.0);
+/// On the open sidebar: what is left between the capsule and the sidebar's edge.
+const OPEN_EDGE: f32 = 10.0;
 
 /// What stands beside the sidebar's icon while the sidebar is closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,6 +58,8 @@ pub(super) enum Beside {
     Profile(f32),
     /// The word that says the window is private, this wide.
     Word(f32),
+    /// The picker was taken out of the toolbar, or stands elsewhere in it.
+    Nothing,
 }
 
 /// Where they are, in the window.
@@ -74,7 +76,9 @@ pub(super) struct StartButtons {
     pub arrow: Option<RectF>,
     /// "Add Tab Group", on the open sidebar.
     pub add: Option<RectF>,
-    /// How far open the sidebar is, 0 to 1: the glass and the arrow go as it opens.
+    /// It has that button there: a private window has no groups.
+    pub adds: bool,
+    /// How far open the sidebar is, 0 to 1: the arrow and the group's capsule go as it opens.
     pub open: f32,
 }
 
@@ -86,16 +90,21 @@ impl StartButtons {
         let to = |a: f32, b: f32| a + (b - a) * open;
         let snap = |x: f32, w: f32| RectF::new(x.round(), top, w.round().max(0.0), height);
         let shown = 1.0 - open;
-        let at = to(x, sidebar_w - (OPEN_ICON + OPEN_W * 0.5) * s);
-        let icon_w = to(ICON_W, OPEN_W) * s;
+        let adds = !matches!(beside, Beside::Word(_));
+        // The icon's part, and before it that of "Add Tab Group".
+        let opened = if adds { ICON_W * 2.0 } else { ICON_W } * s;
+        let at = to(x, sidebar_w - OPEN_EDGE * s - opened);
+        // Without a profile pill Safari keeps the sidebar and its chevron in one 63-DIP capsule;
+        // the hover lights only the cell under the pointer. (The user's own Safari 27.2 capture
+        // with a single profile shows this shared capsule, 65 px wide.)
         let whole = match beside {
             Beside::Arrow => BOTH_W * s,
             Beside::Word(word) if (WORD_X + WORD_AFTER) * s + word <= room => (WORD_X + WORD_AFTER) * s + word,
-            Beside::Word(_) | Beside::Named(_) | Beside::Profile(_) => ICON_W * s,
+            Beside::Word(_) | Beside::Named(_) | Beside::Profile(_) | Beside::Nothing => ICON_W * s,
         };
-        let button = snap(at, whole * shown + icon_w * open);
-        let icon = snap(at, icon_w);
-        let mut out = Self { button, icon, open, ..Self::default() };
+        let button = snap(at, whole * shown + opened * open);
+        let icon = snap(at + (opened - ICON_W * s) * open, ICON_W * s);
+        let mut out = Self { button, icon, adds, open, ..Self::default() };
         match beside {
             Beside::Arrow if open < 1.0 => {
                 let wide = (ARROW_W * s).round().min(button.width);
@@ -111,16 +120,43 @@ impl StartButtons {
             }
             _ => {}
         }
-        if open >= 1.0 && !matches!(beside, Beside::Word(_)) {
-            let wide = OPEN_W * s;
-            out.add = Some(snap(sidebar_w - OPEN_ADD * s - wide * 0.5, wide));
-        }
+        out.add = out.adding().filter(|_| open >= 1.0).map(|(cell, _)| cell);
         out
+    }
+
+    /// The toolbar without them.
+    pub(super) fn none(open: f32) -> Self {
+        Self { open, ..Self::default() }
+    }
+
+    /// How wide the groups' picker is where it stands by itself, and the least of it. It goes as the
+    /// sidebar opens, which has the groups in it.
+    pub(super) fn picker(beside: Beside, open: f32, s: f32) -> (f32, f32) {
+        let least = ARROW_W * s;
+        let wide = match beside {
+            Beside::Named(name) => (name + NAME_ROOM * s).min(NAMED_MOST * s).max(least),
+            Beside::Profile(name) => (name + LABEL_ROOM * s).min(NAMED_MOST * s).max(least),
+            Beside::Arrow | Beside::Word(_) | Beside::Nothing => least,
+        };
+        ((wide * (1.0 - open)).round(), (least * (1.0 - open)).round())
+    }
+
+    /// The picker is at `at`, away from the sidebar's button.
+    pub(super) fn apart(&mut self, at: Option<RectF>, beside: Beside) {
+        let at = at.filter(|_| self.open < 1.0);
+        self.symbol = at.is_some() && matches!(beside, Beside::Profile(_));
+        (self.group, self.arrow) = (at, at);
+    }
+
+    /// "Add Tab Group" as the sidebar opens: its part of the capsule, and how much of it is there.
+    fn adding(&self) -> Option<(RectF, f32)> {
+        let there = ((self.open - 0.6) / 0.4).clamp(0.0, 1.0);
+        (self.adds && there > 0.0).then_some((RectF { width: self.icon.width, ..self.button }, there))
     }
 
     /// Where the last of them ends.
     pub(super) fn right(&self) -> f32 {
-        self.group.unwrap_or(self.button).right()
+        self.group.unwrap_or(self.button).right().max(self.button.right())
     }
 
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -148,16 +184,11 @@ impl StartButtons {
     }
 
     /// The rounded rectangle a control lights up in, and gets its focus ring round.
-    pub(super) fn well(&self, hit: Hit, s: f32) -> Option<RectF> {
-        let pill = |cell: RectF| {
-            let (w, h) = ((OPEN_PILL.0 * s).round(), (OPEN_PILL.1 * s).round());
-            RectF::new((cell.center_x() - w * 0.5).round(), (cell.center_y() - h * 0.5).round(), w, h)
-        };
+    pub(super) fn well(&self, hit: Hit) -> Option<RectF> {
         match hit {
-            Hit::Sidebar if self.open > 0.0 => Some(pill(self.icon)),
-            Hit::Sidebar => Some(self.icon),
+            Hit::Sidebar => Some(self.icon).filter(|r| r.width > 0.0),
             Hit::TabGroups => self.arrow,
-            Hit::AddGroup => self.add.map(pill),
+            Hit::AddGroup => self.add,
             _ => None,
         }
     }
@@ -183,6 +214,10 @@ pub(super) struct StartView<'a> {
     pub face: Option<Face>,
     /// Whether the sidebar is dark, when the toolbar may not be as it is: open, the buttons are there.
     pub side_dark: Option<bool>,
+    /// The sidebar's own colour, when it is not the one every sidebar has.
+    pub side_tone: Option<u32>,
+    /// The page in front is a Start Page of one colour, with nothing of its own behind it.
+    pub flat: bool,
 }
 
 impl StartView<'_> {
@@ -202,6 +237,7 @@ impl Scene {
         let front = view.lights.state.focused;
         let dark = start.side_dark.filter(|_| at.open >= 0.5).unwrap_or(palette.dark);
         let ink = |weight: Weight, enabled: bool| super::glass::ink(dark, weight, enabled, front);
+        let (whole, sidebar) = (ink(Weight::Strong, true), ink(Weight::Strong, !start.disabled));
         let shown = left_of(at.open);
         let full = start.capsule(palette, front);
         if let Some((capsule, fill)) = at.group.zip(full).filter(|_| shown > 0.0) {
@@ -212,7 +248,7 @@ impl Scene {
             super::glass::full(canvas, capsule, super::profile_face::lighter(fill, lit), shown);
         }
         for hit in [Hit::Sidebar, Hit::TabGroups, Hit::AddGroup] {
-            let Some(well) = at.well(hit, s) else {
+            let Some(well) = at.well(hit).filter(|_| !view.toolbar.is_away(hit)) else {
                 continue;
             };
             if hit == Hit::Sidebar && start.disabled || hit == Hit::TabGroups && at.open > 0.0 {
@@ -227,13 +263,13 @@ impl Scene {
                 canvas.focus_ring(inset_rect(well, 3.0 * s), well.height * 0.5 - 3.0 * s, with_alpha(palette.blue, 0.85), s);
             }
         }
-        // In the capsule its room starts where the capsule does; on the sidebar it is as far from
-        // the middle of its place.
-        self.marks.draw(canvas, Icon::Sidebar, at.icon.center_x() - ICON_W * 0.5 * s, at.icon.y, ink(Weight::Soft, !start.disabled), s);
-        if let Some(add) = at.add {
-            super::group_marks::add_group(canvas, add.center_x(), add.center_y(), ink(Weight::Soft, true), s);
+        if at.icon.width > 0.0 {
+            self.marks.draw(canvas, Icon::Sidebar, at.icon.center_x() - ICON_W * 0.5 * s, at.icon.y, sidebar, s);
         }
-        if shown <= 0.0 {
+        if let Some((add, there)) = at.adding() {
+            super::group_marks::add_group(canvas, add.center_x(), add.center_y(), with_alpha(whole, there), s);
+        }
+        if shown <= 0.0 || view.toolbar.is_away(Hit::TabGroups) {
             return;
         }
         let size = (Typography::BODY * s).round();
@@ -254,7 +290,17 @@ impl Scene {
             self.text.draw_text_in_rect(&mut inside, start.name, RectF { width: word.width + 40.0 * s, ..word }, FontFace::Semibold, size, with_alpha(ink(Weight::Full, true), 0.55 * shown));
         }
         if let Some(arrow) = at.arrow.filter(|_| !at.symbol || name.is_some()) {
-            self.marks.draw(canvas, Icon::Chevron, arrow.right() - ROOM * s, arrow.y, with_alpha(over, shown), s);
+            // While the sidebar opens the arrow's own disk fades and narrows with it; keep its
+            // chevron centred in that disk instead of pinning it to a right edge that no longer
+            // has the full 36-DIP room. Groups with a name are wider and keep the right-aligned
+            // chevron Safari gives them.
+            let room = ROOM * s;
+            let x = if arrow.width < room - 0.5 {
+                arrow.center_x() - room * 0.5 + centring(s) * s
+            } else {
+                arrow.right() - room + centring(s) * s
+            };
+            self.marks.draw(canvas, Icon::Chevron, x, arrow.y, with_alpha(over, shown), s);
         }
     }
 }
@@ -268,23 +314,24 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_and_the_arrow_are_two_controls_in_one_capsule() {
+    fn the_icon_and_the_arrow_share_one_capsule_like_safari() {
         for s in [1.0, 1.25, 1.5, 2.0] {
             let b = at(Beside::Arrow, 0.0, s);
-            assert!((b.button.width - 67.0 * s).abs() <= 1.0 && b.group.is_none() && b.add.is_none());
+            assert!(b.group.is_none() && b.arrow.is_some());
+            let arrow = b.arrow.expect("the arrow's cell of the capsule");
+            assert!((b.button.width - 63.0 * s).abs() <= 1.0 && b.button.height == 36.0 * s);
+            assert!((arrow.width - 36.0 * s).abs() <= 1.0 && arrow.height == 36.0 * s);
+            assert!((arrow.right() - b.button.right()).abs() <= 0.6);
+            assert!(b.add.is_none());
             let y = b.button.center_y();
-            // The numbers of Safari: the icon's middle 19.75 in, the arrow's 48.25.
-            assert_eq!(b.hit(b.button.x + 19.75 * s, y), Some(Hit::Sidebar));
-            assert_eq!(b.hit(b.button.x + 48.25 * s, y), Some(Hit::TabGroups));
+            assert_eq!(b.hit(b.button.x + 18.0 * s, y), Some(Hit::Sidebar));
+            assert_eq!(b.hit(b.button.x + 33.0 * s, y), Some(Hit::TabGroups));
             assert_eq!(b.hit(b.button.x + 1.0, y), Some(Hit::Sidebar));
             assert_eq!(b.hit(b.button.right() - 1.0, y), Some(Hit::TabGroups));
-            assert_eq!(b.hit(b.button.right() + 1.0, y), None);
-            // Nowhere between them is nobody's, and only one side changes hands.
-            let hits: Vec<_> = (0..(67.0 * s) as i32).map(|n| b.hit(b.button.x + n as f32 + 0.5, y).unwrap()).collect();
-            assert_eq!(hits.windows(2).filter(|p| p[0] != p[1]).count(), 1);
-            // Each lights in a place of its own.
-            let (icon, arrow) = (b.well(Hit::Sidebar, s).unwrap(), b.well(Hit::TabGroups, s).unwrap());
-            assert!(((icon.right() - arrow.x) - 9.0 * s).abs() <= 1.5, "they overlap by 9");
+            assert_eq!(b.hit(arrow.right() + 1.0, y), None);
+            let (icon, arrow) = (b.well(Hit::Sidebar).unwrap(), b.well(Hit::TabGroups).unwrap());
+            assert!((icon.width - 36.0 * s).abs() <= 1.0 && (arrow.width - 36.0 * s).abs() <= 1.0);
+            assert!((icon.right() - arrow.x - 9.0 * s).abs() <= 1.0, "the two hover cells overlap by the arrow's tail");
         }
     }
 
@@ -292,7 +339,7 @@ mod tests {
     fn a_group_in_front_has_its_name_in_a_capsule_of_its_own() {
         let b = at(Beside::Named(54.0), 0.0, 1.0);
         let group = b.group.unwrap();
-        assert_eq!((b.button.width, group.width), (40.0, 96.0));
+        assert_eq!((b.button.width, group.width), (36.0, 96.0));
         assert_eq!(group.x - b.button.right(), 8.0);
         assert_eq!(b.right(), group.right());
         assert_eq!(b.hit(group.x + 2.0, group.center_y()), Some(Hit::TabGroups), "all of it opens the menu");
@@ -311,7 +358,9 @@ mod tests {
         assert_eq!(b.button.width, 98.0);
         assert!(b.arrow.is_none() && b.group.is_none());
         assert_eq!(b.hit(b.button.right() - 2.0, b.button.center_y()), Some(Hit::Sidebar));
-        assert!(at(Beside::Word(47.0), 1.0, 1.0).add.is_none(), "no Add Tab Group either");
+        let open = at(Beside::Word(47.0), 1.0, 1.0);
+        assert!(open.add.is_none(), "no Add Tab Group either");
+        assert_eq!((open.button.x, open.button.right()), (218.0, 254.0), "a disk with the icon alone");
     }
 
     #[test]
@@ -319,10 +368,12 @@ mod tests {
         for beside in [Beside::Arrow, Beside::Named(80.0), Beside::Profile(56.0)] {
             let b = at(beside, 1.0, 1.0);
             assert!(b.arrow.is_none() && b.group.is_none());
-            assert!((b.icon.center_x() - (264.0 - 21.5)).abs() <= 0.5);
+            // As in Safari 27: one capsule 10 from the sidebar's edge, in two equal parts.
+            assert_eq!((b.button.width, b.button.height, b.button.right()), (72.0, 36.0, 254.0));
+            assert_eq!((b.icon.x, b.icon.right()), (218.0, 254.0));
             let add = b.add.unwrap();
-            assert!((add.center_x() - (264.0 - 54.0)).abs() <= 0.5);
-            assert!(add.right() <= b.icon.x + 1.0 && b.right() < 264.0);
+            assert_eq!((add.x, add.right()), (182.0, 218.0));
+            assert_eq!((b.well(Hit::Sidebar), b.well(Hit::AddGroup)), (Some(b.icon), Some(add)));
             assert_eq!(b.hit(add.center_x(), add.center_y()), Some(Hit::AddGroup));
             assert_eq!(b.hit(b.icon.center_x(), add.center_y()), Some(Hit::Sidebar));
         }
@@ -331,7 +382,7 @@ mod tests {
     #[test]
     fn a_profile_has_its_symbol_and_its_name_in_one_capsule() {
         for s in [1.0, 1.25, 1.5, 2.0] {
-            // The numbers of Safari: "Trabalho" is 54 wide there and its capsule 113.
+            // "Trabalho" is 54 wide in Mako iPanema; the compact profile pill adds 59, so 113.
             let b = at(Beside::Profile(54.0 * s), 0.0, s);
             let capsule = b.group.unwrap();
             assert!((capsule.width - 113.0 * s).abs() <= 1.0 && (capsule.x - b.button.right() - 8.0 * s).abs() <= 1.0);

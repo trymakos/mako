@@ -156,7 +156,7 @@ impl Scene {
             // The tab in front: a raised face, as Safari's tab in front.
             let face = match view.tint {
                 Some(tint) if !view.private => mix(tint, 0xFF_FFFFFF, if dark { 0.16 } else { 0.55 }),
-                _ if view.private || dark => super::night::dusk(0xFF_3A3A3E),
+                _ if view.private || dark => super::night::dusk(super::material::CONTROL),
                 _ => 0xFF_FFFFFF,
             };
             canvas.draw_rounded_shadow(r, radius, 3.0 * s, 0.5 * s, 0x26_000000);
@@ -186,7 +186,7 @@ impl Scene {
             let right = r.right() - at_end;
             let end = right - if badge { badge_w + 8.0 * s } else { 0.0 };
             let text_x = icon_x + icon_side * 0.5 + 9.0 * s;
-            let label = tab.label(view.strings.new_tab);
+            let label = tab.label(view.strings.page_start);
             self.text.draw_text_in_rect(canvas, &label, RectF::new(text_x, r.y, (end - text_x).max(4.0), r.height), FontFace::Semibold, size, palette.primary);
             if badge {
                 let chip_h = (20.0 * s).round();
@@ -279,7 +279,7 @@ pub(super) fn kept_glass(
         {
             let mut c = Canvas::new(&mut pixels, w, h);
             let at = RectF::new(glass.x - area.x, glass.y - area.y, glass.width, glass.height);
-            super::glass::draw(&mut c, at, at.height * 0.5, profile, dark, scale);
+            super::glass::draw_over(&mut c, at, super::glass::squircle_radius(at), profile, dark, scale, colour, super::material::CapsuleKind::Glass);
         }
         *slot = Some(IslandGlass { key, area, pixels });
     }
@@ -428,7 +428,7 @@ impl Scene {
         pixels.fill(0);
         let mut canvas = Canvas::new(pixels, w, h);
         let shift = |r: RectF| RectF::new(r.x - geom.canvas.x, r.y - geom.canvas.y, r.width, r.height);
-        let (_, _, pill_radius) = super::menu_look::radii(s);
+        let (_, _, pill_radius) = super::menu_look::popover_radii(s);
         let body = (Typography::BODY * s).round();
         let small = (Typography::FOOTNOTE * s).round();
         let line = (18.0 * s).round();
@@ -443,7 +443,7 @@ impl Scene {
                 canvas.blit_bitmap(image, fit, 1.0);
             }
             let text = shift(geom.text);
-            let title = tab.label(strings.new_tab);
+            let title = tab.label(strings.page_start);
             self.text.draw_text_in_rect(&mut canvas, &title, RectF::new(text.x, text.y, text.width, line), FontFace::Semibold, body, palette.primary);
             let address = RectF::new(text.x, text.y + line, text.width, line);
             self.address_and_weight(&mut canvas, &host(tab), weights.first(), address, small, palette.secondary, s);
@@ -472,7 +472,7 @@ impl Scene {
             }
             let x = thumb.right() + 10.0 * s;
             let room = (row.right() - x - 8.0 * s).max(4.0);
-            let title = tab.label(strings.new_tab);
+            let title = tab.label(strings.page_start);
             self.text.draw_text_in_rect(&mut canvas, &title, RectF::new(x, row.center_y() - line, room, line), FontFace::Semibold, body, palette.primary);
             let second = if asleep.contains(&tab.id) { strings.tab_asleep.to_string() } else { host(tab) };
             // Not blue: on glass that is lost over a colour.
@@ -539,7 +539,7 @@ mod tests {
         let weights = [Some("312 MB".to_string()), Some("1,2 GB".to_string()), None];
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         for (look, dark) in [("dark", true), ("light", false)] {
-            let palette = super::super::glass_layer::inks(Palette::from_appearance(&shell_core::Appearance::default(), dark));
+            let palette = super::super::glass_layer::inks(super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark)));
             for (kind, ids, hover) in [("one", vec![a], None), ("stack", vec![a, b, c], Some(1))] {
                 let s = 2.0;
                 let geom = card_geometry(RectF::new(300.0 * s, 10.0, 24.0 * s, 24.0 * s), 40.0, 1000.0 * s, s, ids.len(), ids.len() == 1);
@@ -547,7 +547,7 @@ mod tests {
                 let mut px = vec![0u32; w * h];
                 let list: Vec<&Tab> = ids.iter().map(|id| tabs.get(*id).unwrap()).collect();
                 scene.draw_card(&mut px, &geom, &list, &previews, &icons, &asleep, &weights, hover, t, &palette, dark, s);
-                let glass = super::super::glass::panel_glass(geom.panel, geom.canvas, super::super::menu_look::radii(s).0);
+                let glass = super::super::glass::panel_glass(geom.panel, geom.canvas, super::super::menu_look::popover_radii(s).0);
                 let rgb = super::super::glass_layer::picture(&px, (w, h), glass, dark, s);
                 std::fs::write(dir.join(format!("sonari-card-{kind}-{look}.png")), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
             }

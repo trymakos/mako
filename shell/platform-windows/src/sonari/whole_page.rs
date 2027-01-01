@@ -58,7 +58,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn ending(self) -> &'static str {
+    pub(super) fn ending(self) -> &'static str {
         match self {
             Self::Image => "png",
             Self::Pdf => "pdf",
@@ -363,7 +363,7 @@ fn is_copied_as_picture(bytes: &[u8]) -> bool {
 
 /// What the file of the page `title` at `url` is called: Windows keeps some signs for itself, and some
 /// names.
-fn file_name(title: &str, url: &str, app: &str, kind: Kind) -> String {
+pub(super) fn file_name(title: &str, url: &str, app: &str, kind: Kind) -> String {
     let fine = |c: char| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { ' ' } else { c };
     let clean = |words: &str| {
         let words: String = words.chars().map(fine).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -595,7 +595,7 @@ impl SonariApp {
     }
 
     /// A file Sonari made of the page at `url` is in, as one that was downloaded.
-    fn file_made(&mut self, window: &MakoAppWindow, url: &str, path: &Path, size: u64) {
+    pub(super) fn file_made(&mut self, window: &MakoAppWindow, url: &str, path: &Path, size: u64) {
         let (now, kept) = (now_secs(), self.settings().downloads_kept);
         let id = self.library.downloads.start(url, &path.to_string_lossy(), Some(size), now);
         self.library.downloads.finish(id, DownloadState::Completed, now, kept);

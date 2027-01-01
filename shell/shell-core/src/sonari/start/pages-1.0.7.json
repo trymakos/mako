@@ -1,0 +1,86 @@
+{"current":2,"pages":[
+ {"name":"Navegar","grid":"fine","margin":24,"look":{},"widgets":[
+  {"grows":false,"id":1,"kind":"search","locked":false,"look":{},"place":{"h":46,"w":600,"x":-300,"y":30},"title":true},
+  {"grows":false,"id":2,"kind":"favorites","locked":false,"look":{},"place":{"h":168,"w":524,"x":-532,"y":92},"title":true},
+  {"folder":4,"grows":false,"id":3,"kind":"folder","locked":false,"look":{},"place":{"h":168,"w":524,"x":8,"y":92},"title":true},
+  {"grows":false,"id":4,"kind":"frequent","locked":false,"look":{},"place":{"h":266,"w":704,"x":-532,"y":276},"title":true},
+  {"grows":false,"id":5,"kind":"shortcut","locked":false,"look":{},"name":"Dois","place":{"h":98,"w":98,"x":188,"y":276},"title":true,"url":"https://exemplo.example/"},
+  {"grows":false,"id":6,"kind":"shortcut","locked":false,"look":{},"name":"","place":{"h":164,"w":164,"x":302,"y":276},"title":true,"url":"https://exemplo.example/"},
+  {"grows":false,"id":7,"kind":"closed","locked":false,"look":{},"place":{"h":164,"w":344,"x":-532,"y":558},"title":true},
+  {"grows":false,"id":8,"kind":"reading","locked":false,"look":{},"place":{"h":164,"w":344,"x":-172,"y":558},"title":true},
+  {"grows":false,"id":9,"kind":"tabs","locked":false,"look":{},"place":{"h":164,"w":344,"x":188,"y":558},"title":true},
+  {"grows":false,"id":10,"kind":"downloads","locked":false,"look":{},"place":{"h":164,"w":344,"x":-532,"y":738},"title":true},
+  {"grows":false,"id":11,"kind":"monitor","locked":false,"look":{},"place":{"h":80,"w":704,"x":-172,"y":738},"title":true}
+ ]},
+ {"name":"Tempo","grid":"fine","margin":24,"look":{},"widgets":[
+  {"face":"digital","grows":false,"id":12,"kind":"clock","locked":false,"look":{},"place":{"h":164,"w":344,"x":-532,"y":30},"seconds":false,"title":true},
+  {"face":"hands","grows":false,"id":13,"kind":"clock","locked":false,"look":{},"place":{"h":164,"w":164,"x":-172,"y":30},"seconds":false,"title":true},
+  {"grows":false,"id":14,"kind":"date","locked":false,"look":{},"place":{"h":164,"w":164,"x":8,"y":30},"title":true},
+  {"grows":false,"id":15,"kind":"calendar","locked":false,"look":{},"place":{"h":344,"w":344,"x":188,"y":30},"title":true},
+  {"cities":["London","Tokyo","New York"],"grows":false,"id":16,"kind":"world","locked":false,"look":{},"place":{"h":164,"w":344,"x":-532,"y":210},"title":true},
+  {"day":{"day":14,"month":3,"year":2027},"grows":false,"id":17,"kind":"countdown","locked":false,"look":{},"name":"Viagem de férias","place":{"h":164,"w":164,"x":-172,"y":210},"title":true},
+  {"ends":null,"grows":false,"id":18,"kind":"timer","left":754000,"locked":false,"look":{},"place":{"h":164,"w":164,"x":8,"y":210},"seconds":1500,"title":true},
+  {"gathered":83450,"grows":false,"id":19,"kind":"stopwatch","locked":false,"look":{},"place":{"h":164,"w":164,"x":-532,"y":390},"since":null,"title":true},
+  {"city":"","fahrenheit":false,"grows":false,"id":20,"kind":"weather","latitude":0,"locked":false,"longitude":0,"look":{},"place":{"h":164,"w":344,"x":-352,"y":390},"title":true},
+  {"grows":false,"id":21,"kind":"note","locked":false,"look":{},"place":{"h":164,"w":164,"x":8,"y":390},"text":"Comprar pão 🍞\ne leite","title":true},
+  {"grows":false,"id":22,"items":[{"done":true,"text":"Ligar pro médico"},{"done":false,"text":"Pagar a conta de luz"},{"done":false,"text":"Estudar"}],"kind":"todos","locked":false,"look":{},"place":{"h":164,"w":344,"x":188,"y":390},"title":true},
+  {"grows":false,"id":23,"kind":"photo","locked":false,"look":{},"path":"C:\\Fotos\\farol.png","place":{"h":164,"w":344,"x":-532,"y":570},"title":true},
+  {"every":60,"folder":"","grows":false,"id":24,"kind":"slides","locked":false,"look":{},"place":{"h":164,"w":344,"x":-172,"y":570},"title":true},
+  {"grows":false,"id":25,"kind":"computer","locked":false,"look":{},"place":{"h":164,"w":344,"x":188,"y":570},"title":true},
+  {"grows":false,"id":26,"kind":"note","locked":false,"look":{},"place":{"h":164,"w":344,"x":-532,"y":750},"text":"Uma nota bem mais comprida, que tem várias linhas.\nSegunda linha.\nTerceira linha, com \"aspas\" e \\ barra.\nQuarta.\nQuinta.\nSexta.\nSétima.","title":true},
+  {"grows":false,"id":27,"items":[{"done":false,"text":"Tarefa número 1"},{"done":false,"text":"Tarefa número 2"},{"done":true,"text":"Tarefa número 3"},{"done":false,"text":"Tarefa número 4"},{"done":false,"text":"Tarefa número 5"},{"done":true,"text":"Tarefa número 6"},{"done":false,"text":"Tarefa número 7"},{"done":false,"text":"Tarefa número 8"},{"done":true,"text":"Tarefa número 9"},{"done":false,"text":"Tarefa número 10"},{"done":false,"text":"Tarefa número 11"},{"done":true,"text":"Tarefa número 12"},{"done":false,"text":"Tarefa número 13"},{"done":false,"text":"Tarefa número 14"}],"kind":"todos","locked":false,"look":{},"place":{"h":164,"w":344,"x":-172,"y":750},"title":true}
+ ]},
+ {"name":"Cores","grid":"wide","margin":48,"look":{"depth":150,"corner":28},"background":{"from":"colors","top":1784412,"bottom":6036282},"blur":20,"dim":15,"widgets":[
+  {"grows":false,"id":28,"kind":"search","locked":false,"look":{"material":"solid"},"place":{"h":46,"w":524,"x":-262,"y":30},"title":true},
+  {"face":"digital","grows":false,"id":29,"kind":"clock","locked":false,"look":{"corner":60,"depth":300,"material":"glass"},"place":{"h":164,"w":164,"x":-532,"y":92},"seconds":true,"title":true},
+  {"grows":false,"id":30,"kind":"date","locked":false,"look":{"corner":0,"depth":0,"material":"clear"},"place":{"h":164,"w":164,"x":-352,"y":92},"title":true},
+  {"grows":false,"id":31,"kind":"note","locked":false,"look":{"material":"tinted","tint":16729402},"place":{"h":164,"w":164,"x":-172,"y":92},"text":"Vermelho","title":true},
+  {"grows":false,"id":32,"kind":"note","locked":false,"look":{"accent":16777215,"material":"solid","tint":3199320},"place":{"h":164,"w":164,"x":8,"y":92},"text":"Verde cheio","title":true},
+  {"grows":false,"id":33,"items":[{"done":true,"text":"Sem painel"},{"done":false,"text":"Laranja"}],"kind":"todos","locked":false,"look":{"accent":16752394,"material":"bare"},"place":{"h":164,"w":344,"x":188,"y":92},"title":true},
+  {"grows":true,"id":34,"kind":"favorites","locked":false,"look":{"material":"tinted"},"place":{"h":168,"w":796,"x":-532,"y":272},"title":true},
+  {"grows":false,"id":35,"kind":"closed","locked":false,"look":{},"place":{"h":202,"w":390,"x":-532,"y":460},"title":false},
+  {"grows":false,"id":36,"kind":"calendar","locked":true,"look":{},"place":{"h":164,"w":164,"x":-126,"y":460},"title":true},
+  {"grows":false,"id":38,"kind":"note","locked":false,"look":{},"place":{"h":90,"w":120,"x":54,"y":460},"text":"Menor","title":true},
+  {"grows":false,"id":39,"kind":"frequent","locked":false,"look":{},"place":{"h":128,"w":128,"x":-532,"y":678},"title":true},
+  {"grows":false,"id":40,"kind":"reading","locked":false,"look":{},"place":{"h":100,"w":160,"x":-388,"y":678},"title":false},
+  {"grows":false,"id":41,"kind":"computer","locked":false,"look":{"accent":16766474,"material":"glass","tint":689407},"place":{"h":240,"w":500,"x":-212,"y":678},"title":true}
+ ]},
+ {"name":"Classic","grid":"fine","margin":24,"look":{},"widgets":[
+  {"grows":false,"id":42,"kind":"search","locked":false,"look":{},"place":{"h":46,"w":600,"x":-300,"y":56},"title":true},
+  {"grows":false,"id":43,"kind":"monitor","locked":false,"look":{},"place":{"h":80,"w":796,"x":-398,"y":128},"title":true},
+  {"grows":true,"id":44,"kind":"favorites","locked":false,"look":{},"place":{"h":168,"w":796,"x":-398,"y":230},"title":true},
+  {"grows":true,"id":45,"kind":"frequent","locked":false,"look":{},"place":{"h":266,"w":796,"x":-398,"y":414},"title":true},
+  {"grows":true,"id":46,"kind":"closed","locked":false,"look":{},"place":{"h":200,"w":796,"x":-398,"y":696},"title":true}
+ ]},
+ {"name":"Minimal","grid":"fine","margin":24,"look":{},"widgets":[
+  {"face":"digital","grows":false,"id":47,"kind":"clock","locked":false,"look":{"material":"bare"},"place":{"h":150,"w":524,"x":-262,"y":150},"seconds":false,"title":false},
+  {"grows":false,"id":48,"kind":"search","locked":false,"look":{},"place":{"h":50,"w":600,"x":-300,"y":324},"title":true},
+  {"grows":false,"id":49,"kind":"favorites","locked":false,"look":{"material":"bare"},"place":{"h":168,"w":600,"x":-300,"y":398},"title":false}
+ ]},
+ {"name":"Focus","grid":"fine","margin":24,"look":{},"widgets":[
+  {"grows":false,"id":50,"kind":"search","locked":false,"look":{},"place":{"h":46,"w":524,"x":-262,"y":56},"title":true},
+  {"ends":null,"grows":false,"id":51,"kind":"timer","left":null,"locked":false,"look":{},"place":{"h":254,"w":254,"x":-262,"y":126},"seconds":300,"title":true},
+  {"grows":false,"id":52,"items":[],"kind":"todos","locked":false,"look":{},"place":{"h":344,"w":254,"x":8,"y":126},"title":true},
+  {"grows":false,"id":53,"kind":"note","locked":false,"look":{},"place":{"h":254,"w":254,"x":-262,"y":396},"text":"","title":true},
+  {"grows":false,"id":54,"kind":"date","locked":false,"look":{},"place":{"h":164,"w":254,"x":8,"y":486},"title":true}
+ ]},
+ {"name":"Dashboard","grid":"fine","margin":24,"look":{},"widgets":[
+  {"grows":false,"id":55,"kind":"search","locked":false,"look":{},"place":{"h":46,"w":600,"x":-300,"y":40},"title":true},
+  {"face":"hands","grows":false,"id":56,"kind":"clock","locked":false,"look":{},"place":{"h":164,"w":164,"x":-524,"y":110},"seconds":false,"title":true},
+  {"grows":false,"id":57,"kind":"date","locked":false,"look":{},"place":{"h":164,"w":164,"x":-524,"y":290},"title":true},
+  {"grows":false,"id":58,"kind":"calendar","locked":false,"look":{},"place":{"h":344,"w":344,"x":-344,"y":110},"title":true},
+  {"grows":false,"id":59,"kind":"favorites","locked":false,"look":{},"place":{"h":168,"w":508,"x":16,"y":110},"title":true},
+  {"grows":false,"id":60,"items":[],"kind":"todos","locked":false,"look":{},"place":{"h":160,"w":246,"x":16,"y":294},"title":true},
+  {"grows":false,"id":61,"kind":"media","locked":false,"look":{},"place":{"h":160,"w":246,"x":278,"y":294},"title":true},
+  {"grows":false,"id":62,"kind":"frequent","locked":false,"look":{},"place":{"h":266,"w":688,"x":-524,"y":470},"title":true},
+  {"grows":false,"id":63,"kind":"computer","locked":false,"look":{},"place":{"h":125,"w":344,"x":180,"y":470},"title":true},
+  {"grows":false,"id":64,"kind":"note","locked":false,"look":{},"place":{"h":125,"w":344,"x":180,"y":611},"text":"","title":true}
+ ]},
+ {"name":"Reader","grid":"fine","margin":24,"look":{},"widgets":[
+  {"grows":false,"id":65,"kind":"search","locked":false,"look":{},"place":{"h":46,"w":600,"x":-300,"y":56},"title":true},
+  {"grows":false,"id":66,"kind":"reading","locked":false,"look":{},"place":{"h":420,"w":390,"x":-398,"y":126},"title":true},
+  {"grows":false,"id":67,"kind":"closed","locked":false,"look":{},"place":{"h":202,"w":390,"x":8,"y":126},"title":true},
+  {"grows":false,"id":68,"kind":"tabs","locked":false,"look":{},"place":{"h":202,"w":390,"x":8,"y":344},"title":true},
+  {"grows":true,"id":69,"kind":"favorites","locked":false,"look":{},"place":{"h":168,"w":796,"x":-398,"y":562},"title":true}
+ ]}
+]}

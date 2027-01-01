@@ -301,7 +301,7 @@ impl SonariApp {
 
     /// Draws the bar in Find on Page's layer, under that one's own. False when there is none.
     pub(super) fn show_listening(&mut self) -> bool {
-        let covered = self.privacy.report_open() || self.welcome.open();
+        let covered = self.privacy.report_open() || self.welcome.open() || self.bar_edit.open() || self.print.open();
         let front = self.page_in_front();
         let there = self.listening.as_ref().filter(|on| !covered && Some(on.tab) == front && on.speaker.is_some());
         let Some((held, hover)) = there.map(|on| (on.now.state == State::Held, on.hover)) else {

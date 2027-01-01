@@ -289,8 +289,11 @@ impl Web {
                 &mut token,
             )?;
             let tell = line.teller();
+            let touch = line.touch.clone();
             controller.add_GotFocus(
                 &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                    // What is typed in it is no press in the page it is of.
+                    touch.has_keyboard();
                     tell(Note::InspectorFocused { id });
                     Ok(())
                 })),
@@ -321,7 +324,7 @@ impl Web {
                 let tell = line.teller();
                 composition.add_CursorChanged(
                     &CursorChangedEventHandler::create(Box::new(move |_, _| {
-                        tell(Note::Cursor);
+                        tell(Note::CursorChanged { id: page_of(id) });
                         Ok(())
                     })),
                     &mut token,

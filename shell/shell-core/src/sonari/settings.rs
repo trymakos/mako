@@ -9,11 +9,21 @@ use super::update::Version;
 
 use super::inspector::InspectorPlace;
 use super::responsive::Viewport;
+use super::toolbar::{Asked, BarItem, Kind, Toolbar};
 use super::reader::{Listen, ReaderSettings};
 use super::translate::TranslateSettings;
 use super::web_apps::CallKeys;
 use super::{BLANK_URL, START_URL, encode_query};
 use crate::i18n::{Language, LanguagePreference};
+
+/// The dark glass's opacity runs from clear to frosted; 0.5 is the measured Safari dark material.
+pub const GLASS_OPACITY_MIN: f32 = 0.0;
+pub const GLASS_OPACITY_MAX: f32 = 1.0;
+pub const GLASS_OPACITY_DEFAULT: f32 = 0.5;
+/// The dark glass's lines and border, in DIPs; 1.0 is the measured one.
+pub const GLASS_BORDER_MIN: f32 = 0.25;
+pub const GLASS_BORDER_MAX: f32 = 3.0;
+pub const GLASS_BORDER_DEFAULT: f32 = 1.0;
 
 /// How a window opens when Sonari starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,13 +103,13 @@ impl CustomEngine {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StartBackground {
     /// The desktop's own wallpaper.
-    #[default]
     Wallpaper,
     /// NASA's Astronomy Picture of the Day, a new one each day.
     Space,
     /// A picture of the user's own.
     Picture,
-    /// No picture.
+    /// No picture: the page's own colour, as in Safari until one is asked for.
+    #[default]
     Plain,
 }
 
@@ -449,11 +459,12 @@ impl SearchEngine {
     }
 
     /// Where the engine suggests searches as they are typed (a JSON array, OpenSearch style).
-    pub fn suggest_url(self, words: &str) -> String {
+    pub fn suggest_url(self, words: &str, language: &str) -> String {
         let q = encode_query(words.trim());
         match self {
             Self::Google => {
-                format!("https://suggestqueries.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q={q}")
+                // The answer it gives Safari says what a search is about, and has a picture of it.
+                format!("https://suggestqueries.google.com/complete/search?client=safari&ie=utf-8&oe=utf-8&hl={language}&q={q}")
             }
             Self::Bing => format!("https://api.bing.com/osjson.aspx?query={q}"),
             Self::DuckDuckGo => format!("https://duckduckgo.com/ac/?type=list&q={q}"),
@@ -703,6 +714,9 @@ impl SiteSettings {
     }
 }
 
+/// The least and the most the sidebar is dragged to, in DIPs, as in Safari. It starts at the least.
+pub const SIDEBAR_WIDTHS: (u16, u16) = (240, 500);
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SonariSettings {
@@ -716,6 +730,8 @@ pub struct SonariSettings {
     pub download_folder: String,
     pub downloads_kept: DownloadsKept,
     pub open_safe_downloads: bool,
+    /// Sonari opens with Windows, from the current user's startup `Run` key. Off by default.
+    pub start_with_windows: bool,
     // Tabs
     pub tab_layout: TabLayout,
     /// A Sonari of a few hours, in which Drops was the default, moved this file to it once.
@@ -735,6 +751,7 @@ pub struct SonariSettings {
     // AutoFill
     pub autofill_forms: bool,
     pub save_passwords: bool,
+    pub mako_passwords: bool,
     // Search
     pub search_engine: SearchEngine,
     /// The engines the user added, and the one searched with instead of `search_engine`.
@@ -742,6 +759,8 @@ pub struct SonariSettings {
     pub custom_engine: Option<usize>,
     pub engine_suggestions: bool,
     pub sonari_suggestions: bool,
+    /// Among them, the pages that were visited and the searches that were made.
+    pub history_suggestions: bool,
     pub show_favorites_in_search: bool,
     // Security
     pub fraud_warning: bool,
@@ -762,6 +781,10 @@ pub struct SonariSettings {
     pub theme: ThemeChoice,
     /// The dark look is nearly black, whichever way it came to be dark.
     pub deeper_dark: bool,
+/// How frosted the dark glass is, from clear at 0 to frosted at 1.
+    pub glass_opacity: f32,
+/// How thick the light and dark lines of the dark glass are, in DIPs.
+    pub glass_border: f32,
     pub window_buttons: WindowButtons,
     pub show_home_button: bool,
     // Performance
@@ -771,6 +794,16 @@ pub struct SonariSettings {
     pub downloads_show_done: bool,
     /// Large files come over several connections, from the sites that allow it.
     pub downloads_in_parts: bool,
+    // Torrents
+    /// Their sheet is shown before they come. What a site opens is always asked about.
+    pub torrents_ask: bool,
+    /// Those that are whole are shared for as long as Sonari is open.
+    pub torrents_share: bool,
+    /// How fast they may come and be sent, in KB a second; 0 for as fast as it goes.
+    pub torrents_down: u32,
+    pub torrents_up: u32,
+    /// It was said, once, what others see and get of whoever downloads one.
+    pub torrents_told: bool,
     pub captures: Captures,
     /// How pages are read out loud.
     pub listen: Listen,
@@ -820,12 +853,33 @@ pub struct SonariSettings {
     pub favorites_bar: bool,
     /// The toolbar has a button with the Favorites under it.
     pub favorites_button: bool,
+    /// The toolbar was tidied once: the old default Favorites button left it, and finished
+    /// downloads no longer keep a button there. A choice made after that is kept.
+    pub toolbar_tidied: bool,
     /// The Privacy Report's shield shows before the address field.
     pub privacy_button: bool,
     /// Which extensions have their button in the toolbar, and in what order.
     pub extension_bar: super::extension_bar::ExtensionBar,
+    /// The buttons of Safari's that were put in the toolbar.
+    pub bar_buttons: super::bar_buttons::BarButtons,
+    /// Whether the number of trackers kept off a page stands beside the shield. Until it is said, in
+    /// private windows only: what Safari does with its protection as it comes.
+    pub tracker_count: Option<bool>,
+    /// The toolbars that were customized; the others come from the four above and Home's switch.
+    pub toolbars: super::toolbar::Toolbars,
+    /// What a page was printed with.
+    pub printing: super::printing::Printing,
     pub status_bar: bool,
     pub sidebar: bool,
+    /// How wide it is, in DIPs, as it was dragged.
+    pub sidebar_width: u16,
+    /// Its two headings, closed over what is under them.
+    pub sidebar_groups_closed: bool,
+    pub sidebar_saved_closed: bool,
+    /// Its Favorites in lines of one height, the folders opening in place (else a page per folder).
+    pub sidebar_compact: bool,
+    /// There, the folders before the pages, whatever their order is.
+    pub sidebar_folders_first: bool,
     // Start Page
     pub start_background: StartBackground,
     /// The picture of the user's own, when that is the background.
@@ -834,9 +888,15 @@ pub struct SonariSettings {
     pub start_soft: bool,
     /// The Start Page shows what Sonari takes of the computer.
     pub start_monitor: bool,
+    /// Its sections, where there are no widgets.
+    pub start_sections: super::start::sections::StartSections,
     /// Its pages of widgets, once the user has moved something there.
     #[serde(deserialize_with = "super::start::read_pages")]
     pub start_pages: super::start::StartPages,
+    /// The page Sonari laid out by itself gave way to Safari's, with nothing behind it: false in a
+    /// file from before.
+    #[serde(default)]
+    pub start_tidied: bool,
     // Accessibility
     /// Sonari moves as little as it can, whatever Windows and Mako say.
     pub reduce_motion: bool,
@@ -932,6 +992,25 @@ impl SonariSettings {
         *self = Self { language: self.language, start_pages, profiles, translate, news_told, install_offered, ..Self::default() };
     }
 
+    /// The Start Page as it came: Safari's sections, no picture behind them, and nothing of the
+    /// user's.
+    pub fn reset_start(&mut self) {
+        let new = Self::default();
+        self.start_background = new.start_background;
+        self.start_picture = new.start_picture;
+        self.start_soft = new.start_soft;
+        self.start_monitor = new.start_monitor;
+        self.start_sections = new.start_sections;
+        self.start_pages = new.start_pages;
+    }
+
+    /// Whether the Start Page is as it came.
+    pub fn start_is_new(&self) -> bool {
+        let mut new = self.clone();
+        new.reset_start();
+        new == *self
+    }
+
     /// The language Sonari speaks, where Mako speaks `mako` and Windows is in `windows`.
     pub fn spoken(&self, mako: LanguagePreference, windows: Language) -> Language {
         self.language.unwrap_or(mako).resolve(windows)
@@ -1022,6 +1101,7 @@ impl Default for SonariSettings {
             download_folder: String::new(),
             downloads_kept: DownloadsKept::AfterOneDay,
             open_safe_downloads: true,
+            start_with_windows: false,
             tab_layout: TabLayout::Separate,
             drops_offered: false,
             glass_tabs: true,
@@ -1034,11 +1114,13 @@ impl Default for SonariSettings {
             close_at_end: false,
             autofill_forms: true,
             save_passwords: true,
+            mako_passwords: false,
             search_engine: SearchEngine::Google,
             custom_engines: Vec::new(),
             custom_engine: None,
             engine_suggestions: true,
             sonari_suggestions: true,
+            history_suggestions: true,
             show_favorites_in_search: true,
             fraud_warning: true,
             javascript: true,
@@ -1050,12 +1132,19 @@ impl Default for SonariSettings {
             https_first: false,
             theme: ThemeChoice::Device,
             deeper_dark: false,
+            glass_opacity: GLASS_OPACITY_DEFAULT,
+            glass_border: GLASS_BORDER_DEFAULT,
             window_buttons: WindowButtons::Marbles,
-            show_home_button: false,
+            show_home_button: true,
             memory_saver: MemorySaver::Balanced,
             downloads_ask: false,
             downloads_show_done: true,
             downloads_in_parts: true,
+            torrents_ask: true,
+            torrents_share: false,
+            torrents_down: 0,
+            torrents_up: 0,
+            torrents_told: false,
             captures: Captures::default(),
             listen: Listen::default(),
             language: None,
@@ -1088,16 +1177,28 @@ impl Default for SonariSettings {
             inspector: InspectorPlace::default(),
             viewport: Viewport::default(),
             favorites_bar: false,
-            favorites_button: true,
+            favorites_button: false,
+            toolbar_tidied: false,
             privacy_button: true,
             extension_bar: Default::default(),
+            bar_buttons: Default::default(),
+            tracker_count: None,
+            toolbars: Default::default(),
+            printing: Default::default(),
             status_bar: false,
             sidebar: false,
-            start_background: StartBackground::Wallpaper,
+            sidebar_width: SIDEBAR_WIDTHS.0,
+            sidebar_groups_closed: false,
+            sidebar_saved_closed: false,
+            sidebar_compact: false,
+            sidebar_folders_first: false,
+            start_background: StartBackground::Plain,
             start_picture: String::new(),
             start_soft: true,
-            start_monitor: true,
+            start_monitor: false,
+            start_sections: Default::default(),
             start_pages: super::start::StartPages::default(),
+            start_tidied: true,
             reduce_motion: false,
             welcomed: true,
             install_offered: false,
@@ -1171,6 +1272,16 @@ impl SonariSettings {
             self.user_agent = UserAgent::Default;
         }
         self.page_zoom = clamp_zoom(self.page_zoom);
+        self.glass_opacity = if self.glass_opacity.is_finite() {
+            self.glass_opacity.clamp(GLASS_OPACITY_MIN, GLASS_OPACITY_MAX)
+        } else {
+            GLASS_OPACITY_DEFAULT
+        };
+        self.glass_border = if self.glass_border.is_finite() {
+            self.glass_border.clamp(GLASS_BORDER_MIN, GLASS_BORDER_MAX)
+        } else {
+            GLASS_BORDER_DEFAULT
+        };
         self.reader.sanitize();
         for site in self.sites.values_mut() {
             site.hidden.retain(HiddenItem::is_fine);
@@ -1190,6 +1301,36 @@ impl SonariSettings {
         self.captures.sanitize();
         self.listen.sanitize();
         self.keys.retain(|_, keys| keys.is_none_or(CallKeys::is_fit_inside));
+    }
+
+    /// What the toolbar of a window of this `kind` has, and in what order.
+    pub fn toolbar(&self, kind: &Kind) -> Toolbar {
+        self.toolbars.get(kind).cloned().unwrap_or_else(|| {
+            let asked = Asked { home: self.show_home_button, privacy: self.privacy_button, favorites: self.favorites_button, buttons: self.bar_buttons.all() };
+            Toolbar::with(kind, asked)
+        })
+    }
+
+    /// Whether the toolbar of an ordinary window has `item`: what the settings' switches say.
+    pub fn toolbar_has(&self, item: BarItem) -> bool {
+        self.toolbar(&Kind { compact: self.tab_layout == TabLayout::Compact, ..Kind::default() }).has(item)
+    }
+
+    /// Whether a window's shield says how many trackers were kept off the page.
+    pub fn counts_trackers(&self, private: bool) -> bool {
+        self.tracker_count.unwrap_or(private)
+    }
+
+    /// Every toolbar has `item`, or none does.
+    pub fn put_in_toolbar(&mut self, item: BarItem, on: bool) {
+        match item {
+            BarItem::Home => self.show_home_button = on,
+            BarItem::Privacy => self.privacy_button = on,
+            BarItem::Favorites => self.favorites_button = on,
+            BarItem::Button(button) => self.bar_buttons.set(button, on),
+            _ => {}
+        }
+        self.toolbars.set(item, on);
     }
 
     /// Whether the pages of `url`'s site may be translated.
@@ -1216,6 +1357,7 @@ impl SonariSettings {
                 site.opens_in = None;
             }
             self.sites.retain(|_, site| !site.is_empty());
+            self.toolbars.forget_profile(id);
         }
         there
     }
@@ -1508,7 +1650,7 @@ mod tests {
             let url = engine.search_url("pão de queijo");
             assert!(url.starts_with("https://"));
             assert_eq!(engine.words_of(&url).as_deref(), Some("pão de queijo"));
-            assert!(engine.suggest_url("a b").contains("a+b"));
+            assert!(engine.suggest_url("a b", "pt-BR").contains("a+b"));
         }
         assert_eq!(SearchEngine::Bing.words_of("https://www.google.com/search?q=x"), None);
         assert_eq!(decode_query("100%25+sure%"), "100% sure%");
@@ -1770,5 +1912,76 @@ mod tests {
         assert_eq!((place_key("about:blank"), place_key("file:///")), (None, None));
         set.edit_site(page, |site| site.set_permission(PermissionKind::Microphone, None));
         assert!(set.sites.is_empty());
+    }
+
+    #[test]
+    fn the_glass_arrives_at_the_measured_default_and_older_files_take_it() {
+        let mut set = SonariSettings::default();
+        assert_eq!((set.glass_opacity, set.glass_border), (0.5, 1.0));
+        assert_eq!(set.glass_opacity, GLASS_OPACITY_DEFAULT);
+        assert_eq!(set.glass_border, GLASS_BORDER_DEFAULT);
+        let old: SonariSettings = serde_json::from_str(r#"{"theme":"Dark","deeper_dark":false}"#).unwrap();
+        assert_eq!((old.glass_opacity, old.glass_border), (0.5, 1.0));
+        set.glass_opacity = 0.85;
+        set.glass_border = 1.75;
+        let kept: SonariSettings = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!((kept.glass_opacity, kept.glass_border), (0.85, 1.75));
+        set.glass_opacity = f32::NAN;
+        set.glass_border = 9.0;
+        set.sanitize();
+        assert_eq!((set.glass_opacity, set.glass_border), (0.5, 3.0));
+    }
+
+    #[test]
+    fn starting_with_windows_is_off_until_asked_and_stays_as_asked() {
+        let mut set = SonariSettings::default();
+        assert!(!set.start_with_windows, "off by default");
+        let old: SonariSettings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert!(!old.start_with_windows, "older files keep it off");
+        set.start_with_windows = true;
+        let kept: SonariSettings = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert!(kept.start_with_windows, "the choice round-trips");
+    }
+
+    #[test]
+    fn a_version_newer_than_what_was_told_brings_the_news_page() {
+        let version = Version { major: 1, minor: 0, patch: 7 };
+        let mut set = SonariSettings { welcomed: true, news_told: "1.0.6".into(), ..SonariSettings::default() };
+        assert!(set.has_news(version), "who was told of 1.0.6 hears of 1.0.7");
+        set.news_told = "1.0.7".into();
+        assert!(!set.has_news(version), "and only once");
+        set.news_told = "1.0.6".into();
+        set.welcomed = false;
+        assert!(!set.has_news(version), "one who never met Sonari goes through the first welcome instead");
+    }
+
+    #[test]
+    fn the_trackers_are_counted_in_private_windows_until_it_is_said() {
+        let mut set = SonariSettings::default();
+        assert!(set.counts_trackers(true) && !set.counts_trackers(false));
+        set.tracker_count = Some(true);
+        assert!(set.counts_trackers(true) && set.counts_trackers(false));
+        set.tracker_count = Some(false);
+        assert!(!set.counts_trackers(true) && !set.counts_trackers(false));
+    }
+
+    #[test]
+    fn the_toolbars_switches_go_for_the_customized_ones_too() {
+        let mut set = SonariSettings::default();
+        assert_eq!(set.toolbar(&Kind::default()), Toolbar::standard(&Kind::default()), "it comes with the standard one");
+        let print = BarItem::Button(super::super::bar_buttons::BarButton::Print);
+        let mut own = set.toolbar(&Kind::default());
+        own.insert(BarItem::Overview, 1);
+        set.toolbars.keep(&Kind::default(), own.clone());
+        assert_eq!(set.toolbar(&Kind::default()), own);
+        let compact = Kind { compact: true, ..Kind::default() };
+        for (item, on) in [(print, true), (BarItem::Home, false), (BarItem::Share, false)] {
+            set.put_in_toolbar(item, on);
+            assert_eq!(set.toolbar_has(item), on, "{item:?}");
+        }
+        assert!(set.toolbar(&compact).has(print) && !set.toolbar(&compact).has(BarItem::Home));
+        assert_eq!(set.toolbar(&Kind::default()).items()[1], BarItem::Overview, "what was moved stays moved");
+        let back: SonariSettings = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(back.toolbars, set.toolbars);
     }
 }

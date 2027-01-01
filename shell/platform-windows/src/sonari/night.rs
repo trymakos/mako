@@ -58,7 +58,8 @@ pub(super) fn under(argb: u32, dark: bool) -> u32 {
     if dark { dusk(argb) } else { argb }
 }
 
-fn darker(argb: u32) -> u32 {
+/// `argb` as the darker dark look has it.
+pub(super) fn darker(argb: u32) -> u32 {
     let parts = [16u32, 8, 0].map(|shift| (argb >> shift) & 0xFF);
     let most = parts.into_iter().max().unwrap_or(0) as f32;
     let much = KEPT + (1.0 - KEPT) * (most / WHOLE).min(1.0);

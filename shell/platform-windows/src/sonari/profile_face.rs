@@ -8,7 +8,7 @@ use mako_ui::color::with_alpha;
 use mako_ui::tokens::ThemeTokens as Palette;
 use shell_core::ScreenRect;
 use shell_core::i18n::fill;
-use shell_core::sonari::profiles::{FIRST, Profile, Symbol, Tint};
+use shell_core::sonari::profiles::{FIRST, Symbol, Tint};
 use shell_ui::GlassMenuIcon;
 
 use super::menus::{Action, Builder};
@@ -37,7 +37,7 @@ impl Face {
         Some(match (front, self.over_itself()) {
             (true, _) => own,
             (false, Some(_)) => 0x24_000000,
-            (false, None) if palette.dark => super::night::dusk(0xFF_474747),
+            (false, None) if palette.dark => super::night::dusk(super::material::CONTROL),
             (false, None) => 0xFF_D9D9D9,
         })
     }
@@ -69,7 +69,7 @@ pub(super) fn lighter(argb: u32, much: f32) -> u32 {
 
 /// The colour of a profile's Start Page. One with none has a grey, which follows the theme.
 pub(super) fn page_colour(tint: Tint, dark: bool) -> u32 {
-    tint.argb().unwrap_or(if dark { super::night::dusk(0xFF_2B2B2D) } else { 0xFF_DBDBDB })
+    tint.argb().unwrap_or(if dark { super::night::dusk(super::material::GROUND) } else { 0xFF_DBDBDB })
 }
 
 /// The sidebar's glass over a page of `tint`: that colour, much darker or much lighter.
@@ -114,20 +114,29 @@ impl SonariApp {
         self.profile_shown_on_bar().map(|profile| profile_name(profile, self.strings()).to_string())
     }
 
-    /// Before the window's own tabs in the menu of the capsule: the profiles this window can turn to,
-    /// while it has nothing but a Start Page, and whose the tabs are.
+    /// What the favorites of the Start Page are called in another profile than the first, whose are
+    /// just Favorites, as in Safari.
+    pub(super) fn favorites_told(&self) -> Option<String> {
+        let profile = self.profile_shown_on_bar().filter(|profile| profile.id != FIRST)?;
+        Some(fill(self.strings().start_favorites_of, &[&profile_name(profile, self.strings())]))
+    }
+
+    /// Before the window's own tabs in the menu of the capsule: whose they are.
     pub(super) fn profile_head(&self, b: &mut Builder) {
-        let Some(own) = self.profile_shown_on_bar() else {
+        if let Some(own) = self.profile_shown_on_bar() {
+            b.section(profile_name(own, self.strings()));
+        }
+    }
+
+    /// The profiles this window can turn to, while it has nothing but a Start Page.
+    pub(super) fn profile_turns(&self, b: &mut Builder) {
+        let Some(own) = self.profile_shown_on_bar().filter(|_| self.is_untouched()) else {
             return;
         };
         let t = self.strings();
-        if self.is_untouched() {
-            for profile in self.prefs.settings.profiles.all().filter(|profile| profile.id != own.id) {
-                b.item(&fill(t.menu_profile_switch, &[&profile_name(profile, t)]), icon(profile), None, Action::SwitchProfile(profile.id.clone()));
-            }
-            b.separator();
+        for profile in self.prefs.settings.profiles.all().filter(|profile| profile.id != own.id) {
+            b.item(&fill(t.menu_profile_switch, &[&profile_name(profile, t)]), GlassMenuIcon::None, None, Action::SwitchProfile(profile.id.clone()));
         }
-        b.section(profile_name(own, t));
     }
 
     /// This window gives its place to one of `profile`, as large and right where it is.
@@ -143,11 +152,6 @@ impl SonariApp {
     }
 }
 
-/// The symbol of `profile` on a menu's row.
-pub(super) fn icon(profile: &Profile) -> GlassMenuIcon {
-    GlassMenuIcon::Profile(profile.symbol)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,7 +163,7 @@ mod tests {
     #[test]
     fn a_capsule_is_of_the_profiles_colour_and_of_glass_only_for_the_first() {
         for dark in [false, true] {
-            let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+            let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
             assert_eq!(face(Tint::Pink, false, false).capsule(&palette, true), Some(0xFF_E78BA8));
             assert_eq!(face(Tint::Pink, true, false).capsule(&palette, true), Some(0xFF_E78BA8));
             assert_eq!(face(Tint::None, false, false).capsule(&palette, true), Some(palette.blue), "another with no colour has the accent");
@@ -169,13 +173,13 @@ mod tests {
             // Behind, all of them are grey.
             let behind = face(Tint::Pink, false, false).capsule(&palette, false);
             assert_eq!(behind, face(Tint::Green, false, false).capsule(&palette, false));
-            assert_eq!(behind, Some(if dark { 0xFF_474747 } else { 0xFF_D9D9D9 }));
+        assert_eq!(behind, Some(if dark { super::super::material::CONTROL } else { 0xFF_D9D9D9 }));
         }
     }
 
     #[test]
     fn over_its_own_page_the_capsules_stand_out() {
-        let palette = Palette::from_appearance(&shell_core::Appearance::default(), true);
+        let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), true));
         for tint in Tint::ALL.into_iter().filter(|tint| *tint != Tint::None) {
             let face = face(tint, false, true);
             assert_ne!(face.shell(), Some(page_colour(tint, true)), "{tint:?}");

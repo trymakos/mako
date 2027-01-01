@@ -4,6 +4,7 @@
 pub mod autofill;
 pub mod downloads;
 pub mod drops;
+pub mod bar_buttons;
 pub mod extension_bar;
 pub mod extensions;
 pub mod favorites;
@@ -20,6 +21,7 @@ pub mod looks;
 pub mod omnibox;
 pub mod open_tabs;
 pub mod parts;
+pub mod printing;
 pub mod privacy;
 pub mod profiles;
 pub mod reader;
@@ -29,6 +31,8 @@ pub mod settings;
 pub mod site_list;
 pub mod start;
 pub mod suggest;
+pub mod toolbar;
+pub mod torrents;
 pub mod trackers;
 pub mod translate;
 pub mod update;
@@ -135,6 +139,7 @@ const SCHEMES: &[&str] = &[
     "data:",
     "view-source:",
     "mailto:",
+    "magnet:",
     "edge:",
     "chrome:",
     "mako:",
@@ -336,12 +341,18 @@ pub fn parse_css_color(text: &str) -> Option<u32> {
     Some(0xFF00_0000 | (c(parts[0]) << 16) | (c(parts[1]) << 8) | c(parts[2]))
 }
 
-/// Whether text on `argb` should be light: the colour is dark.
+/// The relative luminance of `argb` in sRGB, linearised as WCAG does: 0 for black, 1 for white.
+pub fn relative_luminance(argb: u32) -> f32 {
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let c = |shift: u32| linear(((argb >> shift) & 255) as f32 / 255.0);
+    0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0)
+}
+
+/// Whether text on `argb` should be light: the colour is dark. The cut is where black and white
+/// text contrast it equally (about 4.6:1 each), so a bright saturated page such as orange is light
+/// and does not get the dark theme's black hairline.
 pub fn is_dark_color(argb: u32) -> bool {
-    let r = ((argb >> 16) & 255) as f32;
-    let g = ((argb >> 8) & 255) as f32;
-    let b = (argb & 255) as f32;
-    0.2126 * r + 0.7152 * g + 0.0722 * b < 140.0
+    relative_luminance(argb) < 0.179
 }
 
 /// Whether `url` came over a secure connection.
@@ -635,6 +646,12 @@ impl Tabs {
         self.closed.pop()
     }
 
+    /// The `n`th of the tabs closed lately, the last one being the first, taken off the list.
+    pub fn take_closed_nth(&mut self, n: usize) -> Option<Closed> {
+        let at = self.closed.len().checked_sub(n + 1)?;
+        Some(self.closed.remove(at))
+    }
+
     /// Brings tab `index` to the front. Returns whether that changed anything.
     pub fn select(&mut self, index: usize) -> bool {
         if index < self.tabs.len() {
@@ -761,6 +778,29 @@ impl SonariPreferences {
                 prefs.settings.tab_layout = settings::TabLayout::Separate;
             }
             prefs.settings.glass_tabs = true;
+        }
+        // Safari's clean toolbar: a file from before the tidying has the Favorites button on
+        // because that was the old default, and keeps showing a Downloads button for files that
+        // finished long ago. Leave both out once; either can still be brought back in Settings
+        // (Favorites) or by starting a new download (Downloads).
+        if !prefs.settings.toolbar_tidied {
+            prefs.settings.favorites_button = false;
+            prefs.settings.toolbar_tidied = true;
+        }
+        // The Start Page is Safari's: the one Sonari laid out by itself before, written down as the
+        // user's only because it was opened to be arranged, gives way to it once.
+        if !prefs.settings.start_tidied {
+            let set = &mut prefs.settings;
+            if set.start_pages.is_sonaris_own() {
+                set.start_pages = Default::default();
+                set.start_monitor = false;
+            }
+            // Safari's has nothing behind it. The wallpaper was there because it was the default; a
+            // picture of the user's own stays, and so does what is behind widgets they laid out.
+            if set.start_pages.pages.is_empty() && set.start_background == settings::StartBackground::Wallpaper {
+                (set.start_background, set.start_soft) = (settings::StartBackground::Plain, true);
+            }
+            set.start_tidied = true;
         }
         Some(prefs)
     }
@@ -922,6 +962,11 @@ mod tests {
         assert_eq!(parse_css_color("#12345680"), None);
         assert_eq!(parse_css_color("blue"), None);
         assert!(is_dark_color(0xFF10_1010) && !is_dark_color(0xFFF0_F0F0));
+        // A bright orange page is light (relative luminance 0.333), not dark because its average is 136.
+        assert!(!is_dark_color(0xFFFF_7200) && !is_dark_color(0xFFFF_0000));
+        assert!(is_dark_color(0xFFC8_102E) && is_dark_color(0xFF15_1E2A), "red and navy stay dark");
+        assert!(!is_dark_color(0xFFB6_96FB));
+        assert!(relative_luminance(0xFF00_0000) < 0.001 && (relative_luminance(0xFFFF_FFFF) - 1.0).abs() < 0.001);
         assert!(!is_dark_color(0xFFA6_DC86), "a light green page has dark text");
     }
 
@@ -1141,25 +1186,120 @@ mod tests {
 
     #[test]
     fn preferences_round_trip_and_old_files_load() {
-        let prefs = SonariPreferences {
+        let mut prefs = SonariPreferences {
             window_rect: Some((10, 20, 1200, 800)),
             pinned: vec!["https://a.com".into()],
             ..SonariPreferences::default()
         };
+        // A file written by this Sonari has already been through the one-time toolbar tidying.
+        prefs.settings.toolbar_tidied = true;
+        let mut loaded = SonariPreferences::default();
+        loaded.settings.toolbar_tidied = true;
         let json = prefs.to_json_pretty().unwrap();
         assert_eq!(SonariPreferences::from_json(&json), Some(prefs));
         assert_eq!(
             SonariPreferences::from_json("{}"),
-            Some(SonariPreferences::default())
+            Some(loaded.clone())
         );
         assert_eq!(
             SonariPreferences::from_json("\u{feff}{}"),
-            Some(SonariPreferences::default()),
+            Some(loaded.clone()),
             "a byte-order mark is no reason to forget everything"
         );
         assert_eq!(
             SonariPreferences::from_json(r#"{"window_rect":null,"later":1}"#),
-            Some(SonariPreferences::default())
+            Some(loaded)
         );
+    }
+
+    #[test]
+    fn the_page_sonari_laid_out_gives_way_to_safaris_once_and_one_of_the_users_stays() {
+        use settings::StartBackground;
+        let widget = |id: u64, kind: &str, y: i32, w: i32, h: i32, grows: bool| {
+            serde_json::json!({ "id": id, "kind": kind, "place": { "x": -w / 2, "y": y, "w": w, "h": h }, "grows": grows })
+        };
+        let widgets = vec![
+            widget(1, "search", 56, 600, 46, false),
+            widget(2, "monitor", 128, 796, 80, false),
+            widget(4, "favorites", 230, 796, 168, true),
+            widget(5, "frequent", 408, 796, 266, true),
+            widget(7, "closed", 684, 796, 706, true),
+        ];
+        // As 1.0.7 writes it, once the page was opened to be arranged and "Restore Original" pressed.
+        let file = |widgets: &[serde_json::Value], background: &str| {
+            let pages = serde_json::json!({ "pages": [{ "name": "", "grid": "fine", "margin": 24, "look": {}, "widgets": widgets }], "current": 0 });
+            let settings = serde_json::json!({ "start_soft": false, "start_monitor": true, "start_background": background, "start_picture": "C:/p.png", "start_pages": pages });
+            serde_json::json!({ "settings": settings }).to_string()
+        };
+        let read = |raw: &str| SonariPreferences::from_json(raw).expect("read").settings;
+        let now = read(&file(&widgets, "Wallpaper"));
+        assert!(now.start_pages.pages.is_empty() && now.start_soft && !now.start_monitor && now.start_tidied);
+        assert_eq!(now.start_background, StartBackground::Plain);
+        // The same for one that was never opened to be arranged, and only once: chosen after that,
+        // the wallpaper stays.
+        let untouched = |more: serde_json::Value| {
+            let mut settings = serde_json::json!({ "start_background": "Wallpaper", "start_soft": true });
+            settings.as_object_mut().expect("settings").extend(more.as_object().expect("more").clone());
+            read(&serde_json::json!({ "settings": settings }).to_string()).start_background
+        };
+        assert_eq!(untouched(serde_json::json!({})), StartBackground::Plain);
+        assert_eq!(untouched(serde_json::json!({ "start_tidied": true })), StartBackground::Wallpaper);
+        assert_eq!(untouched(serde_json::json!({ "start_background": "Space" })), StartBackground::Space);
+        // The picture chosen by hand is no part of the layout.
+        let own = read(&file(&widgets, "Picture"));
+        assert!(own.start_pages.pages.is_empty() && !own.start_soft);
+        assert_eq!((own.start_background, own.start_picture.as_str()), (StartBackground::Picture, "C:/p.png"));
+        // One that was moved, taken off its place, given another look or added is the user's page.
+        let mut moved = widgets.clone();
+        moved[2]["place"]["x"] = 0.into();
+        let mut apart = widgets.clone();
+        apart[4]["place"]["y"] = 900.into();
+        let mut locked = widgets.clone();
+        locked[0]["locked"] = true.into();
+        let mut more = widgets.clone();
+        more.push(widget(8, "media", 1410, 340, 164, false));
+        for theirs in [moved, apart, locked, more] {
+            let kept = read(&file(&theirs, "Wallpaper"));
+            assert_eq!(kept.start_pages.pages[0].widgets.len(), theirs.len());
+            assert!(!kept.start_soft && kept.start_monitor && kept.start_tidied);
+            assert_eq!(kept.start_background, StartBackground::Wallpaper, "behind their widgets");
+        }
+        // Laid out like that again later, by hand, it stays.
+        let mut later: serde_json::Value = serde_json::from_str(&file(&widgets, "Wallpaper")).expect("json");
+        later["settings"]["start_tidied"] = true.into();
+        assert_eq!(read(&later.to_string()).start_pages.pages.len(), 1);
+    }
+
+    #[test]
+    fn the_start_page_is_as_new_again_and_nothing_else_changes() {
+        let mut settings = settings::SonariSettings::default();
+        assert!(settings.start_is_new());
+        settings.sidebar = true;
+        assert!(settings.start_is_new(), "of the Start Page alone");
+        assert_eq!(settings.start_background, settings::StartBackground::Plain);
+        settings.start_background = settings::StartBackground::Wallpaper;
+        settings.start_soft = false;
+        settings.start_monitor = true;
+        settings.start_pages.pages.push(start::StartBoard::default());
+        assert!(!settings.start_is_new());
+        settings.reset_start();
+        assert!(settings.start_is_new() && settings.sidebar);
+        assert_eq!(settings, settings::SonariSettings { sidebar: true, ..Default::default() });
+    }
+
+    #[test]
+    fn the_old_favorites_button_leaves_the_toolbar_once_and_a_choice_keeps_it_back() {
+        // The Favorites button was on by default before the toolbar was tidied.
+        let mut old = SonariPreferences::default();
+        old.settings.favorites_button = true;
+        let old = serde_json::to_string(&old).unwrap();
+        let first = SonariPreferences::from_json(&old).unwrap();
+        assert!(!first.settings.favorites_button);
+        assert!(first.settings.toolbar_tidied);
+        // Turned back on after that, it stays on in every later file.
+        let mut chosen = first;
+        chosen.settings.favorites_button = true;
+        let back = SonariPreferences::from_json(&chosen.to_json_pretty().unwrap()).unwrap();
+        assert!(back.settings.favorites_button);
     }
 }

@@ -10,6 +10,7 @@ use shell_core::SonariStrings;
 use shell_core::i18n::fill;
 
 use super::dialog::wrap;
+use super::glass_slider;
 use super::prefs::{Control, Key, Pane, Row, control_width};
 use super::prefs_form::{BAR_H, CHECK, CHROME, Ink, PrefsGeom, RowGeom, Shape, SideGeom, TALL, WIDTH};
 use super::prefs_list::{ListState, Room};
@@ -378,6 +379,16 @@ fn place_form(text: &mut TextEngine, g: &mut PrefsGeom, page: &Page, scroll: f32
                 };
                 g.words.push((fill(t.form_label, &[&name]), at, Ink::Name));
             }
+            if let Control::Slider { at, .. } = &row.control {
+                let rect = RectF::new(0.0, y, even.max(FIELD_WIDE * s).round().min(room), px(glass_slider::Place::IN_FORM));
+                let place = glass_slider::Place::in_form(*at, rect, s);
+                g.rows.push(RowGeom { key: row.key, rect, control: place.track, label: place.label, open: None });
+                wide = wide.max(rect.right());
+                y += rect.height;
+                last = Some((false, true));
+                after_marks = false;
+                continue;
+            }
             let open_w = open.as_ref().map_or(0.0, |caption| if page.columns { px(COLUMN_BUTTON.0).max(text.measure_width(caption, FontFace::Regular, small) + 24.0 * s).round() } else { caption_w(text, caption) });
             let (control, label) = match &row.control {
                 Control::Info(_) if opener => {
@@ -648,6 +659,16 @@ fn place_cards(text: &mut TextEngine, g: &mut PrefsGeom, page: &Page, shape: &Sh
             // Its controls stay under one another, whether or not each row opens a page.
             let lead = if group.rows.iter().any(|row| row.page.is_some()) { LEAD * s } else { 0.0 };
             for row in &group.rows {
+                if let Control::Slider { at, .. } = &row.control {
+                    let side = px(12.0);
+                    let inner_w = (column - side * 2.0).max(1.0);
+                    let row_h = px(glass_slider::Place::height_for(inner_w, s));
+                    let rect = RectF::new(left + side, top, inner_w, row_h);
+                    let place = glass_slider::Place::new(*at, rect, s);
+                    g.rows.push(RowGeom { key: row.key, rect, control: place.track, label: place.label, open: None });
+                    top += row_h;
+                    continue;
+                }
                 let notes = if row.note.is_empty() {
                     Vec::new()
                 } else {

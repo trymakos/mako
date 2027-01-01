@@ -5,19 +5,25 @@ use shell_core::calendar::cities::{City, find_city, search_cities};
 use shell_core::calendar::date::Date;
 use shell_core::calendar::text::{format_date, parse_date};
 use shell_core::i18n::format::format_percent;
-use shell_core::i18n::{Language, fill};
+use shell_core::i18n::{Language, fill, ui_strings};
 use shell_core::sonari::settings::StartBackground;
+use shell_core::sonari::start::feed::asked;
+use shell_core::sonari::start::focus;
 use shell_core::sonari::start::layout::Align;
+use shell_core::sonari::start::presets::Preset;
 use shell_core::sonari::start::templates::Template;
+use shell_core::sonari::start::units::{Measure, unit_of};
 use shell_core::sonari::start::weather::Found;
 use shell_core::sonari::start::{
-    CORNER, ClockFace, DEEPEST, Grid, Group, Kind, MOST_MARGIN, MOST_PAGES, Material, PageBackground, ROUNDEST, Size, StartBoard, Widget, WidgetKind, WidgetLook,
+    CORNER, ClockFace, DEEPEST, Grid, Group, Kind, MOST_MARGIN, MOST_PAGES, Material, PageBackground, ROUNDEST, Size, StartBoard, Step, Widget, WidgetKind, WidgetLook,
 };
+use shell_core::sonari::start::shows::MOST;
 use shell_core::SonariStrings;
 
 use super::edit::Edit;
 use super::live::FASTEST_SLIDES;
-use super::panel::{Card, Command, Field, Push, Row, Sign, Tab, Whose, read_color, written_color};
+use super::gallery;
+use super::panel::{Card, Command, Field, Push, Row, Section, Shown, Sign, Tab, Whose, read_color, written_color};
 use super::weather::Search;
 use crate::sonari::start_work::Background;
 
@@ -27,6 +33,8 @@ const BLUR_STEP: u8 = 2;
 const MARGIN_STEP: u16 = 4;
 /// How long a slide show may leave a picture, in seconds.
 pub(super) const EVERY: [u32; 7] = [10, 30, 60, 300, 900, 1800, 3600];
+/// The longest the words over a widget are, in letters.
+const LONGEST_NAME: usize = 60;
 /// The longest timer, in minutes.
 const LONGEST: u32 = 24 * 60;
 /// The most cities offered for what is typed, and shown by a world clock.
@@ -48,9 +56,16 @@ pub(super) struct Told<'a> {
     pub typing: Option<(Field, &'a str)>,
     pub search: &'a str,
     pub group: Option<Group>,
-    pub card_size: Option<Size>,
+    /// How large the gallery has them, when not as suits each.
+    pub size: Option<Size>,
+    /// What the gallery has last: the page has the only one it can have.
+    pub had: &'a [Kind],
+    /// The parts of the panel that are open.
+    pub unfolded: &'a [Section],
     /// Whose the window's buttons are and where downloads go, as they are called.
     pub own: [String; 2],
+    /// The Start Page is as Sonari comes with it, behind it too.
+    pub as_new: bool,
 }
 
 /// What a control was set to.
@@ -75,6 +90,7 @@ pub(in crate::sonari) fn kind_name(t: &SonariStrings, kind: Kind) -> &'static st
         Kind::Tabs => t.widget_tabs,
         Kind::Downloads => t.downloads_title,
         Kind::Monitor => t.monitor_title,
+        Kind::Privacy => t.privacy_report,
         Kind::Clock => t.widget_name_clock,
         Kind::World => t.widget_name_world,
         Kind::Date => t.widget_name_date,
@@ -89,24 +105,34 @@ pub(in crate::sonari) fn kind_name(t: &SonariStrings, kind: Kind) -> &'static st
         Kind::Computer => t.widget_name_computer,
         Kind::Media => t.widget_name_media,
         Kind::Weather => t.widget_name_weather,
+        Kind::History => t.widget_name_history,
+        Kind::Activity => t.widget_name_activity,
+        Kind::Groups => t.groups_title,
+        Kind::Feed => t.widget_name_feed,
+        Kind::Sun => t.widget_name_sun,
+        Kind::Moon => t.widget_name_moon,
+        Kind::Year => t.widget_name_year,
+        Kind::Focus => t.widget_name_focus,
+        Kind::Habits => t.widget_name_habits,
+        Kind::Calculator => t.widget_name_calculator,
+        Kind::Convert => t.widget_name_convert,
+        Kind::Currency => t.widget_name_currency,
+        Kind::Qr => t.widget_name_qr,
+        Kind::Battery => t.widget_name_battery,
+        Kind::Storage => t.widget_name_storage,
     }
 }
 
-fn group_name(t: &SonariStrings, group: Option<Group>) -> &'static str {
+pub(super) fn group_name(t: &SonariStrings, group: Option<Group>) -> &'static str {
     match group {
         None => t.widget_group_all,
         Some(Group::Browsing) => t.widget_group_browsing,
         Some(Group::Time) => t.widget_group_time,
         Some(Group::Writing) => t.widget_group_writing,
         Some(Group::Pictures) => t.widget_group_pictures,
+        Some(Group::Tools) => t.widget_group_tools,
         Some(Group::Computer) => t.widget_group_computer,
     }
-}
-
-/// The gallery's groups as they are offered: all, then each.
-pub(super) fn groups() -> [Option<Group>; 6] {
-    let [a, b, c, d, e] = Group::ALL;
-    [None, Some(a), Some(b), Some(c), Some(d), Some(e)]
 }
 
 pub(super) fn template_name(t: &SonariStrings, template: Template) -> &'static str {
@@ -116,6 +142,36 @@ pub(super) fn template_name(t: &SonariStrings, template: Template) -> &'static s
         Template::Focus => t.page_template_focus,
         Template::Dashboard => t.page_template_dashboard,
         Template::Reader => t.page_template_reader,
+        Template::Study => t.page_template_study,
+        Template::News => t.page_template_news,
+        Template::Travel => t.page_template_travel,
+        Template::Photos => t.page_template_photos,
+        Template::Tools => t.page_template_tools,
+    }
+}
+
+fn preset_name(t: &SonariStrings, preset: Preset) -> &'static str {
+    match preset {
+        Preset::Glass => t.look_glass,
+        Preset::Clear => t.look_clear,
+        Preset::Sea => t.look_preset_sea,
+        Preset::Leaf => t.look_preset_leaf,
+        Preset::Dusk => t.look_preset_dusk,
+        Preset::Paper => t.look_preset_paper,
+        Preset::Ink => t.look_preset_ink,
+        Preset::Flat => t.look_flat,
+        Preset::Bare => t.look_bare,
+    }
+}
+
+pub(super) fn material_name(t: &SonariStrings, material: Material) -> &'static str {
+    match material {
+        Material::Glass => t.look_glass,
+        Material::Clear => t.look_clear,
+        Material::Tinted => t.look_tinted,
+        Material::Solid => t.look_solid,
+        Material::Flat => t.look_flat,
+        Material::Bare => t.look_bare,
     }
 }
 
@@ -149,21 +205,9 @@ pub(super) fn every_name(t: &SonariStrings, secs: u32) -> String {
     }
 }
 
-/// Whether what is written in `text` is in `name`, whatever the case and the accents.
-fn names(name: &str, text: &str) -> bool {
-    let plain = |s: &str| shell_core::menu_bar::fold_latin_lower(s);
-    text.split_whitespace().all(|word| plain(name).contains(&plain(word)))
-}
-
-/// The gallery's widgets for what is looked for.
-pub(super) fn cards(told: &Told<'_>) -> Vec<Card> {
-    let page = told.edit.page();
-    Kind::ALL
-        .into_iter()
-        .filter(|kind| told.group.is_none_or(|g| kind.group() == g))
-        .filter(|&kind| names(kind_name(told.t, kind), told.search) || names(group_name(told.t, Some(kind.group())), told.search) && !told.search.trim().is_empty())
-        .map(|kind| Card { kind, size: told.card_size.unwrap_or(kind.first_size()), there: !page.takes(kind) })
-        .collect()
+/// How many of what it lists a widget shows at most, in words.
+pub(super) fn most_name(t: &SonariStrings, most: Option<u16>) -> String {
+    most.map_or_else(|| t.option_all.to_string(), |most| most.to_string())
 }
 
 /// What all of `these` have in common.
@@ -181,37 +225,30 @@ fn push(label: &str, command: Command, enabled: bool) -> Push {
 }
 
 impl Told<'_> {
-    /// The panel's rows. `wrap` puts words in lines.
-    pub(super) fn rows(&self, tab: Tab, wrap: &mut dyn FnMut(&str) -> Vec<String>) -> Vec<Row> {
+    /// The panel's rows, and how many of them are always seen; `wide` DIPs are for the gallery's
+    /// cards. `wrap` puts words in lines.
+    pub(super) fn rows(&self, tab: Tab, wide: f32, wrap: &mut dyn FnMut(&str) -> Vec<String>) -> (Vec<Row>, usize) {
         match tab {
-            Tab::Widgets => self.gallery(wrap),
-            Tab::Selected => self.selected(wrap),
-            Tab::Page => self.page(wrap),
+            Tab::Widgets => self.gallery(wide, wrap),
+            Tab::Selected => (self.selected(wrap), 0),
+            Tab::Page => (self.page(wrap), 0),
         }
     }
 
-    fn gallery(&self, wrap: &mut dyn FnMut(&str) -> Vec<String>) -> Vec<Row> {
-        let t = self.t;
-        let mut rows = vec![Row::Search];
-        for part in groups().chunks(3) {
-            let chip = |&group: &Option<Group>| Push {
-                label: group_name(t, group).to_string(),
-                command: Command::Pick(Field::Group, groups().iter().position(|g| *g == group).unwrap_or(0)),
-                enabled: true,
-                strong: group == self.group,
-            };
-            rows.push(Row::Buttons(part.iter().map(chip).collect()));
+    /// What the panel is about.
+    pub(super) fn title(&self, tab: Tab) -> String {
+        match (tab, self.chosen().as_slice()) {
+            (Tab::Selected, [one]) => kind_name(self.t, one.kind.kind()).to_string(),
+            (Tab::Selected, many) => fill(self.t.arrange_many, &[&many.len()]),
+            _ => self.t.arrange_page.to_string(),
         }
-        rows.push(Row::Segments {
-            field: Field::CardSize,
-            name: String::new(),
-            names: strings([t.widget_size_ideal, t.widget_size_s, t.widget_size_m, t.widget_size_l, t.widget_size_xl]),
-            at: Some(self.card_size.and_then(|s| Size::ALL.iter().position(|&o| o == s)).map_or(0, |n| n + 1)),
-        });
-        let cards = cards(self);
-        rows.push(Row::Words(wrap(if cards.is_empty() { t.arrange_none_found } else { t.arrange_hint })));
-        rows.extend(cards.chunks(2).map(|two| Row::Cards(two.to_vec())));
-        rows
+    }
+
+    /// The name of `section`, which opens it. Whether it is open.
+    fn fold(&self, section: Section, name: &str, rows: &mut Vec<Row>) -> bool {
+        let open = self.unfolded.contains(&section);
+        rows.push(Row::Fold { section, name: name.to_string(), open });
+        open
     }
 
     fn chosen(&self) -> Vec<&Widget> {
@@ -222,23 +259,16 @@ impl Told<'_> {
     fn selected(&self, wrap: &mut dyn FnMut(&str) -> Vec<String>) -> Vec<Row> {
         let t = self.t;
         let chosen = self.chosen();
-        let mut rows = Vec::new();
+        if chosen.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = vec![self.size_row(&chosen)];
         match chosen.as_slice() {
-            [] => {
-                let page = self.edit.page();
-                let said = if page.widgets.is_empty() { t.arrange_empty } else { t.arrange_nothing };
-                rows.push(Row::Words(wrap(said)));
-                rows.push(Row::Buttons(vec![push(t.arrange_select_all, Command::SelectAll, !page.widgets.is_empty()), push(t.arrange_add, Command::Show(Tab::Widgets), true)]));
-                return rows;
-            }
             [one] => {
-                rows.push(Row::Heading(kind_name(t, one.kind.kind()).to_string()));
-                rows.push(self.size_row(&chosen));
                 self.options(&one.kind, wrap, &mut rows);
+                self.shown(one, wrap, &mut rows);
             }
             many => {
-                rows.push(Row::Heading(fill(t.arrange_many, &[&many.len()])));
-                rows.push(self.size_row(&chosen));
                 let loose = many.iter().filter(|w| !w.locked).count();
                 rows.push(Row::Heading(t.arrange_heading.to_string()));
                 rows.push(Row::Signs([Align::Left, Align::Middle, Align::Right, Align::Top, Align::Center, Align::Bottom].map(|how| (Sign::Align(how), loose > 1)).to_vec()));
@@ -246,19 +276,27 @@ impl Told<'_> {
                 rows.push(Row::Buttons(vec![push(t.arrange_same_size, Command::SameSize, loose > 1)]));
             }
         }
-        self.looks(Whose::Widgets, &mut rows);
+        self.looks(Whose::Widgets, wrap, &mut rows);
         if chosen.iter().any(|w| w.kind.kind().has_title()) {
             rows.push(Row::Switch { field: Field::Title, name: t.look_title.to_string(), on: chosen.iter().filter(|w| w.kind.kind().has_title()).all(|w| w.title) });
+        }
+        if let [one] = chosen.as_slice()
+            && one.title
+            && one.kind.kind().has_name()
+        {
+            rows.push(self.text(Field::Heading, t.option_heading, one.shows.name.clone(), kind_name(t, one.kind.kind()), |_| true));
         }
         if chosen.iter().any(|w| w.kind.kind().grows()) {
             rows.push(Row::Switch { field: Field::Grows, name: t.look_grows.to_string(), on: chosen.iter().filter(|w| w.kind.kind().grows()).all(|w| w.grows) });
         }
         rows.push(Row::Switch { field: Field::Locked, name: t.look_locked.to_string(), on: chosen.iter().all(|w| w.locked) });
-        if chosen.iter().any(|w| w.look != WidgetLook::default()) {
-            rows.push(Row::Buttons(vec![push(t.look_same, Command::PlainLook, true)]));
-        }
         let twice = chosen.iter().any(|w| !w.kind.kind().only_once());
-        rows.push(Row::Buttons(vec![push(t.arrange_duplicate, Command::Duplicate, twice), push(t.arrange_remove, Command::Remove, true)]));
+        let mut buttons = vec![push(t.arrange_remove, Command::Remove, true)];
+        // One the page can have only once has no such button: dead, it would say nothing of why.
+        if twice {
+            buttons.insert(0, push(t.arrange_duplicate, Command::Duplicate, true));
+        }
+        rows.push(Row::Buttons(buttons));
         rows
     }
 
@@ -333,8 +371,8 @@ impl Told<'_> {
                 own.push(self.text(Field::Day, t.option_day, format_date(*day, self.lang), &format_date(*day, self.lang), |text| parse_date(text, self.lang, self.today).is_some()));
             }
             WidgetKind::Timer { seconds, .. } => own.push(self.text(Field::Minutes, t.option_minutes, minutes(*seconds, t), "5", |text| read_minutes(text).is_some())),
-            WidgetKind::Note { .. } => own.push(Row::Words(wrap(t.option_note))),
-            WidgetKind::Todos { .. } => own.push(Row::Words(wrap(t.option_todos))),
+            WidgetKind::Note { .. } => own.push(Row::Buttons(vec![push(t.option_write, Command::Write, true)])),
+            WidgetKind::Todos { .. } => own.push(Row::Buttons(vec![push(t.widget_add_todo, Command::Write, true)])),
             WidgetKind::Photo { .. } => own.push(Row::Buttons(vec![push(t.option_choose_photo, Command::ChoosePhoto, true)])),
             WidgetKind::Slides { every, .. } => {
                 own.push(Row::Buttons(vec![push(t.option_choose_pictures, Command::ChoosePictures, true)]));
@@ -345,7 +383,7 @@ impl Told<'_> {
                 own.push(self.text(Field::Address, t.shortcut_address, url.clone(), t.shortcut_address, |_| true));
                 own.push(self.text(Field::Name, t.shortcut_name, name.clone(), t.shortcut_name, |_| true));
             }
-            WidgetKind::Weather { city, fahrenheit, .. } => {
+            WidgetKind::Weather { city, .. } | WidgetKind::Sun { city, .. } => {
                 if !city.is_empty() {
                     own.push(Row::Line { name: city.clone(), detail: String::new(), command: None, remove: Some(Command::RemoveCity(0)), on: true });
                 }
@@ -364,6 +402,10 @@ impl Told<'_> {
                         on: false,
                     })),
                 }
+                let WidgetKind::Weather { fahrenheit, .. } = kind else {
+                    own.push(Row::Words(wrap(t.option_sun_note)));
+                    return rows.append(&mut own);
+                };
                 own.push(Row::Words(wrap(t.option_weather_note)));
                 own.push(Row::Segments {
                     field: Field::Unit,
@@ -372,15 +414,88 @@ impl Told<'_> {
                     at: Some(usize::from(*fahrenheit)),
                 });
             }
+            WidgetKind::Feed { address } => {
+                own.push(self.text(Field::Address, t.option_feed, address.clone(), t.shortcut_address, |text| asked(text).is_some()));
+                own.push(Row::Words(wrap(t.option_feed_note)));
+            }
+            WidgetKind::Focus { focus } => {
+                own.push(self.text(Field::Minutes, t.option_focus_work, focus.work.to_string(), "25", |text| read_part(text).is_some()));
+                own.push(self.text(Field::Rest, t.option_focus_rest, focus.rest.to_string(), "5", |text| read_part(text).is_some()));
+            }
+            WidgetKind::Habits { .. } => own.push(Row::Buttons(vec![push(t.habit_add, Command::Write, true)])),
+            WidgetKind::Convert { from, to, .. } => {
+                let measure = unit_of(from).map(|unit| unit.measure).unwrap_or_default();
+                own.push(Row::Choice { field: Field::Measure, name: t.option_measure.to_string(), value: measure_name(t, measure).to_string() });
+                own.push(Row::Choice { field: Field::From, name: t.option_from.to_string(), value: from.clone() });
+                own.push(Row::Choice { field: Field::To, name: t.option_to.to_string(), value: to.clone() });
+            }
+            WidgetKind::Currency { from, to, .. } => {
+                own.push(Row::Choice { field: Field::From, name: t.option_from.to_string(), value: from.clone() });
+                own.push(Row::Choice { field: Field::To, name: t.option_to.to_string(), value: to.clone() });
+                own.push(Row::Words(wrap(t.option_rates_note)));
+            }
+            WidgetKind::Qr { text } => {
+                own.push(self.text(Field::Words, t.option_qr, text.clone(), t.qr_hint, |_| true));
+                own.push(Row::Words(wrap(t.option_qr_note)));
+            }
             _ => {}
         }
-        if !own.is_empty() {
-            rows.push(Row::Heading(t.option_heading.to_string()));
-            rows.append(&mut own);
+        rows.append(&mut own);
+    }
+
+    /// What is chosen of what this widget shows.
+    fn shown(&self, one: &Widget, wrap: &mut dyn FnMut(&str) -> Vec<String>, rows: &mut Vec<Row>) {
+        let (t, shows, kind) = (self.t, &one.shows, one.kind.kind());
+        let switch = |field: Field, name: &str, on: bool| Row::Switch { field, name: name.to_string(), on };
+        let choose = |field: Field, name: &str, names: Vec<String>, at: usize| Row::Segments { field, name: name.to_string(), names, at: Some(at) };
+        let steps = || strings([t.widget_size_s, t.widget_size_m, t.widget_size_l]);
+        let step = |step: Step| Step::ALL.iter().position(|&one| one == step).unwrap_or(1);
+        // Safari's own cards of what is visited often are of one size.
+        let cards = kind == Kind::Frequent && one.look.over(self.edit.page().look).material() == Material::Flat;
+        if kind.has_icons() {
+            rows.push(choose(Field::Listed, t.option_as, strings([t.option_as_icons, t.option_as_list]), usize::from(shows.lines)));
+            if !shows.lines && !cards {
+                rows.push(choose(Field::Icons, t.option_icons, steps(), step(shows.icons)));
+                rows.push(switch(Field::Names, t.option_names, !shows.nameless));
+            }
+        }
+        if kind.has_most() {
+            rows.push(Row::Choice { field: Field::Most, name: t.option_most.to_string(), value: most_name(t, shows.most) });
+        }
+        match &one.kind {
+            WidgetKind::Clock { .. } | WidgetKind::World { .. } => {
+                if kind == Kind::Clock {
+                    rows.push(switch(Field::Day, t.option_show_day, !shows.dayless));
+                }
+                let at = shows.h24.map_or(0, |h24| if h24 { 1 } else { 2 });
+                rows.push(choose(Field::Hours, t.option_hours, strings([t.page_windows, t.option_hours_24, t.option_hours_12]), at));
+            }
+            WidgetKind::Calendar => {
+                let [sunday, monday, ..] = ui_strings(self.lang).weekdays_short;
+                rows.push(choose(Field::Weekday, t.option_week, strings([sunday, monday]), usize::from(shows.monday)));
+            }
+            WidgetKind::Note { .. } => {
+                rows.push(choose(Field::Letters, t.option_letters, steps(), step(shows.letters)));
+                rows.push(switch(Field::Middle, t.option_middle, shows.middle));
+            }
+            WidgetKind::Todos { items } => {
+                rows.push(switch(Field::Undone, t.option_undone, shows.undone));
+                rows.push(Row::Buttons(vec![push(t.option_clear_done, Command::ClearDone, items.iter().any(|todo| todo.done))]));
+            }
+            WidgetKind::Photo { .. } => rows.push(switch(Field::Whole, t.option_whole, shows.whole)),
+            WidgetKind::Slides { .. } => {
+                rows.push(switch(Field::Whole, t.option_whole, shows.whole));
+                rows.push(switch(Field::Shuffled, t.option_shuffled, shows.shuffled));
+            }
+            _ => {}
+        }
+        if kind.has_order() || matches!(kind, Kind::Favorites | Kind::Folder) {
+            rows.push(Row::Words(wrap(t.option_drag_note)));
         }
     }
 
-    fn looks(&self, whose: Whose, rows: &mut Vec<Row>) {
+    /// The looks that are ready made and, under them, what each is made of.
+    fn looks(&self, whose: Whose, wrap: &mut dyn FnMut(&str) -> Vec<String>, rows: &mut Vec<Row>) {
         let t = self.t;
         let page = self.edit.page();
         let looks: Vec<WidgetLook> = match whose {
@@ -389,16 +504,19 @@ impl Told<'_> {
         };
         let name = if whose == Whose::Page { t.page_look } else { t.look_heading };
         rows.push(Row::Heading(name.to_string()));
+        let worn = common(looks.iter().map(|&look| Preset::of(look))).flatten();
+        let card = |&one: &Preset| Card { shown: Shown::Look(whose, one), name: preset_name(t, one), there: false, on: worn == Some(one) };
+        rows.extend(Preset::ALL.chunks(gallery::LOOKS).map(|line| Row::Cards(line.iter().map(card).collect())));
+        if !self.fold(Section::Fine(whose), t.look_fine, rows) {
+            return;
+        }
         let material = common(looks.iter().map(|l| l.material()));
-        rows.push(Row::Segments {
-            field: Field::Material(whose),
-            name: String::new(),
-            names: strings([t.look_glass, t.look_clear, t.look_tinted, t.look_solid, t.look_bare]),
-            at: material.and_then(|m| Material::ALL.iter().position(|&o| o == m)),
-        });
+        // Of several that are not the same, none is told.
+        let worn = material.map_or("\u{2014}", |m| material_name(t, m));
+        rows.push(Row::Choice { field: Field::Material(whose), name: t.look_material.to_string(), value: worn.to_string() });
         let first = looks.first().copied().unwrap_or_default();
         // Neither has a glass to bend.
-        if !matches!(material, Some(Material::Solid | Material::Bare)) {
+        if material.is_none_or(|m| m.is_glass() && m != Material::Solid) {
             let depth = (first.depth() * 100.0).round() as u16;
             rows.push(Row::Slider {
                 field: Field::Depth(whose),
@@ -414,6 +532,16 @@ impl Told<'_> {
             self.colors(Field::Tint(whose), t.look_tint, common(looks.iter().map(|l| l.tint)).flatten(), rows);
         }
         self.colors(Field::Accent(whose), t.look_accent, common(looks.iter().map(|l| l.accent)).flatten(), rows);
+        match whose {
+            Whose::Widgets => rows.push(Row::Buttons(vec![push(t.look_same, Command::PlainLook, self.chosen().iter().any(|w| w.look != WidgetLook::default()))])),
+            Whose::Page => {
+                rows.push(Row::Words(wrap(t.page_look_note)));
+                let pages = &self.edit.pages.pages;
+                if pages.len() > 1 {
+                    rows.push(Row::Buttons(vec![push(t.look_everywhere, Command::LookEverywhere, pages.iter().any(|p| p.look != page.look))]));
+                }
+            }
+        }
     }
 
     fn page(&self, wrap: &mut dyn FnMut(&str) -> Vec<String>) -> Vec<Row> {
@@ -422,7 +550,6 @@ impl Told<'_> {
         let pages = &self.edit.pages.pages;
         let behind = &self.background;
         let mut rows = vec![
-            Row::Heading(t.page_background.to_string()),
             Row::Choice { field: Field::Background, name: t.page_background.to_string(), value: backgrounds(t)[background_at(page)].to_string() },
         ];
         if let Some(PageBackground::Colors { top, bottom }) = page.background {
@@ -439,50 +566,55 @@ impl Told<'_> {
             });
             rows.push(Row::Slider { field: Field::Dim, name: t.page_dim.to_string(), value: format_percent(&behind.dim.to_string(), self.lang), at: usize::from(behind.dim), steps: 101 });
         }
-        rows.push(Row::Heading(t.page_window.to_string()));
-        let [buttons, downloads] = &self.own;
-        rows.push(Row::Choice { field: Field::WindowButtons, name: t.caption_buttons.to_string(), value: buttons.clone() });
-        rows.push(Row::Choice { field: Field::Downloads, name: t.page_save_to.to_string(), value: downloads.clone() });
+        self.looks(Whose::Page, wrap, &mut rows);
 
-        rows.push(Row::Heading(t.page_layout.to_string()));
-        rows.push(Row::Segments {
-            field: Field::Grid,
-            name: t.page_grid.to_string(),
-            names: strings([t.page_grid_free, t.page_grid_fine, t.page_grid_medium, t.page_grid_wide]),
-            at: Grid::ALL.iter().position(|&g| g == page.grid),
-        });
-        rows.push(Row::Slider {
-            field: Field::Margin,
-            name: t.page_margin.to_string(),
-            value: page.margin.to_string(),
-            at: usize::from(page.margin / MARGIN_STEP),
-            steps: usize::from(MOST_MARGIN / MARGIN_STEP) + 1,
-        });
-        rows.push(Row::Buttons(vec![push(t.arrange_tidy, Command::Tidy, page.widgets.len() > 1)]));
-        self.looks(Whose::Page, &mut rows);
-        rows.push(Row::Words(wrap(t.page_look_note)));
+        if self.fold(Section::Ready, t.page_templates, &mut rows) {
+            rows.push(Row::Words(wrap(t.page_template_note)));
+            let card = |&one: &Template| Card { shown: Shown::Page(one), name: template_name(t, one), there: false, on: false };
+            rows.extend(Template::ALL.chunks(gallery::PAGES).map(|line| Row::Cards(line.iter().map(card).collect())));
+        }
 
-        rows.push(Row::Heading(t.page_pages.to_string()));
+        if self.fold(Section::Layout, t.page_layout, &mut rows) {
+            rows.push(Row::Segments {
+                field: Field::Grid,
+                name: t.page_grid.to_string(),
+                names: strings([t.page_grid_free, t.page_grid_fine, t.page_grid_medium, t.page_grid_wide]),
+                at: Grid::ALL.iter().position(|&g| g == page.grid),
+            });
+            rows.push(Row::Slider {
+                field: Field::Margin,
+                name: t.page_margin.to_string(),
+                value: page.margin.to_string(),
+                at: usize::from(page.margin / MARGIN_STEP),
+                steps: usize::from(MOST_MARGIN / MARGIN_STEP) + 1,
+            });
+            rows.push(Row::Buttons(vec![push(t.arrange_tidy, Command::Tidy, page.widgets.len() > 1)]));
+        }
+
         let (at, count) = (self.edit.pages.current, pages.len());
-        if count > 1 {
-            rows.extend(pages.iter().enumerate().map(|(n, p)| Row::Line { name: page_name(t, p, n), detail: String::new(), command: Some(Command::GoTo(n)), remove: None, on: n == at }));
-            rows.push(self.text(Field::PageName, t.option_name, page.name.clone(), &fill(t.page_number, &[&(at + 1)]), |_| true));
-            rows.push(Row::Buttons(vec![push(t.page_up, Command::MovePage(true), at > 0), push(t.page_down, Command::MovePage(false), at + 1 < count)]));
-        }
-        rows.push(Row::Buttons(vec![push(t.page_new, Command::NewPage, count < MOST_PAGES), push(t.page_duplicate, Command::DuplicatePage, count < MOST_PAGES)]));
-        if count > 1 {
-            rows.push(Row::Buttons(vec![push(t.page_remove, Command::RemovePage, true)]));
+        if self.fold(Section::Pages, t.page_pages, &mut rows) {
+            if count > 1 {
+                rows.extend(pages.iter().enumerate().map(|(n, p)| Row::Line { name: page_name(t, p, n), detail: String::new(), command: Some(Command::GoTo(n)), remove: None, on: n == at }));
+                rows.push(self.text(Field::PageName, t.option_name, page.name.clone(), &fill(t.page_number, &[&(at + 1)]), |_| true));
+                rows.push(Row::Buttons(vec![push(t.page_up, Command::MovePage(true), at > 0), push(t.page_down, Command::MovePage(false), at + 1 < count)]));
+            }
+            rows.push(Row::Buttons(vec![push(t.page_new, Command::NewPage, count < MOST_PAGES), push(t.page_duplicate, Command::DuplicatePage, count < MOST_PAGES)]));
+            if count > 1 {
+                rows.push(Row::Buttons(vec![push(t.page_remove, Command::RemovePage, true)]));
+            }
         }
 
-        rows.push(Row::Heading(t.page_templates.to_string()));
-        rows.push(Row::Words(wrap(t.page_template_note)));
-        let template = |&one: &Template| push(template_name(t, one), Command::Template(one), true);
-        rows.extend(Template::ALL.chunks(2).map(|two| Row::Buttons(two.iter().map(template).collect())));
+        if self.fold(Section::Window, t.page_window, &mut rows) {
+            let [buttons, downloads] = &self.own;
+            rows.push(Row::Choice { field: Field::WindowButtons, name: t.caption_buttons.to_string(), value: buttons.clone() });
+            rows.push(Row::Choice { field: Field::Downloads, name: t.page_save_to.to_string(), value: downloads.clone() });
+        }
 
-        rows.push(Row::Heading(t.page_file.to_string()));
-        rows.push(Row::Words(wrap(t.page_file_note)));
-        rows.push(Row::Buttons(vec![push(t.page_export, Command::Export, true), push(t.page_import, Command::Import, count < MOST_PAGES)]));
-        rows.push(Row::Buttons(vec![push(t.page_reset, Command::Reset, !self.edit.is_own())]));
+        if self.fold(Section::File, t.page_file, &mut rows) {
+            rows.push(Row::Words(wrap(t.page_file_note)));
+            rows.push(Row::Buttons(vec![push(t.page_export, Command::Export, true), push(t.page_import, Command::Import, count < MOST_PAGES)]));
+        }
+        rows.push(Row::Buttons(vec![push(t.page_reset, Command::Reset, !self.edit.is_own() || !self.as_new)]));
         rows
     }
 }
@@ -516,6 +648,26 @@ fn read_minutes(text: &str) -> Option<u32> {
     (1..=LONGEST * 60).contains(&seconds).then_some(seconds)
 }
 
+/// How long a part of a focus timer is, in minutes.
+fn read_part(text: &str) -> Option<u16> {
+    text.trim().parse().ok().filter(|minutes| (1..=focus::LONGEST).contains(minutes))
+}
+
+pub(super) fn measure_name(t: &SonariStrings, measure: Measure) -> &'static str {
+    match measure {
+        Measure::Length => t.measure_length,
+        Measure::Weight => t.measure_weight,
+        Measure::Warmth => t.measure_warmth,
+        Measure::Volume => t.measure_volume,
+        Measure::Speed => t.measure_speed,
+        Measure::Area => t.measure_area,
+        Measure::Time => t.measure_time,
+        Measure::Data => t.measure_data,
+        Measure::Pressure => t.measure_pressure,
+        Measure::Energy => t.measure_energy,
+    }
+}
+
 /// What the field for `field` holds when it is begun to be typed in.
 pub(super) fn text_of(edit: &Edit, field: Field, lang: Language, t: &SonariStrings) -> String {
     let look = |whose: Whose| match whose {
@@ -525,6 +677,7 @@ pub(super) fn text_of(edit: &Edit, field: Field, lang: Language, t: &SonariStrin
     let color = |rgb: Option<u32>| rgb.map(written_color).unwrap_or_default();
     match field {
         Field::PageName => return edit.page().name.clone(),
+        Field::Heading => return edit.chosen().map(|w| w.shows.name.clone()).unwrap_or_default(),
         Field::Tint(whose) => return color(look(whose).tint),
         Field::Accent(whose) => return color(look(whose).accent),
         Field::Top | Field::Foot => {
@@ -539,7 +692,10 @@ pub(super) fn text_of(edit: &Edit, field: Field, lang: Language, t: &SonariStrin
         (Some(WidgetKind::Countdown { name, .. } | WidgetKind::Shortcut { name, .. }), Field::Name) => name.clone(),
         (Some(WidgetKind::Countdown { day, .. }), Field::Day) => format_date(*day, lang),
         (Some(WidgetKind::Timer { seconds, .. }), Field::Minutes) => minutes(*seconds, t),
-        (Some(WidgetKind::Shortcut { url, .. }), Field::Address) => url.clone(),
+        (Some(WidgetKind::Shortcut { url, .. } | WidgetKind::Feed { address: url }), Field::Address) => url.clone(),
+        (Some(WidgetKind::Focus { focus }), Field::Minutes) => focus.work.to_string(),
+        (Some(WidgetKind::Focus { focus }), Field::Rest) => focus.rest.to_string(),
+        (Some(WidgetKind::Qr { text }), Field::Words) => text.clone(),
         _ => String::new(),
     }
 }
@@ -607,6 +763,24 @@ fn put_own(widget: &mut Widget, field: Field, value: &Value<'_>, lang: Language,
         (Field::Title, &Value::On(on)) if kind.has_title() => widget.title = on,
         (Field::Locked, &Value::On(on)) => widget.locked = on,
         (Field::Grows, &Value::On(on)) if kind.grows() => widget.grows = on,
+        (Field::Heading, &Value::Said(text)) if kind.has_name() => widget.shows.name = text.trim().chars().take(LONGEST_NAME).collect(),
+        (Field::Listed, &Value::At(n)) if kind.has_icons() => widget.shows.lines = n == 1,
+        (Field::Icons | Field::Letters, &Value::At(n)) if kind == Kind::Note || kind.has_icons() => {
+            let Some(&step) = Step::ALL.get(n) else {
+                return false;
+            };
+            *(if field == Field::Icons { &mut widget.shows.icons } else { &mut widget.shows.letters }) = step;
+        }
+        (Field::Names, &Value::On(on)) if kind.has_icons() => widget.shows.nameless = !on,
+        // All of them first, and then so many.
+        (Field::Most, &Value::At(n)) if kind.has_most() && n <= MOST.len() => widget.shows.most = n.checked_sub(1).map(|n| MOST[n]),
+        (Field::Day, &Value::On(on)) if kind == Kind::Clock => widget.shows.dayless = !on,
+        (Field::Hours, &Value::At(n)) if matches!(kind, Kind::Clock | Kind::World) => widget.shows.h24 = [None, Some(true), Some(false)].get(n).copied().flatten(),
+        (Field::Weekday, &Value::At(n)) if kind == Kind::Calendar => widget.shows.monday = n == 1,
+        (Field::Middle, &Value::On(on)) if kind == Kind::Note => widget.shows.middle = on,
+        (Field::Undone, &Value::On(on)) if kind == Kind::Todos => widget.shows.undone = on,
+        (Field::Whole, &Value::On(on)) if matches!(kind, Kind::Photo | Kind::Slides) => widget.shows.whole = on,
+        (Field::Shuffled, &Value::On(on)) if kind == Kind::Slides => widget.shows.shuffled = on,
         _ => match (&mut widget.kind, field, value) {
             (WidgetKind::Clock { face, .. }, Field::Face, &Value::At(n)) => *face = if n == 0 { ClockFace::Digital } else { ClockFace::Hands },
             (WidgetKind::Clock { seconds, .. }, Field::Seconds, &Value::On(on)) => *seconds = on,
@@ -621,6 +795,31 @@ fn put_own(widget: &mut Widget, field: Field, value: &Value<'_>, lang: Language,
                 None => return false,
             },
             (WidgetKind::Shortcut { url, .. }, Field::Address, &Value::Said(text)) => *url = text.trim().to_string(),
+            (WidgetKind::Feed { address }, Field::Address, &Value::Said(text)) => match text.trim() {
+                "" => address.clear(),
+                text if asked(text).is_some() => *address = text.to_string(),
+                _ => return false,
+            },
+            (WidgetKind::Focus { focus }, Field::Minutes | Field::Rest, &Value::Said(text)) => {
+                let Some(minutes) = read_part(text) else {
+                    return false;
+                };
+                let part = if field == Field::Rest { &mut focus.rest } else { &mut focus.work };
+                if *part != minutes {
+                    *part = minutes;
+                    focus.reset();
+                }
+            }
+            (WidgetKind::Qr { text: kept }, Field::Words, &Value::Said(text)) => *kept = text.trim().to_string(),
+            (WidgetKind::Convert { from, to, .. }, Field::Measure, &Value::At(n)) => {
+                let Some(measure) = Measure::ALL.get(n) else {
+                    return false;
+                };
+                if unit_of(from).is_none_or(|unit| unit.measure != *measure) {
+                    let (first, other) = measure.first();
+                    (*from, *to) = (first.to_string(), other.to_string());
+                }
+            }
             (WidgetKind::Slides { every, .. }, Field::Every, &Value::At(n)) => match EVERY.get(n) {
                 Some(&secs) => *every = secs.max(FASTEST_SLIDES),
                 None => return false,
@@ -640,6 +839,8 @@ mod tests {
     use shell_core::sonari_strings_in;
 
     const TODAY: Date = Date::new(2026, 12, 22);
+    const OPEN: [Section; 7] =
+        [Section::Fine(Whose::Widgets), Section::Fine(Whose::Page), Section::Ready, Section::Layout, Section::Pages, Section::Window, Section::File];
 
     fn edit(kinds: &[Kind]) -> Edit {
         let widgets = kinds.iter().enumerate().map(|(n, &kind)| Widget::new(n as u64 + 1, WidgetKind::new(kind, TODAY), Place::new(-300, 24 + 400 * n as i32, 164, 164))).collect();
@@ -659,26 +860,41 @@ mod tests {
             typing: None,
             search,
             group: None,
-            card_size: None,
+            size: None,
+            had: &[],
+            unfolded: &OPEN,
             own: crate::sonari::prefs::own_names(&SonariSettings::default(), sonari_strings_in(lang)),
+            as_new: true,
         }
     }
 
     fn rows(told: &Told<'_>, tab: Tab) -> Vec<Row> {
-        told.rows(tab, &mut |text| vec![text.to_string()])
+        told.rows(tab, 800.0, &mut |text| vec![text.to_string()]).0
     }
 
     #[test]
     fn the_gallery_finds_by_name_in_the_users_language_and_by_group() {
         let edit = edit(&[Kind::Search]);
-        let found = |lang, text| cards(&told(&edit, lang, text)).iter().map(|c| c.kind).collect::<Vec<_>>();
+        let of = |told: &Told<'_>| {
+            let mut kinds: Vec<Kind> = Vec::new();
+            for row in rows(told, Tab::Widgets) {
+                let Row::Cards(cards) = row else { continue };
+                for card in cards {
+                    let Shown::Widget(kind, _) = card.shown else { panic!("only widgets are in the gallery") };
+                    assert_eq!(card.there, kind == Kind::Search, "one page has one search field");
+                    if kinds.last() != Some(&kind) {
+                        kinds.push(kind);
+                    }
+                }
+            }
+            kinds
+        };
+        let found = |lang, text| of(&told(&edit, lang, text));
         assert_eq!(found(Language::PtBr, "relogio mundial"), [Kind::World]);
         assert!(found(Language::EnUs, "clock").contains(&Kind::Clock));
-        assert_eq!(found(Language::PtBr, "").len(), Kind::ALL.len());
+        assert_eq!(found(Language::PtBr, ""), Kind::ALL);
         assert!(found(Language::PtBr, "xyz").is_empty());
-        let one = cards(&Told { group: Some(Group::Writing), ..told(&edit, Language::PtBr, "") });
-        assert_eq!(one.iter().map(|c| c.kind).collect::<Vec<_>>(), [Kind::Note, Kind::Todos]);
-        assert!(cards(&told(&edit, Language::EnUs, "")).iter().all(|c| c.there == (c.kind == Kind::Search)), "one page has one search field");
+        assert_eq!(of(&Told { group: Some(Group::Writing), ..told(&edit, Language::PtBr, "") }), [Kind::Note, Kind::Todos, Kind::Habits]);
     }
 
     /// What a translation made too long for the panel, of all the languages at once.
@@ -693,7 +909,8 @@ mod tests {
         use std::collections::HashMap;
 
         use super::super::draw::PageLook;
-        use super::super::over::Previews;
+        use super::super::cards::Previews;
+        use super::super::gallery::sheet_geometry;
         use super::super::panel::{PanelView, WIDTH, panel_geometry};
 
         let mut scene = crate::sonari::scene::Scene::new(&crate::finder_fonts::Win32FontSource.load_ui_fonts());
@@ -707,8 +924,6 @@ mod tests {
         };
         let mut edits: Vec<(String, Tab, Edit)> = Kind::ALL.iter().map(|&kind| (format!("{kind:?}"), Tab::Selected, chosen(&[kind], 1))).collect();
         edits.extend([
-            ("nothing".into(), Tab::Selected, chosen(&[], 0)),
-            ("none chosen".into(), Tab::Selected, chosen(&[Kind::Clock], 0)),
             ("many".into(), Tab::Selected, chosen(&[Kind::Clock, Kind::Note, Kind::Date], 3)),
             ("page".into(), Tab::Page, chosen(&[Kind::Clock], 0)),
             ("the other choices".into(), Tab::Page, chosen(&[Kind::Clock], 0)),
@@ -720,12 +935,14 @@ mod tests {
                 let set = SonariSettings { window_buttons: WindowButtons::Windows, downloads_ask: true, ..Default::default() };
                 told.own = crate::sonari::prefs::own_names(&set, told.t);
             }
-            let rows = told.rows(*tab, &mut |text| scene.wrapped(text, WIDTH - 34.0, Typography::FOOTNOTE, FontFace::Regular));
-            let area = RectF::new(0.0, 0.0, WIDTH, 2600.0);
+            let (rows, aside) = told.rows(*tab, 760.0, &mut |text| scene.wrapped(text, WIDTH - 34.0, Typography::FOOTNOTE, FontFace::Regular));
+            let wide = if *tab == Tab::Widgets { 1040.0 } else { WIDTH };
+            let area = RectF::new(0.0, 0.0, wide, 3000.0);
             let view = PanelView {
-                geom: panel_geometry(area, &rows, 0.0, 1.0),
+                geom: if *tab == Tab::Widgets { sheet_geometry(area, &rows, aside, 0.0, 1.0) } else { panel_geometry(area, &rows, 0.0, 1.0) },
                 rows,
                 tab: *tab,
+                title: told.title(*tab),
                 scroll: 0.0,
                 hover: None,
                 pressed: None,
@@ -737,10 +954,10 @@ mod tests {
                 switch: None,
                 previews: 0,
             };
-            let look = PageLook { strings: told.t, palette: &palette, scale: 1.0, icons: &icons, pictures: &pictures, cover: None, credit: None, glassy: false, inks: None };
-            let mut px = vec![0u32; WIDTH as usize * 2600];
+            let look = PageLook { strings: told.t, palette: &palette, scale: 1.0, icons: &icons, pictures: &pictures, cover: None, credit: None, inks: None, pressed: None, links: [0.0; 5] };
+            let mut px = vec![0u32; wide as usize * 3000];
             scene.text.watch_cut();
-            scene.draw_panel(&mut Canvas::new(&mut px, WIDTH as usize, 2600), &view, &look, &palette, &Previews::default(), shell_core::GlassProfile::default());
+            scene.draw_panel(&mut Canvas::new(&mut px, wide as usize, 3000), &view, &look, &palette, &Previews::default(), shell_core::GlassProfile::default());
             all.extend(scene.text.take_cut().into_iter().map(|words| format!("{lang:?} {what}: {words}")));
         }
         all.dedup();
@@ -754,11 +971,68 @@ mod tests {
                 let mut edit = edit(&[kind]);
                 edit.selected = vec![1];
                 let rows = rows(&told(&edit, lang, ""), Tab::Selected);
-                let has = |f: Field| rows.iter().any(|r| matches!(r, Row::Segments { field, .. } | Row::Switch { field, .. } if *field == f));
+                let has = |f: Field| rows.iter().any(|r| r.field() == Some(f));
                 assert!(has(Field::Size) && has(Field::Material(Whose::Widgets)) && has(Field::Locked), "{kind:?}");
                 assert_eq!(has(Field::Title), kind.has_title(), "{kind:?}");
                 assert_eq!(has(Field::Grows), kind.grows(), "{kind:?}");
+                assert_eq!((has(Field::Heading), has(Field::Most), has(Field::Listed)), (kind.has_name(), kind.has_most(), kind.has_icons()), "{kind:?}");
             }
+        }
+    }
+
+    #[test]
+    fn what_a_widget_shows_is_set_on_it_and_is_what_its_rows_say() {
+        let sets: [(Kind, Field, Value<'static>); 16] = [
+            (Kind::Favorites, Field::Heading, Value::Said("  Meus sites ")),
+            (Kind::Favorites, Field::Icons, Value::At(2)),
+            (Kind::Favorites, Field::Names, Value::On(false)),
+            (Kind::Folder, Field::Listed, Value::At(1)),
+            (Kind::Frequent, Field::Most, Value::At(3)),
+            (Kind::Clock, Field::Day, Value::On(false)),
+            (Kind::Clock, Field::Hours, Value::At(2)),
+            (Kind::World, Field::Hours, Value::At(1)),
+            (Kind::Calendar, Field::Weekday, Value::At(1)),
+            (Kind::Note, Field::Letters, Value::At(0)),
+            (Kind::Note, Field::Middle, Value::On(true)),
+            (Kind::Todos, Field::Undone, Value::On(true)),
+            (Kind::Photo, Field::Whole, Value::On(true)),
+            (Kind::Slides, Field::Whole, Value::On(true)),
+            (Kind::Slides, Field::Shuffled, Value::On(true)),
+            (Kind::Reading, Field::Most, Value::At(MOST.len())),
+        ];
+        for (kind, field, value) in sets {
+            let mut edit = edit(&[kind]);
+            edit.selected = vec![1];
+            assert!(edit.page().widgets[0].shows.comes());
+            assert!(put(&mut edit, field, &value, Language::PtBr, TODAY), "{kind:?} {field:?}");
+            assert!(!edit.page().widgets[0].shows.comes(), "{kind:?} {field:?}");
+            let rows = rows(&told(&edit, Language::PtBr, ""), Tab::Selected);
+            let row = rows.iter().find(|row| row.field() == Some(field)).unwrap_or_else(|| panic!("{kind:?} {field:?}"));
+            let said = match row {
+                Row::Text { value, .. } => Value::Said(value),
+                Row::Switch { on, .. } => Value::On(*on),
+                Row::Segments { at, .. } => Value::At(at.unwrap()),
+                Row::Choice { value, .. } => Value::At(MOST.iter().position(|most| most.to_string() == *value).unwrap() + 1),
+                _ => panic!("{kind:?} {field:?}"),
+            };
+            let meant = if let Value::Said(text) = value { Value::Said(text.trim()) } else { value };
+            assert_eq!(said, meant, "{kind:?} {field:?}");
+            // And back.
+            let back = match field {
+                Field::Heading => Value::Said(""),
+                Field::Icons | Field::Letters => Value::At(1),
+                _ => match meant {
+                    Value::On(on) => Value::On(!on),
+                    _ => Value::At(0),
+                },
+            };
+            assert!(put(&mut edit, field, &back, Language::PtBr, TODAY));
+            assert!(edit.page().widgets[0].shows.comes(), "{kind:?} {field:?}");
+        }
+        let mut clock = edit(&[Kind::Clock]);
+        clock.selected = vec![1];
+        for (field, value) in [(Field::Icons, Value::At(2)), (Field::Most, Value::At(1)), (Field::Undone, Value::On(true)), (Field::Heading, Value::Said("a"))] {
+            assert!(!put(&mut clock, field, &value, Language::PtBr, TODAY), "a clock has no {field:?}");
         }
     }
 
@@ -776,7 +1050,23 @@ mod tests {
         assert_eq!(edit.page().look.depth(), 2.0);
         edit.selected = vec![1, 3];
         let rows = rows(&told(&edit, Language::EnUs, ""), Tab::Selected);
-        assert!(rows.iter().any(|r| matches!(r, Row::Segments { field: Field::Material(_), at: None, .. })), "they are not the same");
+        let worn = rows.iter().find_map(|r| if let Row::Choice { field: Field::Material(_), value, .. } = r { Some(value.as_str()) } else { None });
+        assert_eq!(worn, Some("\u{2014}"), "they are not the same");
+    }
+
+    #[test]
+    fn a_part_that_is_folded_has_only_its_name() {
+        let mut edit = edit(&[Kind::Clock]);
+        edit.selected = vec![1];
+        for (tab, folds) in [(Tab::Selected, 1), (Tab::Page, 6)] {
+            let open = rows(&told(&edit, Language::EnUs, ""), tab);
+            let shut = rows(&Told { unfolded: &[], ..told(&edit, Language::EnUs, "") }, tab);
+            let names = |rows: &[Row]| rows.iter().filter_map(|r| if let Row::Fold { name, .. } = r { Some(name.clone()) } else { None }).collect::<Vec<_>>();
+            assert_eq!(names(&shut).len(), folds, "{tab:?}");
+            assert_eq!(names(&shut), names(&open), "they stay where they are");
+            assert!(shut.len() < open.len() && shut.iter().filter(|r| !matches!(r, Row::Fold { .. })).all(|r| open.contains(r)));
+        }
+        assert_eq!(told(&edit, Language::PtBr, "").title(Tab::Selected), kind_name(sonari_strings_in(Language::PtBr), Kind::Clock));
     }
 
     #[test]

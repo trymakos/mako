@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::settings::DownloadsKept;
+use super::torrents::{Now, Torrent};
 use crate::i18n::Language;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,9 @@ pub struct Download {
     pub why: Stopped,
     /// Sonari brings it in parts: what came of it stays on the disk, to go on with another day.
     pub kept: bool,
+    /// It comes from other people who have it: which torrent it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<Torrent>,
     /// It is being brought: how it goes is told by who does, and it can go on from where it is.
     #[serde(skip)]
     pub live: bool,
@@ -92,7 +96,12 @@ impl Download {
     /// Whether its address gives the file again: one a page made (`blob:`, `data:`) is gone.
     pub fn can_retry(&self) -> bool {
         let lower = self.url.trim_start().to_ascii_lowercase();
-        ["http://", "https://", "ftp://", "file:"].iter().any(|scheme| lower.starts_with(scheme))
+        ["http://", "https://", "ftp://", "file:", "magnet:"].iter().any(|scheme| lower.starts_with(scheme))
+    }
+
+    /// The file of torrent `hash`, unless it was canceled.
+    pub fn is_torrent(&self, hash: &str) -> bool {
+        self.torrent.as_ref().is_some_and(|torrent| torrent.hash == hash) && self.state != DownloadState::Canceled
     }
 
     /// The same file in the lists of two windows.
@@ -138,6 +147,29 @@ impl Download {
             self.last_sample = Some((now, received));
         }
         self.received = received;
+    }
+
+    /// Notes how a torrent is at `now` (seconds, fractional).
+    pub fn sample_torrent(&mut self, is: &Now, now: f64) {
+        let Some(torrent) = &mut self.torrent else {
+            return;
+        };
+        (torrent.checking, torrent.alone) = (is.checking, is.alone);
+        // What came is told from what was there and only had to be looked over: a piece counts as in
+        // once it is whole, and it would go by jumps.
+        self.sample(is.moved, now);
+        if is.checking || is.alone {
+            self.rests();
+        }
+        self.received = is.received;
+        if is.total > 0 {
+            self.total = Some(is.total);
+        }
+    }
+
+    /// Whether others still get it from this PC, now that it is whole.
+    pub fn is_shared(&self) -> bool {
+        self.torrent.as_ref().is_some_and(|torrent| torrent.shared) && self.state == DownloadState::Completed
     }
 }
 
@@ -220,6 +252,9 @@ impl Downloads {
             item.rests();
             item.state = DownloadState::InProgress;
             (item.finished, item.why, item.live, item.missing) = (None, Stopped::Unknown, true, false);
+            if let Some(torrent) = &mut item.torrent {
+                (torrent.checking, torrent.alone, torrent.shared) = (false, false, false);
+            }
             if !item.kept {
                 item.received = 0;
             }
@@ -322,17 +357,33 @@ impl Downloads {
             {
                 item.received = total;
             }
+            // One that others still get from here stays for as long as they do: it can be stopped there.
             if state == DownloadState::Completed && kept == DownloadsKept::UponSuccess {
-                self.items.retain(|d| d.id != id);
+                self.items.retain(|d| d.id != id || d.is_shared());
             }
         }
+    }
+
+    /// Whether others get file `id` from this PC now that it is whole.
+    pub fn share(&mut self, id: u64, shared: bool, kept: DownloadsKept) {
+        if let Some(torrent) = self.get_mut(id).and_then(|item| item.torrent.as_mut()) {
+            let over = std::mem::replace(&mut torrent.shared, shared) && !shared;
+            if over && kept == DownloadsKept::UponSuccess {
+                self.items.retain(|d| d.id != id || d.state != DownloadState::Completed);
+            }
+        }
+    }
+
+    /// The line of torrent `hash`, the newest one first, unless it was canceled.
+    pub fn of_torrent(&self, hash: &str) -> Option<&Download> {
+        self.items.iter().find(|d| d.is_torrent(hash))
     }
 
     /// Takes off the list what `kept` no longer keeps: finished files older than a day, or all
     /// finished ones when Sonari quits. One that can go on has something on the disk: it stays.
     pub fn prune(&mut self, kept: DownloadsKept, now: i64, quitting: bool) {
         self.items.retain(|d| {
-            if d.is_active() || d.kept {
+            if d.is_active() || d.kept || d.is_shared() {
                 return true;
             }
             match kept {
@@ -346,9 +397,9 @@ impl Downloads {
 
     /// What is kept of files that were not whole when Sonari last closed: `left` says how much there
     /// is of each on the disk, if anything is.
-    pub fn settle_kept(&mut self, left: impl Fn(&str) -> Option<u64>) {
+    pub fn settle_kept(&mut self, left: impl Fn(&Download) -> Option<u64>) {
         for item in self.items.iter_mut().filter(|d| d.kept) {
-            match left(&item.path) {
+            match left(item) {
                 Some(received) => item.received = received,
                 None => item.kept = false,
             }
@@ -448,7 +499,7 @@ mod tests {
         d.get_mut(half).unwrap().sample(300, 1.0);
         // Sonari closes, and opens another day: more was written than the list knew of.
         let mut d: Downloads = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
-        d.settle_kept(|path| path.ends_with("half").then_some(400));
+        d.settle_kept(|d| d.path.ends_with("half").then_some(400));
         d.settle_unfinished(|path| path.ends_with("whole").then_some(1_000), 50);
         let item = d.get(half).unwrap();
         assert_eq!((item.state, item.why, item.received), (DownloadState::Interrupted, Stopped::Closed, 400));
@@ -541,6 +592,59 @@ mod tests {
         assert_eq!((d.items.len(), d.items[0].id, d.items[0].name.as_str(), d.items[0].total), (2, id, "a (1).zip", Some(120)));
         d.get_mut(id).unwrap().url = "blob:https://a.com/1".into();
         assert!(!d.get(id).unwrap().can_retry());
+    }
+
+    /// A torrent in the list, of `total` bytes.
+    fn torrent(list: &mut Downloads, hash: &str, total: u64) -> u64 {
+        let id = list.start(&format!("magnet:?xt=urn:btih:{hash}"), &format!("C:/dl/{hash}"), Some(total), 1);
+        list.get_mut(id).unwrap().torrent = Some(Torrent { hash: hash.into(), ..Torrent::default() });
+        list.keep(id, true);
+        id
+    }
+
+    #[test]
+    fn a_torrent_goes_as_fast_as_it_comes_though_its_pieces_count_once_whole() {
+        let mut d = Downloads::default();
+        let id = torrent(&mut d, "a", 0);
+        let item = d.get_mut(id).unwrap();
+        let is = |received, moved| Now { received, moved, total: 1_000, ..Now::default() };
+        item.sample_torrent(&Now { checking: true, ..is(300, 0) }, 0.0);
+        assert!(item.torrent.as_ref().unwrap().checking && item.speed == 0.0 && item.remaining_secs().is_none());
+        assert_eq!((item.received, item.total), (300, Some(1_000)));
+        item.sample_torrent(&is(300, 0), 1.0);
+        item.sample_torrent(&is(300, 100), 2.0);
+        assert_eq!((item.received, item.speed), (300, 100.0), "no piece is whole yet, and it comes all the same");
+        item.sample_torrent(&is(500, 200), 3.0);
+        assert_eq!((item.received, item.speed, item.remaining_secs()), (500, 100.0, Some(5)));
+        // With nobody to get it from there is no time left to tell.
+        item.sample_torrent(&Now { alone: true, ..is(500, 200) }, 4.0);
+        assert!(item.torrent.as_ref().unwrap().alone && item.remaining_secs().is_none());
+        assert!(item.can_retry());
+    }
+
+    #[test]
+    fn a_torrent_others_still_get_stays_in_the_list_until_they_do_not() {
+        for kept in DownloadsKept::ALL {
+            let mut d = Downloads::default();
+            let id = torrent(&mut d, "a", 10);
+            d.share(id, true, kept);
+            assert!(!d.get(id).unwrap().is_shared(), "not whole yet");
+            d.finish(id, DownloadState::Completed, 5, kept);
+            assert!(d.get(id).is_some_and(Download::is_shared), "{kept:?}");
+            d.prune(kept, 10_000_000, true);
+            assert!(d.of_torrent("a").is_some(), "{kept:?}");
+            d.share(id, false, kept);
+            assert_eq!(d.get(id).is_some(), kept != DownloadsKept::UponSuccess, "{kept:?}");
+        }
+        let mut d = Downloads::default();
+        let id = torrent(&mut d, "a", 10);
+        // How it was is not known another day.
+        d.share(id, true, DownloadsKept::Manually);
+        d.finish(id, DownloadState::Completed, 5, DownloadsKept::Manually);
+        let there: Downloads = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert!(!there.get(id).unwrap().is_shared() && there.get(id).unwrap().is_torrent("a"));
+        d.finish(id, DownloadState::Canceled, 6, DownloadsKept::Manually);
+        assert!(d.of_torrent("a").is_none());
     }
 
     #[test]

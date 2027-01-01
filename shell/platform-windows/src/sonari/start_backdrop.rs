@@ -2,23 +2,24 @@
 //! own: decoded, cut to the window, softened and seen through the glass, it takes longer than a
 //! frame has, and is made before the page is asked for. A widget that moves is then drawn again
 //! where it was and where it is, on the window's own thread, which takes a millisecond or two.
+//!
+//! There is no such picture without its glass: nothing is shown in its place, not even for a frame.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
 use shell_core::sonari::settings::StartBackground;
 use shell_core::sonari::start::{Material, WidgetLook};
-use shell_core::theme::DockThemeMode;
-use shell_core::{Appearance, DockTheme, IconBitmap, ScreenRect};
+use shell_core::{IconBitmap, ScreenRect};
 
 use super::profile_marks;
 use super::start_work::{Pattern, SourceKey};
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::AppWakeHandle;
-use crate::glass_menu::gpu::GlassTile;
-use crate::glass_plate::{GlassPlate, PlateLook};
+use crate::glass_plate::{self, GlassPlate, PlateLook, Slab};
+use crate::mac_menu::Access;
 
 /// The largest the picture is decoded, on a side.
 const MOST_SIDE: u32 = 3840;
@@ -27,8 +28,6 @@ const OUTGROWN: f32 = 64.0;
 /// How long the decoded picture is kept for another size of the window, and the glass's pictures
 /// once the page is no longer shown.
 const SOURCE_KEPT: Duration = Duration::from_secs(10);
-/// How long until the glass is made again, when it could not be drawn with after that either.
-const GLASS_AGAIN: Duration = Duration::from_secs(20);
 
 /// All the page's background is made from, without the glass on it.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +62,8 @@ pub(super) struct Piece {
 pub(super) struct Glass {
     pub pieces: Vec<Piece>,
     pub scale: f32,
-    pub look: Appearance,
+    /// What Windows asks of glass.
+    pub access: Access,
 }
 
 /// All the backdrop is made from: with the same it would be the same again.
@@ -73,11 +73,9 @@ pub(super) struct BackdropKey {
     pub glass: Glass,
 }
 
-/// The page's background as it was made.
+/// The page's background with the glass of its widgets on it.
 pub(super) struct Backdrop {
     pub picture: IconBitmap,
-    /// The pieces are drawn on it: the page has no panels of its own to draw.
-    pub glassy: bool,
 }
 
 /// What came of a key: `None` when its picture is not known yet (the wallpaper is still read).
@@ -93,8 +91,6 @@ struct State {
     shown: bool,
     /// What is to be put behind the glass again, let go of while the page was not shown.
     warm: Option<CoverKey>,
-    /// The glass is ready: what was made without it is made again.
-    ready: bool,
     closed: bool,
 }
 
@@ -102,14 +98,16 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    /// What draws the glass, once it is ready, and what it has behind it.
+    /// What draws the glass, and what it has behind it.
     studio: Mutex<Studio>,
 }
 
 #[derive(Default)]
 struct Studio {
-    plate: Option<GlassPlate>,
+    plate: GlassPlate,
     behind: Option<CoverKey>,
+    /// Pixels a DIP, of the page whose glass it was last.
+    scale: f32,
 }
 
 pub(super) struct Maker {
@@ -120,22 +118,10 @@ pub(super) struct Maker {
 }
 
 impl Maker {
-    /// The glass is got ready right away, on yet another thread: the display's driver may want a
-    /// second for it the first time, and the page does not wait for that.
     pub(super) fn new(wallpaper: WallpaperProbe, wake: AppWakeHandle) -> Self {
-        let shared: Arc<Shared> = Arc::default();
-        let theirs = shared.clone();
-        let _ = std::thread::Builder::new().name("sonari-glass".into()).spawn(move || {
-            let mut plate = GlassPlate::new();
-            if let Some(plate) = &mut plate {
-                warm_up(plate);
-            }
-            let ready = plate.is_some();
-            theirs.studio().plate = plate;
-            theirs.lock().ready = ready;
-            theirs.changed.notify_all();
-        });
-        Self { shared, started: false, wallpaper, wake }
+        // Every window's glass is drawn with the same: this is for the first of them.
+        glass_plate::warm();
+        Self { shared: Arc::default(), started: false, wallpaper, wake }
     }
 
     fn start(&mut self) {
@@ -159,8 +145,7 @@ impl Maker {
         self.shared.lock().made.as_ref().is_some_and(|(k, _)| k == key)
     }
 
-    /// The backdrop of `key`, each time it is made (without its glass, then with it); with `wait`,
-    /// as soon as it is.
+    /// The backdrop of `key`, once it is made; with `wait`, as soon as it is.
     pub(super) fn take(&self, key: &BackdropKey, wait: bool) -> Option<Option<Backdrop>> {
         self.shared.take(key, wait && self.started)
     }
@@ -186,36 +171,61 @@ impl Maker {
         }
     }
 
-    /// Makes `picture`, a page with the glass `was` on it, have `now`: only where they differ is
-    /// drawn again, which is told. `None` when what is behind is not at hand.
-    pub(super) fn redraw(&self, picture: &mut IconBitmap, cover: &CoverKey, was: &Glass, now: &Glass) -> Option<Vec<RectF>> {
+    /// Has a page with the glass `was` on it drawn with `now`: only where they differ, which is told.
+    /// `None` when what is behind is not at hand. It is had with [`take_redrawn`](Self::take_redrawn),
+    /// after what can be done in the meantime.
+    pub(super) fn redraw(&self, cover: &CoverKey, was: &Glass, now: &Glass) -> Option<Vec<RectF>> {
         let mut studio = self.shared.studio();
-        if studio.behind.as_ref() != Some(cover) || (was.scale, was.look) != (now.scale, now.look) {
+        if studio.behind.as_ref() != Some(cover) || (was.scale, was.access) != (now.scale, now.access) {
             return None;
         }
         let parts = apart(&was.pieces, &now.pieces, now.scale);
-        let plate = studio.plate.as_mut()?;
         let rects: Vec<ScreenRect> = parts.iter().map(|r| whole_pixels(*r)).collect();
-        if plate.draw(&mut picture.bgra_premul, &groups(now, cover.dark), &rects).is_err() {
+        let (look, slabs) = slabs(now, cover.dark);
+        if studio.plate.ask(&look, &slabs, &rects).is_err() {
             // The display is gone: all is made again, with another.
             studio.behind = None;
             return None;
         }
         Some(parts)
     }
-}
 
-/// Draws a little piece nobody sees: the display's driver makes what it draws with the first time
-/// it is asked to, not when it is told of it.
-fn warm_up(plate: &mut GlassPlate) {
-    const SIDE: usize = 96;
-    let mut page = vec![0xFF80_8080; SIDE * SIDE];
-    let piece = Piece { rect: RectF::new(16.0, 16.0, 64.0, 64.0), radius: 16.0, look: WidgetLook::default(), over: false };
-    let glass = Glass { pieces: vec![piece], scale: 1.0, look: Appearance::default() };
-    if plate.put_behind(&page.clone(), SIDE).is_ok() {
-        let _ = plate.draw(&mut page, &groups(&glass, true), &[ScreenRect::new(0, 0, SIDE as i32, SIDE as i32)]);
+    /// Puts what [`redraw`](Self::redraw) had drawn in `picture`, the page of `cover`. Not when another
+    /// was drawn since, or the display went: `picture` is as it was then.
+    pub(super) fn take_redrawn(&self, picture: &mut IconBitmap, cover: &CoverKey) -> bool {
+        let mut studio = self.shared.studio();
+        if studio.behind.as_ref() != Some(cover) {
+            return false;
+        }
+        let done = studio.plate.take(&mut picture.bgra_premul);
+        if done.is_err() {
+            studio.behind = None;
+        }
+        done.is_ok_and(|done| done)
     }
-    plate.rest();
+
+    /// `part` of the page's background with `glass` over it: for a picture of widgets apart from the
+    /// page. `None` when what is behind is not at hand.
+    pub(super) fn alone(&self, cover: &CoverKey, glass: &Glass, part: RectF) -> Option<IconBitmap> {
+        let mut studio = self.shared.studio();
+        if studio.behind.as_ref() != Some(cover) {
+            return None;
+        }
+        let part = whole_pixels(part);
+        let (wide, high) = (cover.page.0 as i32, cover.page.1 as i32);
+        if part.x < 0 || part.y < 0 || part.right() > wide || part.bottom() > high || part.is_empty() {
+            return None;
+        }
+        let mut page = vec![0u32; wide as usize * high as usize];
+        let (look, slabs) = slabs(glass, cover.dark);
+        if studio.plate.draw(&mut page, &look, &slabs, &[part]).is_err() {
+            studio.behind = None;
+            return None;
+        }
+        let row = |y: i32| (y * wide + part.x) as usize..(y * wide + part.right()) as usize;
+        let pixels = (part.y..part.bottom()).flat_map(|y| page[row(y)].iter().copied()).collect();
+        Some(IconBitmap::new(part.width as u32, part.height as u32, pixels))
+    }
 }
 
 impl Drop for Maker {
@@ -234,7 +244,7 @@ fn whole_pixels(r: RectF) -> ScreenRect {
 fn apart(was: &[Piece], now: &[Piece], scale: f32) -> Vec<RectF> {
     let mut parts: Vec<RectF> = Vec::new();
     let differ = was.iter().filter(|p| !now.contains(p)).chain(now.iter().filter(|p| !was.contains(p)));
-    for piece in differ.filter(|p| p.look.material() != Material::Bare) {
+    for piece in differ.filter(|p| p.look.material().is_glass()) {
         let by = GlassPlate::REACH * scale;
         let r = piece.rect;
         let mut part = RectF::new(r.x - by, r.y - by, r.width + by * 2.0, r.height + by * 2.0);
@@ -247,60 +257,36 @@ fn apart(was: &[Piece], now: &[Piece], scale: f32) -> Vec<RectF> {
     parts
 }
 
-/// The pieces as the plate draws them: those of a look together.
-pub(super) fn groups(glass: &Glass, dark: bool) -> Vec<(PlateLook, Vec<GlassTile>)> {
-    let mode = if dark { DockThemeMode::Dark } else { DockThemeMode::Light };
-    // The words on it follow the window's theme, and so does the glass.
-    let theme = DockTheme::from_appearance(glass.look, dark).with_mode(mode);
-    let mut groups: Vec<(PlateLook, Vec<GlassTile>)> = Vec::new();
-    for piece in &glass.pieces {
-        let Some(look) = plate_look(piece.look, &theme, glass.scale) else {
-            continue;
-        };
-        let r = piece.rect;
-        let tile = GlassTile { center: [r.center_x(), r.center_y()], half_size: [r.width * 0.5, r.height * 0.5], radius: piece.radius, lift: 0.0 };
-        match groups.iter_mut().find(|(l, _)| !piece.over && *l == look) {
-            Some((_, tiles)) => tiles.push(tile),
-            None => groups.push((look, vec![tile])),
-        }
-    }
-    groups
+/// The pieces as the plate draws them, those over the others last.
+pub(super) fn slabs(glass: &Glass, dark: bool) -> (PlateLook, Vec<Slab>) {
+    let of = |over: bool| glass.pieces.iter().filter(move |p| p.over == over).filter_map(|p| slab(p, dark));
+    (PlateLook { scale: glass.scale, dark, access: glass.access }, of(false).chain(of(true)).collect())
 }
 
-/// How a widget of `look` is drawn; `None` for one without a panel.
-fn plate_look(look: WidgetLook, theme: &DockTheme, scale: f32) -> Option<PlateLook> {
-    let dark = theme.mode.is_dark();
-    let part = |shift: u32| look.tint.map_or(0.0, |c| ((c >> shift) & 0xFF) as f32 / 255.0);
-    let tint = |much: f32| if look.tint.is_some() { [part(16), part(8), part(0), much] } else { [0.0; 4] };
-    // A coat of no colour of its own, or of a light one, is as those of macOS 27's widgets: even, and
-    // white where the theme is light. A deep colour is lit as a cover's is.
-    let even = if look.tint.is_some() { paleness(tint(1.0)) } else { 1.0 };
-    let (theme, dye, even, blur) = match look.material() {
-        Material::Glass => (theme.clone(), tint(0.30), 0.0, None),
-        Material::Clear => (theme.clone().with_tint_level(Some(0.0)), tint(0.16), 0.0, None),
-        Material::Tinted => {
-            let own = if dark { [0.11, 0.11, 0.12, 0.62] } else { [0.913, 0.913, 0.913, 0.552] };
-            (theme.clone(), if look.tint.is_some() { tint(0.62) } else { own }, even, (even > 0.5).then_some(FROST))
-        }
-        Material::Solid => {
-            let own = if dark { [0.11, 0.11, 0.12, 1.0] } else { [1.0; 4] };
-            (theme.clone(), if look.tint.is_some() { tint(1.0) } else { own }, even, None)
-        }
-        Material::Bare => return None,
+/// A widget's glass; `None` for one without a panel. It is a menu's, and what makes a material of it is
+/// how clear it is or what is laid over its face.
+pub(super) fn slab(piece: &Piece, dark: bool) -> Option<Slab> {
+    let look = piece.look;
+    let dyed = |much: f32| {
+        look.tint.map(|c| {
+            let part = |shift: u32| ((c >> shift) & 0xFF) as f32 / 255.0;
+            [part(16), part(8), part(0), much]
+        })
     };
-    Some(PlateLook { theme, scale, depth: look.depth(), blur, dye, even })
+    let own = |much: f32| if dark { [0.11, 0.11, 0.12, much] } else { [1.0, 1.0, 1.0, much] };
+    let (clear, coat) = match look.material() {
+        Material::Glass => (0.0, dyed(0.34)),
+        Material::Clear => (CLEAR, dyed(0.18)),
+        Material::Tinted => (0.0, Some(dyed(0.66).unwrap_or(own(0.6)))),
+        Material::Solid => (0.0, Some(dyed(1.0).unwrap_or(own(1.0)))),
+        Material::Flat | Material::Bare => return None,
+    };
+    let r = piece.rect;
+    Some(Slab { center: [r.center_x(), r.center_y()], half_size: [r.width * 0.5, r.height * 0.5], radius: piece.radius, depth: look.depth(), clear, coat })
 }
 
-/// How far macOS 27's frosted glass blurs what is behind it, in DIPs (a deviation).
-const FROST: f32 = 12.0;
-
-/// How far `dye` is a light colour, which has no room to be lit in: its top would be all white and
-/// its foot a grey patch in a white frame.
-fn paleness([r, g, b, _]: [f32; 4]) -> f32 {
-    let light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let t = ((light - 0.45) / 0.40).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+/// How clear clear glass is: enough is left of a menu's for words to be read on it.
+const CLEAR: f32 = 0.7;
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -355,10 +341,10 @@ pub(super) fn stand_in(had: &BackdropKey, made: &Backdrop, key: &BackdropKey) ->
     let (was, now) = (&had.cover, &key.cover);
     let alike = was.source.is_same_picture(&now.source)
         && (was.dark, was.deeper, was.blur, was.dim) == (now.dark, now.deeper, now.blur, now.dim)
-        && (had.glass.scale, had.glass.look) == (key.glass.scale, key.glass.look)
+        && (had.glass.scale, had.glass.access) == (key.glass.scale, key.glass.access)
         && had.glass.pieces.len() == key.glass.pieces.len();
     // Two colours are over in no time, and end where the page does.
-    if !alike || !made.glassy || now.source.colors.is_some() {
+    if !alike || now.source.colors.is_some() {
         return None;
     }
     let (w, h) = (was.page.0 as i32, was.page.1 as i32);
@@ -386,7 +372,7 @@ pub(super) fn stand_in(had: &BackdropKey, made: &Backdrop, key: &BackdropKey) ->
             && near(there.y, b.rect.y)
             && near(there.width, b.rect.width)
             && near(there.height, b.rect.height)
-            && (b.look.material() == Material::Bare || clear(b.rect))
+            && (!b.look.material().is_glass() || clear(b.rect))
     });
     if !stays || made.picture.bgra_premul.len() < (w * h) as usize {
         return None;
@@ -402,7 +388,7 @@ pub(super) fn stand_in(had: &BackdropKey, made: &Backdrop, key: &BackdropKey) ->
         pixels.extend_from_slice(&row[first as usize..last as usize]);
         pixels.extend((left + last..wide).map(|x| row[mirrored(x - left, w) as usize]));
     }
-    Some(Backdrop { picture: IconBitmap::new(wide as u32, tall as u32, pixels), glassy: true })
+    Some(Backdrop { picture: IconBitmap::new(wide as u32, tall as u32, pixels) })
 }
 
 /// What the thread has to do next.
@@ -412,15 +398,12 @@ enum Task {
     Warm(CoverKey),
 }
 
-/// Makes the last backdrop asked for, asleep in between. One made before the glass was ready is
-/// made again once it is.
+/// Makes the last backdrop asked for, asleep in between.
 fn work(shared: &Shared, source_of: impl Fn(Option<Source>, &CoverKey) -> Option<Source>, tell: impl Fn()) {
     let mut source: Option<Source> = None;
     let mut kept: Option<(CoverKey, IconBitmap)> = None;
-    let mut bare: Option<BackdropKey> = None;
     // The glass has pictures as large as the page.
     let mut laden = false;
-    let mut remade: Option<Instant> = None;
     loop {
         let task = {
             let mut state = shared.lock();
@@ -432,14 +415,7 @@ fn work(shared: &Shared, source_of: impl Fn(Option<Source>, &CoverKey) -> Option
                     state.making = Some(key.clone());
                     break Task::Make(Box::new(key));
                 }
-                if state.ready
-                    && let Some(key) = bare.take()
-                {
-                    break Task::Make(Box::new(key));
-                }
-                if state.ready
-                    && let Some(cover) = state.warm.take()
-                {
+                if let Some(cover) = state.warm.take() {
                     break Task::Warm(cover);
                 }
                 let shown = state.shown;
@@ -451,9 +427,7 @@ fn work(shared: &Shared, source_of: impl Fn(Option<Source>, &CoverKey) -> Option
                             drop(state);
                             let mut studio = shared.studio();
                             studio.behind = None;
-                            if let Some(plate) = &mut studio.plate {
-                                plate.rest();
-                            }
+                            studio.plate.rest();
                             laden = false;
                             drop(studio);
                             shared.lock()
@@ -483,31 +457,14 @@ fn work(shared: &Shared, source_of: impl Fn(Option<Source>, &CoverKey) -> Option
             Task::Make(key) => Some(&key.glass),
             Task::Warm(_) => None,
         };
-        let made = kept.as_ref().map(|(_, page)| {
-            let mut studio = shared.studio();
-            let made = seen_through(page, cover_key, glass, &mut studio);
-            // The display it was drawn with went (its driver was changed, or began again): another
-            // is made. Not each time, or a page that cannot have glass would have it made over and over.
-            let had = studio.plate.is_some() || remade.is_some();
-            if made.glassy || !had || remade.is_some_and(|at| at.elapsed() < GLASS_AGAIN) {
-                return made;
-            }
-            remade = Some(Instant::now());
-            (studio.plate, studio.behind) = (GlassPlate::new(), None);
-            seen_through(page, cover_key, glass, &mut studio)
-        });
-        laden |= made.as_ref().is_some_and(|m| m.glassy);
+        let made = kept.as_ref().map(|(_, page)| seen_through(page, cover_key, glass, &mut shared.studio()));
+        laden |= made.is_some();
         let Task::Make(key) = task else {
             continue;
         };
         let key = *key;
-        bare = made.as_ref().is_some_and(|m| !m.glassy).then(|| key.clone());
         let there = made.is_some();
         let mut state = shared.lock();
-        // Drawn without glass though that is ready: it cannot be had for this page.
-        if state.ready {
-            bare = None;
-        }
         state.making = None;
         state.made = Some((key, made));
         drop(state);
@@ -568,25 +525,42 @@ fn strew(canvas: &mut Canvas<'_>, (w, h): (f32, f32), pattern: Pattern) {
     }
 }
 
-/// `page` behind the glass of `studio` when there is one, and `glass` drawn over it.
+/// `page` behind the glass of `studio`, and `glass` drawn over it.
 fn seen_through(page: &IconBitmap, key: &CoverKey, glass: Option<&Glass>, studio: &mut Studio) -> Backdrop {
     let mut picture = page.clone();
-    let mut glassy = false;
-    if let Some(plate) = &mut studio.plate {
+    // A second time, with another: the display it was drawn with may just have gone (its driver was
+    // changed, or began again).
+    let drawn = (0..2).any(|_| {
         if studio.behind.as_ref() != Some(key) {
-            studio.behind = plate.put_behind(&page.bgra_premul, page.width as usize).is_ok().then(|| key.clone());
+            studio.behind = glass_behind(studio, page, key, glass).then(|| key.clone());
         }
-        if studio.behind.is_some() {
-            glassy = glass.is_none_or(|glass| {
+        let done = studio.behind.is_some()
+            && glass.is_none_or(|glass| {
                 let parts: Vec<ScreenRect> = apart(&[], &glass.pieces, glass.scale).into_iter().map(whole_pixels).collect();
-                plate.draw(&mut picture.bgra_premul, &groups(glass, key.dark), &parts).is_ok()
+                let (look, slabs) = slabs(glass, key.dark);
+                studio.plate.draw(&mut picture.bgra_premul, &look, &slabs, &parts).is_ok()
             });
-            if !glassy {
-                studio.behind = None;
-            }
+        if !done {
+            studio.behind = None;
+        }
+        done
+    });
+    if let Some(glass) = glass.filter(|_| !drawn) {
+        // Neither the display nor the processor draws glass here: cards as the page's own are.
+        let mut canvas = Canvas::new(&mut picture.bgra_premul, page.width as usize, page.height as usize);
+        for piece in glass.pieces.iter().filter(|p| p.look.material().is_glass()) {
+            canvas.fill_rounded_rect(piece.rect, piece.radius, super::widgets::sections::plate(key.dark));
         }
     }
-    Backdrop { picture, glassy }
+    Backdrop { picture }
+}
+
+fn glass_behind(studio: &mut Studio, page: &IconBitmap, key: &CoverKey, glass: Option<&Glass>) -> bool {
+    // Put there again for a page that is shown again: at the scale it had.
+    let scale = glass.map_or(studio.scale, |g| g.scale);
+    studio.scale = scale;
+    debug_assert_eq!((page.width, page.height), key.page);
+    studio.plate.put_behind(&page.bgra_premul, page.width as usize, scale).is_ok()
 }
 
 /// A picture decoded, where it came from, and the longest side it was decoded for.
@@ -619,10 +593,25 @@ fn source_of(wallpaper: &WallpaperProbe, kept: Option<Source>, key: &CoverKey) -
 /// How far out of focus the background is when it is soft, as Safari's is behind its Start Page.
 pub(super) const SOFT: u8 = 50;
 
-/// What dims the background: the theme's black or white, so much of it.
+/// How much of the sheet Safari lays over the desktop behind its Start Page there is, in hundredths,
+/// and what it is in the dark; it is white in the light. From the Mac's own pictures in the light:
+/// (150,120,80) behind it is (230,220,214) and (54,66,79) is (208,214,218). In the dark (18,20,22) is
+/// (35,35,36), and with nothing behind it the page is the sheet itself.
+pub(super) const SHEET: u8 = 77;
+const DARK_SHEET: u32 = 0xFF_282828;
+
+/// What dims the background, so much of it: Safari's sheet over the desktop out of focus, else the
+/// theme's black or white.
 fn veil(key: &CoverKey) -> u32 {
     let much = (f32::from(key.dim.min(100)) * 2.55).round() as u32;
-    much << 24 | if key.dark { 0 } else { 0xFF_FFFF }
+    let desktop = key.source.background == Some(StartBackground::Wallpaper) && key.blur >= SOFT;
+    let sheet = match (key.dark, desktop) {
+        (false, _) => 0xFF_FFFFFF,
+        (true, false) => 0,
+        (true, true) if key.deeper => super::night::darker(DARK_SHEET),
+        (true, true) => DARK_SHEET,
+    };
+    much << 24 | (sheet & 0xFF_FFFF)
 }
 
 /// `picture` over the whole of the page, its middle in its middle, out of focus as far as `key`
@@ -698,7 +687,7 @@ mod tests {
             shared.ask(&key(width));
         }
         let made = shared.take(&key(6), true).flatten().expect("made");
-        assert_eq!((made.picture.width, made.picture.height, made.glassy), (6, 4, false));
+        assert_eq!((made.picture.width, made.picture.height), (6, 4));
         assert!(shared.take(&key(6), true).is_none(), "given once, and nothing is coming: no wait");
         shared.lock().closed = true;
         shared.changed.notify_all();
@@ -710,14 +699,14 @@ mod tests {
         let cover = CoverKey { source, width: wide, height: tall, page: (wide, tall), dark: true, deeper: false, blur: 0, dim: 0 };
         let rect = RectF::new((wide as f32 * 0.5).round() + x, 90.0, 40.0, 30.0);
         let piece = Piece { rect, radius: 8.0, look: WidgetLook::default(), over: false };
-        BackdropKey { cover, glass: Glass { pieces: vec![piece], scale: 1.0, look: Appearance::default() } }
+        BackdropKey { cover, glass: Glass { pieces: vec![piece], scale: 1.0, access: Access::default() } }
     }
 
     fn drawn(key: &BackdropKey) -> Backdrop {
         let (w, h) = key.cover.page;
         // Each pixel says where it is, from the middle of the top.
         let at = |n: u32| 0xFF00_0000 | (n / w) << 12 | (n % w + 1000 - w / 2);
-        Backdrop { picture: IconBitmap::new(w, h, (0..w * h).map(at).collect()), glassy: true }
+        Backdrop { picture: IconBitmap::new(w, h, (0..w * h).map(at).collect()) }
     }
 
     #[test]
@@ -727,7 +716,7 @@ mod tests {
         for (wide, tall) in [(620, 410), (580, 390), (640, 380), (600, 400)] {
             let key = page_of(wide, tall, -20.0);
             let got = stand_in(&had, &made, &key).expect("as near as that it does");
-            assert_eq!((got.picture.width, got.picture.height, got.glassy), (wide, tall, true));
+            assert_eq!((got.picture.width, got.picture.height), (wide, tall));
             let own = drawn(&key).picture.bgra_premul;
             let (left, foot) = ((wide.max(600) - 600) as usize / 2, tall.min(400) as usize);
             for y in 0..tall as usize {
@@ -761,8 +750,6 @@ mod tests {
         low.glass.pieces[0].rect.y = 350.0;
         lower.glass.pieces[0].rect.y = 350.0;
         assert!(stand_in(&low, &made, &lower).is_none());
-        let bare = Backdrop { glassy: false, ..drawn(&had) };
-        assert!(stand_in(&had, &bare, &page_of(620, 400, -20.0)).is_none(), "without its glass");
     }
 
     #[test]
@@ -808,40 +795,56 @@ mod tests {
         assert_eq!(cover(&IconBitmap::new(1, 1, vec![0]), &key).width, 1);
     }
 
-    /// White is macOS 27's, by the numbers. Its widgets in full colour are white to their very edge,
-    /// with a close shadow the same all round (from the picture in Apple's Mac User Guide). Its
-    /// frosted glass makes black 52% and white 94%, evenly between, blurred by 12 DIPs.
     #[test]
-    fn white_is_as_macos_has_it() {
-        let (w, h) = (424usize, 244usize);
-        let theme = DockTheme::from_appearance(Appearance::default(), false).with_mode(DockThemeMode::Light);
-        let mut plate = GlassPlate::new().expect("a plate");
-        // The tile is from 40 to 384 across and from 40 to 204 down.
-        let mut drawn = |material: Material, behind: &dyn Fn(usize) -> u32| {
-            let mut page: Vec<u32> = (0..w * h).map(|n| 0xFF00_0000 | (behind(n % w) * 0x01_0101)).collect();
-            plate.put_behind(&page, w).unwrap();
-            let look = plate_look(WidgetLook { material: Some(material), ..WidgetLook::default() }, &theme, 1.0).unwrap();
-            let tile = GlassTile { center: [212.0, 122.0], half_size: [172.0, 82.0], radius: 20.0, lift: 0.0 };
-            plate.draw(&mut page, &[(look, vec![tile])], &[ScreenRect::new(0, 0, w as i32, h as i32)]).unwrap();
-            move |x: usize, y: usize| ((page[y * w + x] >> 8) & 0xFF) as f32
+    fn the_desktop_out_of_focus_is_under_safaris_sheet() {
+        let over = |behind: u32, dark: bool, deeper: bool| {
+            let source = SourceKey { background: Some(StartBackground::Wallpaper), ..SourceKey::default() };
+            let key = CoverKey { source, dark, deeper, blur: SOFT, dim: SHEET, ..key(8).cover };
+            let made = cover(&IconBitmap::new(2, 2, vec![0xFF00_0000 | behind; 4]), &key);
+            [16, 8, 0].map(|shift| ((made.bgra_premul[9] >> shift) & 0xFF) as i32)
         };
-        for grey in [0u32, 128, 255] {
-            let glass = drawn(Material::Tinted, &|_| grey)(212, 122);
-            let theirs = 255.0 * 0.52 + 0.42 * grey as f32;
-            assert!((glass - theirs).abs() <= 4.0, "{grey}: {glass}, not {theirs}");
-            let card = drawn(Material::Solid, &|_| grey);
-            assert!((40..384).all(|x| card(x, 122) >= 254.0) && (40..204).all(|y| card(212, y) >= 254.0), "over {grey}");
+        for (behind, dark, theirs) in [(0x96_7850, false, [230, 220, 214]), (0x36_424F, false, [208, 214, 218]), (0x12_1416, true, [35, 35, 36])] {
+            let ours = over(behind, dark, false);
+            assert!(ours.iter().zip(theirs).all(|(a, b)| (a - b).abs() <= 4), "{behind:06X}: {ours:?}, not {theirs:?}");
         }
-        // Over an edge, a Gaussian of 12 DIPs is a sixth of the way at one deviation from it.
-        let glass = drawn(Material::Tinted, &|x| if x < 212 { 0 } else { 255 });
-        let way = |x: usize| (glass(x, 122) - glass(140, 122)) / (glass(284, 122) - glass(140, 122));
-        assert!((way(200) - 0.16).abs() < 0.04 && (way(224) - 0.84).abs() < 0.04, "{} and {}", way(200), way(224));
-        let card = drawn(Material::Solid, &|_| 224);
-        for out in 1..=12usize {
-            let there = [card(40 - out, 122), card(383 + out, 122), card(212, 40 - out), card(212, 203 + out)].map(|v| v / 224.0);
-            assert!(there.iter().all(|v| (v - there[0]).abs() < 0.01), "{out} out: {there:?}");
-            let least = [0.70, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.98, 0.99].get(out - 1).copied().unwrap_or(0.995);
-            assert!((least..least + 0.07).contains(&there[0]), "{out} out: {}", there[0]);
+        assert!(over(0x12_1416, true, true)[0] < 24, "the darker dark look");
+    }
+
+    /// A page `w` by `h`, what is behind given by the column, with one widget of `material` on it, from 40
+    /// to 384 across and from 40 to 204 down.
+    fn widget_on(material: Material, dark: bool, behind: impl Fn(usize) -> u32) -> Vec<u32> {
+        const W: usize = 424;
+        let page: Vec<u32> = (0..W * 244).map(|n| 0xFF00_0000 | (behind(n % W) * 0x01_0101)).collect();
+        let look = WidgetLook { material: Some(material), ..WidgetLook::default() };
+        let piece = Piece { rect: RectF::new(40.0, 40.0, 344.0, 164.0), radius: 20.0, look, over: false };
+        let (told, laid) = slabs(&Glass { pieces: vec![piece], scale: 1.0, access: Access::default() }, dark);
+        let (mut plate, mut drawn) = (GlassPlate::default(), page.clone());
+        plate.put_behind(&page, W, 1.0).expect("a page");
+        plate.draw(&mut drawn, &told, &laid, &[ScreenRect::new(0, 0, W as i32, 244)]).expect("glass");
+        drawn.iter().map(|p| (p >> 8) & 0xFF).collect()
+    }
+
+    /// How much what is behind a widget is told in its middle, from black to white.
+    fn told_through(material: Material, dark: bool) -> i32 {
+        let middle = |grey: u32| widget_on(material, dark, |_| grey)[122 * 424 + 212] as i32;
+        middle(255) - middle(0)
+    }
+
+    #[test]
+    fn each_material_shows_as_much_as_it_says() {
+        for dark in [true, false] {
+            let [glass, clear, tinted, solid] = [Material::Glass, Material::Clear, Material::Tinted, Material::Solid].map(|m| told_through(m, dark));
+            assert!(solid.abs() <= 1, "nothing is seen through a solid one: {solid} dark {dark}");
+            assert!(solid < tinted && tinted < glass && glass < clear, "dark {dark}: {solid}, {tinted}, {glass}, {clear}");
+        }
+    }
+
+    /// The words on glass are the theme's, whatever is behind: so is the glass.
+    #[test]
+    fn glass_is_as_the_theme_over_anything() {
+        for grey in [0u32, 128, 255] {
+            let of = |dark: bool| widget_on(Material::Glass, dark, |_| grey)[122 * 424 + 212];
+            assert!(of(true) < 0x80 && of(false) > 0x80, "over {grey}: {} and {}", of(true), of(false));
         }
     }
 }

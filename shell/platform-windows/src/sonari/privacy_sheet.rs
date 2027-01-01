@@ -438,16 +438,16 @@ impl Look {
     fn of(dark: bool) -> Self {
         if dark {
             Self {
-                sheet: dusk(0xFF_1C1C1E),
-                card: dusk(0xFF_2C2C2E),
-                ink: 0xFF_FFFFFF,
-                label: 0xFF_98989F,
-                days: 0xFF_98989F,
-                track: dusk(0xFF_3A3A3D),
-                chosen: dusk(0xFF_68686E),
+                sheet: dusk(super::material::GROUND),
+                card: dusk(super::material::CARD),
+                ink: 0xFF_ECECEC,
+                label: 0xFF_A6A6A7,
+                days: 0xFF_A6A6A7,
+                track: dusk(super::material::CONTROL),
+                chosen: dusk(0xFF_5F5F60),
                 rule: 0x1F_FFFFFF,
                 green: 0xFF_30D158,
-                caption: 0xFF_8E8E95,
+                caption: 0xFF_888889,
             }
         } else {
             Self {
@@ -559,17 +559,7 @@ pub(super) fn draw(
         } else {
             [[round, tight, tight, tight], [tight, round, tight, tight], [tight, tight, round, round]]
         };
-        let summary = &state.data.summary;
-        let most = match &summary.most {
-            Some((name, 1)) => fill(t.privacy_most_one, &[name]),
-            Some((name, sites)) => fill(t.privacy_most_many, &[name, sites]),
-            None => t.privacy_most_none.to_string(),
-        };
-        let values = [
-            (t.privacy_prevented_label, summary.trackers.to_string()),
-            (t.privacy_share_label, format_percent(&summary.percent().to_string(), active_language())),
-            (t.privacy_most_label, most),
-        ];
+        let values = figures(&state.data.summary, t);
         for ((rect, corners), (label, value)) in geom.cards.iter().zip(corners).zip(&values) {
             if !view.is_visible(*rect) {
                 continue;
@@ -621,6 +611,20 @@ pub(super) fn draw(
     if state.focus == Some(Part::Done) {
         canvas.focus_ring(done, done.height * 0.5, with_alpha(palette.blue, 0.75), s);
     }
+}
+
+/// The three figures of `summary`: what each counts, and what it is.
+pub(in crate::sonari) fn figures(summary: &Summary, t: &SonariStrings) -> [(&'static str, String); 3] {
+    let most = match &summary.most {
+        Some((name, 1)) => fill(t.privacy_most_one, &[name]),
+        Some((name, sites)) => fill(t.privacy_most_many, &[name, sites]),
+        None => t.privacy_most_none.to_string(),
+    };
+    [
+        (t.privacy_prevented_label, summary.trackers.to_string()),
+        (t.privacy_share_label, format_percent(&summary.percent().to_string(), active_language())),
+        (t.privacy_most_label, most),
+    ]
 }
 
 /// The card with the two lists.

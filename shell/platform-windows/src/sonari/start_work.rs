@@ -13,15 +13,16 @@ use mako_ui::geom::RectF;
 
 use super::dialog::{Ask, AskKind};
 use super::profile_face::page_colour;
-use super::start_backdrop::{BackdropKey, CoverKey, Glass, SOFT};
-use super::start_slide::{Painter, ShotKey, StartShot, drawn_on};
+use super::start_backdrop::{BackdropKey, CoverKey, Glass, SHEET, SOFT};
+use super::start_slide::{Drawn, Painter, ShotKey, StartShot, drawn_on};
 use super::widgets::draw::{DARK_EDGE, LIGHT_EDGE, PageLook};
 use super::widgets::{StartData, StartGeom, View};
 use super::{Surface, SonariApp, now_secs};
 use crate::app_window::MakoAppWindow;
 
-/// How much of the Start Page is drawn ahead at once: these rows, until this long has passed.
-const ROWS_AT_ONCE: usize = 48;
+/// How many pixels go to the screen in the time that one more part of the window takes to be sent.
+const SENT_IN_THAT_TIME: f32 = 200_000.0;
+/// How long the Start Page is drawn ahead at once.
 const AHEAD_FOR: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Where the backdrop's picture comes from, to know when it must be made again.
@@ -67,22 +68,36 @@ pub(super) struct Background {
     pub dim: u8,
 }
 
+impl Background {
+    /// Out of focus, so that words are read on it as they are.
+    pub(super) fn is_soft(&self) -> bool {
+        self.blur >= SOFT
+    }
+
+    /// The page's own colour, with nothing over it: Safari's, where no picture was chosen.
+    pub(super) fn is_one_colour(&self) -> bool {
+        self.from == StartBackground::Plain && self.colors.is_none()
+    }
+}
+
 /// Whether what is behind the Start Page changed.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Behind {
     Same,
-    /// Only the glass did, there.
-    Parts(Vec<RectF>),
+    /// Only the glass does, there: it is being drawn, and [`SonariApp::finish_glass`] has it.
+    Parts(Vec<RectF>, Glass),
     New,
     /// It is still being made.
     NotYet,
 }
 
 /// How the Start Page's middle was brought up to date: how far it is moved from where it is kept,
-/// where on it something changed, and whether all of it was drawn.
+/// where on it something changed, whether there is more on it than that (a scroll brought it in),
+/// and whether most of it was drawn.
 pub(super) struct Kept {
     pub by: (f32, f32),
     pub parts: Vec<RectF>,
+    pub more: bool,
     pub anew: bool,
 }
 
@@ -204,6 +219,7 @@ impl SonariApp {
         // Softly out of focus, as Safari's background picture behind the Start Page; sharp, it is
         // only veiled enough for what is over it to read.
         let (blur, dim) = match (set.start_soft, self.dark()) {
+            (true, _) if from == StartBackground::Wallpaper => (SOFT, SHEET),
             (true, true) => (SOFT, if self.settings().deeper_dark { 70 } else { 50 }),
             (true, false) => (SOFT, 40),
             (false, true) => (0, if self.settings().deeper_dark { 52 } else { 31 }),
@@ -287,7 +303,7 @@ impl SonariApp {
             return Behind::Same;
         }
         let dark = self.dark();
-        let glass = Glass { pieces: geom.pieces(data), scale: self.scale, look: self.appearance };
+        let glass = Glass { pieces: geom.pieces(data), scale: self.scale, access: self.access };
         let behind = self.background_now();
         // The one there is, while nothing it is made from changed: a file is not looked at each
         // time a widget moves.
@@ -297,7 +313,7 @@ impl SonariApp {
         };
         let cover = CoverKey { source, width, height, page, dark, deeper: self.settings().deeper_dark, blur: behind.blur, dim: behind.dim };
         let key = BackdropKey { cover, glass };
-        // What was asked for and came: the one with the glass, or on another picture.
+        // What was asked for and came: the one on another picture.
         let came = self.start_wanted.as_ref() == Some(&key);
         if came
             && let Some(Some(made)) = self.backdrops.take(&key, false)
@@ -305,13 +321,9 @@ impl SonariApp {
             return self.put_backdrop(key, made);
         }
         let mut wait = shown;
-        if let Some((had, made)) = &mut self.start_backdrop {
+        if let Some((had, _)) = &mut self.start_backdrop {
             let same = had.cover == key.cover;
             if same && had.glass == key.glass {
-                // One made before the glass was ready gives way to the one with it.
-                if !made.glassy {
-                    self.start_wanted = Some(key);
-                }
                 return Behind::Same;
             }
             if !same {
@@ -320,21 +332,12 @@ impl SonariApp {
             }
             // Of the same size and theme, the one before does until then.
             let does = had.cover.page == key.cover.page && had.cover.dark == dark;
-            if does && !made.glassy {
-                had.glass = key.glass.clone();
-                if same {
-                    self.backdrops.ask(&key);
-                    self.start_wanted = Some(key);
-                }
-                return Behind::Same;
-            }
             if does
                 // One that stands in for its own is not drawn on: it goes as soon as that comes.
                 && self.start_near.is_none()
-                && let Some(parts) = self.backdrops.redraw(&mut made.picture, &had.cover, &had.glass, &key.glass)
+                && let Some(parts) = self.backdrops.redraw(&had.cover, &had.glass, &key.glass)
             {
-                had.glass = key.glass;
-                return Behind::Parts(parts);
+                return Behind::Parts(parts, std::mem::replace(&mut had.glass, key.glass));
             }
             wait &= same || !does;
         }
@@ -371,10 +374,22 @@ impl SonariApp {
         true
     }
 
+    /// Has the glass that is being drawn on the page's background. Whether it could: with no more of
+    /// it there it is as it `was`.
+    fn finish_glass(&mut self, was: Glass) -> bool {
+        let Some((key, made)) = &mut self.start_backdrop else {
+            return false;
+        };
+        let done = self.backdrops.take_redrawn(&mut made.picture, &key.cover);
+        if !done {
+            key.glass = was;
+        }
+        done
+    }
+
     fn put_backdrop(&mut self, key: BackdropKey, made: super::start_backdrop::Backdrop) -> Behind {
         self.start_near = None;
-        // One without the glass is followed by one with it.
-        self.start_wanted = (!made.glassy).then(|| key.clone());
+        self.start_wanted = None;
         self.start_backdrop = Some((key, made));
         self.start_pictures += 1;
         Behind::New
@@ -386,7 +401,6 @@ impl SonariApp {
             width: area.width,
             height: area.height,
             scale: self.scale,
-            scroll: self.start_scroll,
             dark: self.dark(),
             deeper: self.settings().deeper_dark,
             look: self.appearance,
@@ -399,29 +413,51 @@ impl SonariApp {
     /// Has the Start Page's middle kept as it is to be, showing `data` laid out as `geom`: drawn
     /// where something changed, or, not `shown`, only got ready to be drawn.
     pub(super) fn keep_shot(&mut self, data: &StartData, geom: &StartGeom, shown: bool) -> Option<Kept> {
-        let (area, there, by) = drawn_on(self.start_whole(), self.layout.page, geom, data, self.start_scroll, self.scale)?;
-        let mut parts = match self.refresh_start_backdrop(area, &there, data, shown) {
-            Behind::Parts(parts) => parts,
+        let scroll = self.start_scroll;
+        let Drawn { area, laid, there, by } = drawn_on(self.start_whole(), self.layout.page, geom, (data, self.start_shot.as_ref(), self.line_drag.as_ref()), scroll, self.scale)?;
+        // Behind it only the glass goes with the widgets. While that is drawn, so is what is on them.
+        let (mut parts, coming) = match self.refresh_start_backdrop(area, &there, data, shown) {
+            Behind::Parts(parts, was) => (parts, Some(was)),
             Behind::NotYet if !shown => return None,
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         };
-        parts.extend(self.read_inks(&there, data));
+        let turned = if coming.is_none() { self.read_inks(&there, data) } else { Vec::new() };
         let key = self.shot_key(area);
         let mut shot = match self.start_shot.take() {
-            Some(mut shot) if shot.key == key => {
-                parts.extend(shot.take(data, there));
-                shot
-            }
-            before => {
-                parts.clear();
-                StartShot::new(key, data.clone(), there, before)
-            }
+            Some(shot) if shot.key == key && shot.has_room(laid.height) => shot,
+            before => StartShot::new(key, data.clone(), laid.clone(), before),
         };
-        let parts = super::widgets::joined(parts);
-        let anew = !shot.is_whole();
-        if !parts.is_empty() || (anew && shown) {
-            // What is not drawn yet will be with the rest.
-            let drawn = RectF::new(0.0, 0.0, area.width, shot.drawn as f32);
+        let (left, of) = shot.left(scroll);
+        let at = shot.lies_at(scroll);
+        let down = |r: RectF, by: f32| RectF { y: r.y + by, ..r };
+        let mut changed = shot.take(data, laid);
+        changed.extend(turned.into_iter().map(|r| down(r, -at)));
+        let mut changed = super::widgets::joined(changed);
+        self.draw_shot(&mut shot, &changed, shown.then_some(scroll));
+        if let Some(was) = coming {
+            if !self.finish_glass(was) {
+                // Another is made whole, and waited for.
+                if let Behind::Parts(_, was) = self.refresh_start_backdrop(area, &there, data, shown) {
+                    self.finish_glass(was);
+                }
+                parts = vec![RectF::new(0.0, 0.0, area.width, area.height)];
+            }
+            // The words of those that lie on something else by now are drawn over.
+            let turned: Vec<RectF> = self.read_inks(&there, data).into_iter().map(|r| down(r, -at)).collect();
+            if !turned.is_empty() {
+                self.draw_shot(&mut shot, &turned, None);
+                changed.extend(turned);
+            }
+        }
+        self.start_shot = Some(shot);
+        parts.extend(changed.into_iter().map(|r| down(r, at)));
+        Some(Kept { by, parts: super::widgets::joined(parts), more: left > 0, anew: left > 0 && left * 2 >= of })
+    }
+
+    /// Draws `parts` of `shot` again, and what a page scrolled by `scroll` shows of it that was not
+    /// drawn yet.
+    fn draw_shot(&mut self, shot: &mut StartShot, parts: &[RectF], scroll: Option<f32>) {
+        if !parts.is_empty() || scroll.is_some_and(|scroll| shot.lacks(scroll).is_some()) {
             let strings = self.strings();
             let (palette, credit) = (self.palette(), self.space_credit());
             let mut painter = Painter {
@@ -435,24 +471,21 @@ impl SonariApp {
                     pictures: self.live.pictures(),
                     cover: self.live.cover(),
                     credit: credit.as_deref(),
-                    glassy: self.start_backdrop.as_ref().is_some_and(|b| b.1.glassy),
                     inks: Some(&self.start_inks),
+                    pressed: None,
+                    links: [0.0; 5],
                 },
                 credit: 0.0,
             };
-            for &part in parts.iter().filter(|p| p.y < drawn.height) {
-                painter.draw_part(&mut shot, RectF { height: part.height.min(drawn.height - part.y), ..part });
+            for &part in parts {
+                painter.draw_again(shot, part);
             }
-            if shown {
-                painter.draw_rows(&mut shot, usize::MAX);
-            }
+            while scroll.is_some_and(|scroll| painter.draw_band(shot, scroll)) {}
         }
-        self.start_shot = Some(shot);
-        Some(Kept { by, parts, anew })
     }
 
-    /// Looks at what is behind each widget for the words on it to be read: where they change, in
-    /// the pixels of the picture.
+    /// Looks at what is behind each widget that is seen through for the words on it to be read: where
+    /// they change, in the pixels of the picture.
     fn read_inks(&mut self, there: &StartGeom, data: &StartData) -> Vec<RectF> {
         let dark = self.dark();
         // On a profile's colour the words are white where Safari's are, whatever the theme.
@@ -462,10 +495,11 @@ impl SonariApp {
         };
         let mut inks = HashMap::with_capacity(data.items.len());
         let mut changed = Vec::new();
-        if let Some((_, made)) = self.start_backdrop.as_ref().filter(|(_, made)| made.glassy) {
-            let rects: Vec<_> = there.panels.iter().map(|p| (p.rect, self.start_inks.get(&p.id).map(|u| u.light))).collect();
+        if let Some((_, made)) = &self.start_backdrop {
+            let on = || there.panels.iter().zip(&data.items).filter(|(_, item)| super::widgets::draw::is_seen_through(item.look.material()));
+            let rects: Vec<_> = on().map(|(p, _)| (p.rect, self.start_inks.get(&p.id).map(|u| u.light))).collect();
             let unders = super::widgets::draw::unders(&made.picture, &rects, dark, edge);
-            for ((panel, item), now) in there.panels.iter().zip(&data.items).zip(unders) {
+            for ((panel, item), now) in on().zip(unders) {
                 let were = self.start_inks.get(&item.id);
                 if were.is_none_or(|were| were.light != now.light || (item.kind == Kind::Date && were.level != now.level)) {
                     changed.push(panel.rect);
@@ -477,9 +511,9 @@ impl SonariApp {
         changed
     }
 
-    /// The widgets show what they do now: where the window has to be drawn for it, in pixels.
-    /// `None` when all of it does.
-    pub(super) fn renew_widgets(&mut self) -> Option<Vec<RectF>> {
+    /// The widgets show what they do now: where the window is another for it, in pixels, and all of it
+    /// that is to be drawn, when that is more than what is round them. `None` when all of it is.
+    pub(super) fn renew_widgets(&mut self) -> Option<(Vec<RectF>, Option<RectF>)> {
         self.widgets_due = false;
         let (mut data, was) = self.surfaces.start.take()?;
         let arranging = self.editing.is_some();
@@ -488,25 +522,68 @@ impl SonariApp {
         } else {
             self.refresh_views(&mut data);
         }
-        let geom = self.start_geom(&data);
+        let mut geom = self.start_geom(&data);
+        let back = self.back_to_start_end(geom.height);
+        if back {
+            geom = self.start_geom(&data);
+        }
         let kept = self.keep_shot(&data, &geom, true);
         let page = self.layout.page;
-        let mut parts: Option<Vec<RectF>> = kept.filter(|k| !k.anew).map(|k| {
+        let mut parts: Option<Vec<RectF>> = kept.filter(|k| !k.more).map(|k| {
             let moved = |r: &RectF| RectF::new(r.x + k.by.0, r.y + k.by.1, r.width, r.height);
             k.parts.iter().map(moved).filter_map(|r| super::widgets::meet(r, page)).collect()
         });
+        let mut drawn = None;
         if arranging {
             let (now, s) = (self.overlay(&data, &geom), self.scale);
-            if let (Some(editing), Some(parts)) = (&self.editing, &mut parts) {
-                parts.extend(super::widgets::over::changed(&editing.shown, &now, s).into_iter().filter_map(|r| super::widgets::meet(r, page)));
+            if let Some((own, editing)) = parts.take().zip(self.editing.as_ref()) {
+                let (own, all) = super::widgets::over::changed(own, &editing.shown, &now, s);
+                parts = Some(own.into_iter().filter_map(|r| super::widgets::meet(r, page)).collect());
+                drawn = all.and_then(|all| super::widgets::meet(all, page));
             }
             if let Some(editing) = &mut self.editing {
                 editing.shown = now;
             }
         }
-        let same = (arranging || was.height == geom.height) && was.dots == geom.dots && was.credit == geom.credit;
+        let same = !back && (arranging || was.height == geom.height) && was.dots == geom.dots && was.credit == geom.credit;
         self.surfaces.start = Some((data, geom));
-        parts.filter(|_| same).map(super::widgets::joined)
+        parts.filter(|_| same).map(|parts| (super::widgets::joined_for(parts, SENT_IN_THAT_TIME), drawn))
+    }
+
+    /// The Start Page was scrolled: it shows the same, laid out as it was, from elsewhere on.
+    /// Whether that is all there is to it.
+    pub(super) fn start_scrolled(&mut self) -> bool {
+        if self.editing.is_some() || !self.surfaces.ready {
+            return false;
+        }
+        let Some((data, mut geom)) = self.surfaces.start.take() else {
+            return false;
+        };
+        if self.start_moves.is_some() || self.line_drag.is_some() {
+            geom = self.start_geom(&data);
+        } else {
+            geom.raise(self.start_scroll.round() - geom.raised);
+        }
+        self.surfaces.start = Some((data, geom));
+        self.damage.mark(super::Damage::Page);
+        true
+    }
+
+    /// Where the window is to be drawn once the Start Page was scrolled: from side to side of what
+    /// goes with it. The page is mostly empty, and what is at its sides stays.
+    pub(super) fn scrolled_part(&mut self) -> RectF {
+        let page = self.layout.page;
+        let Some((data, geom)) = self.surfaces.start.take() else {
+            return page;
+        };
+        let kept = self.keep_shot(&data, &geom, true);
+        let across = kept.zip(self.start_shot.as_ref()).map(|(kept, shot)| shot.across(kept.by.0, &geom));
+        self.surfaces.start = Some((data, geom));
+        let Some((from, to)) = across else {
+            return page;
+        };
+        let from = from.max(page.x);
+        RectF::new(from, page.y, (to.min(page.right()) - from).max(0.0), page.height)
     }
 
     /// The words of the Space picture's credit, when that is behind.
@@ -527,9 +604,9 @@ impl SonariApp {
             _ => &[],
         });
         for entry in data.favorites.iter().chain(&data.frequent).chain(&data.reading).chain(&data.closed).chain(own) {
-            self.seek_icon(&entry.url);
+            self.seek_start_icon(&entry.url);
             for (url, _) in entry.folder.iter().flatten() {
-                self.seek_icon(url);
+                self.seek_start_icon(url);
             }
         }
     }
@@ -553,7 +630,8 @@ impl SonariApp {
             }
             self.start_due = false;
         }
-        let Some(mut shot) = self.start_shot.take_if(|shot| !shot.is_whole()) else {
+        let scroll = self.start_scroll;
+        let Some(mut shot) = self.start_shot.take_if(|shot| shot.lacks(scroll).is_some()) else {
             return;
         };
         let began = std::time::Instant::now();
@@ -569,13 +647,14 @@ impl SonariApp {
                 pictures: self.live.pictures(),
                 cover: self.live.cover(),
                 credit: None,
-                glassy: self.start_backdrop.as_ref().is_some_and(|b| b.1.glassy),
                 inks: Some(&self.start_inks),
+                pressed: None,
+                links: [0.0; 5],
             },
             credit: 0.0,
         };
-        while painter.draw_rows(&mut shot, ROWS_AT_ONCE) && began.elapsed() < AHEAD_FOR {}
-        let more = !shot.is_whole();
+        while painter.draw_band(&mut shot, scroll) && began.elapsed() < AHEAD_FOR {}
+        let more = shot.lacks(scroll).is_some();
         self.start_shot = Some(shot);
         if more {
             window.wake_handle().wake();

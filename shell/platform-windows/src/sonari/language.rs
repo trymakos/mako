@@ -43,8 +43,12 @@ impl SonariApp {
         if lang == self.lang {
             return;
         }
+        let before = self.strings();
         self.lang = lang;
         set_active_language(lang);
+        if !self.private && self.library.first_speak(before, self.strings()) {
+            self.touch_library();
+        }
         let open: Vec<u64> = self.tabs.everything().map(|tab| tab.id).collect();
         for id in open {
             self.name_own_page(id, None);

@@ -231,7 +231,7 @@ pub(super) fn offers(ask: &Ask, within: Duration) -> Offer {
 // ----- The file -----
 
 /// Where the bytes of the file that will be at `path` are until it is whole.
-fn unfinished(path: &Path) -> PathBuf {
+pub(super) fn unfinished(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(UNFINISHED);
     name.into()
@@ -265,8 +265,6 @@ fn why_of(error: &io::Error) -> Stopped {
 
 /// Opens the unfinished file at its whole size, taking up only what is written in it.
 fn open_file(path: &Path, plan: &Plan) -> io::Result<File> {
-    use windows::Win32::System::IO::DeviceIoControl;
-    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
     let at = unfinished(path);
     if let Some(folder) = path.parent().filter(|_| !at.exists()) {
         let left = plan.total - plan.received();
@@ -277,14 +275,21 @@ fn open_file(path: &Path, plan: &Plan) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(plan.received() == 0).open(at)?;
     // Otherwise the first byte near the end would have Windows write zeros all the way there. A disk
     // that cannot do it does just that.
-    // SAFETY: A control code with no buffers, on the file just opened.
-    let _ = unsafe { DeviceIoControl(HANDLE(file.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, None, None) };
+    make_sparse(&file);
     file.set_len(plan.total)?;
     Ok(file)
 }
 
+/// `file` takes up only what is written in it from now on.
+pub(super) fn make_sparse(file: &File) {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    // SAFETY: A control code with no buffers, on a file that is open.
+    let _ = unsafe { DeviceIoControl(HANDLE(file.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, None, None) };
+}
+
 /// How many bytes the person has free in `folder`'s disk.
-fn room(folder: &Path) -> Option<u64> {
+pub(super) fn room(folder: &Path) -> Option<u64> {
     let mut room = 0u64;
     // SAFETY: Writes one number to `room`.
     unsafe {
@@ -308,7 +313,7 @@ fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
 
 /// Tells Windows the file came from the internet, as every browser does: the antivirus looks at it,
 /// and a program is looked over once more before it first runs. False when it is not to be kept.
-fn vouch(path: &Path, ask: &Ask, private: bool) -> bool {
+pub(super) fn vouch(path: &Path, ask: &Ask, private: bool) -> bool {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::Shell::{AttachmentServices, IAttachmentExecute};
     /// Sonari's own, for the answers Windows keeps for each program.
@@ -344,10 +349,15 @@ fn vouch(path: &Path, ask: &Ask, private: bool) -> bool {
         return false;
     }
     // The service is not there: the mark alone, by hand.
+    mark(path);
+    true
+}
+
+/// Notes on the file that it came from the internet.
+pub(super) fn mark(path: &Path) {
     let mut mark = path.as_os_str().to_owned();
     mark.push(":Zone.Identifier");
     let _ = std::fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
-    true
 }
 
 // ----- What is written down -----

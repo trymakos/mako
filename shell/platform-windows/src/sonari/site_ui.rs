@@ -4,23 +4,28 @@
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
 use shell_core::i18n::sonari_strings_in;
+use shell_core::sonari::bar_buttons::BarButton;
 use shell_core::sonari::settings::{Permission, PermissionKind, file_key, place_key, place_name};
 use shell_core::sonari::{is_own_page, is_secure};
 use shell_ui::{AnchorPlacement, GlassMenuIcon};
 
+use super::bar_buttons::BarPart;
 use super::devices;
+use super::glass_layer::Hung;
 use super::glide::Scrolls;
+use super::layout::Hit;
 use super::menus::{self, Action};
 use super::prefs::Pane;
 use super::prefs_places::Place;
-use super::site_panel::{self, CHOICES, Part, Pens, SitePanel};
+use super::site_panel::{self, CHOICES, Door, Part, Pens, SitePanel};
 use super::web::Closed;
 use super::{Command, Damage, SonariApp, Surface, command_for};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
+use crate::mac_popover;
 
 impl SonariApp {
-    /// The lock was clicked: the panel opens for the page in front, or closes.
-    pub(super) fn toggle_site_panel(&mut self, window: &mut MakoAppWindow) {
+    /// The panel opens for the page in front, hung from the `door` it was opened by, or closes.
+    pub(super) fn toggle_site_panel(&mut self, window: &mut MakoAppWindow, door: Door) {
         if self.site_panel.is_some() {
             self.close_site_panel();
             return self.focus_page(window);
@@ -35,6 +40,8 @@ impl SonariApp {
         self.close_translate_card();
         self.site_panel = Some(SitePanel {
             tab: id,
+            door,
+            from: None,
             site: place_name(&place_key(&url).unwrap_or_else(|| url.clone())),
             secure: is_secure(&url) && !self.is_doubted(&url),
             file,
@@ -83,10 +90,40 @@ impl SonariApp {
             .unwrap_or_default()
     }
 
-    /// Whether `(x, y)` is on the lock or on a permission's own mark in the address field: the
-    /// panel hangs from any of them.
-    pub(super) fn on_site_chips(&self, x: f32, y: f32) -> bool {
-        self.scene.site_chip.iter().chain(&self.scene.permit_chips).any(|r| r.contains(x, y))
+    /// The lock or a permission's own mark at `(x, y)` in the address field: the panel opens from any
+    /// of them.
+    pub(super) fn site_door(&self, x: f32, y: f32) -> Option<Door> {
+        if self.scene.site_chip.is_some_and(|r| r.contains(x, y)) {
+            return Some(Door::Lock);
+        }
+        self.scene.permit_chips.iter().position(|r| r.contains(x, y)).map(Door::Permit)
+    }
+
+    /// The toolbar's own button for it, or the "»" that has it.
+    fn site_button(&self) -> Option<RectF> {
+        let part = BarPart::One(BarButton::SiteSettings);
+        let button = self.layout.bar_buttons.iter().find(|(there, _)| *there == part).map(|(_, rect)| *rect);
+        self.layout.hangs(Hit::Bar(part), button)
+    }
+
+    /// Whether `(x, y)` is on what the open panel was opened by: a click there closes it.
+    pub(super) fn on_site_door(&self, x: f32, y: f32) -> bool {
+        self.site_panel.as_ref().is_some_and(|panel| match panel.door {
+            Door::Button => self.site_button().is_some_and(|r| r.contains(x, y)),
+            door => self.site_door(x, y) == Some(door),
+        })
+    }
+
+    /// Where the panel hangs from: what opened it, or where that was last seen.
+    fn site_from(&mut self) -> RectF {
+        let field = self.layout.address;
+        let first = super::reader_ui::segment(field);
+        let button = self.site_button();
+        let Some(panel) = self.site_panel.as_mut() else {
+            return first;
+        };
+        panel.from = panel.door.place(self.scene.site_chip, &self.scene.permit_chips, button, field).or(panel.from);
+        panel.from.unwrap_or(first)
     }
 
     /// A press while the panel is open. True when it was on the panel (or closed it).
@@ -95,13 +132,13 @@ impl SonariApp {
             return false;
         };
         if !geom.contains(x, y) {
-            // A click anywhere else closes it, as a popover; one on what opens it does no more.
-            let on_chip = self.on_site_chips(x, y);
+            // A click anywhere else closes it, as a popover; one on what opened it does no more.
+            let same = self.on_site_door(x, y);
             self.close_site_panel();
-            if on_chip {
+            if same {
                 self.focus_page(window);
             }
-            return on_chip;
+            return same;
         }
         let scroll = self.site_panel.as_ref().map_or(0.0, |p| p.scroll);
         if let Some(part) = geom.part_at(x, y, scroll) {
@@ -172,6 +209,9 @@ impl SonariApp {
             Part::AllSettings => {
                 let site = self.site_panel.as_ref().and_then(|p| place_key(&p.url));
                 self.close_site_panel();
+                if let Some(layer) = self.top_layer.as_mut() {
+                    layer.send_off();
+                }
                 self.open_settings_at(window, Some(site.map_or(Place::of(Pane::Websites), Place::Site)));
             }
         }
@@ -386,12 +426,13 @@ impl SonariApp {
         let asked = self.asked_here();
         let palette = self.tokens_on(self.top_layer.as_ref());
         let (s, room) = (self.scale, (self.layout.width, self.height as f32));
+        let from = self.site_from();
         let Some(panel) = self.site_panel.as_mut() else {
             return false;
         };
         panel.devices.clone_from(&self.about.devices);
         let settings = &self.prefs.settings;
-        let geom = site_panel::geometry(&mut self.scene.text, t, panel, settings, &asked, self.layout.address, room, s);
+        let geom = site_panel::geometry(&mut self.scene.text, t, panel, settings, &asked, from, room, s);
         // The window may have grown, or the panel become shorter.
         panel.scroll = panel.scroll.clamp(0.0, geom.most_scroll);
         let (w, h) = (geom.layer.width as usize, geom.layer.height as usize);
@@ -408,9 +449,9 @@ impl SonariApp {
             let glass = super::glass::panel_glass(
                 RectF::new(geom.layer.x + geom.panel.x, geom.layer.y + geom.panel.y, geom.panel.width, geom.panel.height),
                 geom.layer,
-                super::menu_look::radii(self.scale).0,
+                mac_popover::RADIUS * self.scale,
             );
-            let _ = layer.show_panel(geom.layer.x as i32, geom.layer.y as i32, w as u32, h as u32, &self.list_pixels, Some(glass));
+            let _ = layer.show_balloon(Hung::Site, from, super::glass_layer::Place::of(geom.layer), &self.list_pixels, glass);
         }
         self.list = None;
         self.popover_panel = Some(geom.layer);

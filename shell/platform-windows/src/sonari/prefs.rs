@@ -8,6 +8,7 @@ use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::Typography;
 use shell_core::SonariStrings;
 use shell_core::i18n::fill;
+use shell_core::sonari::toolbar::BarItem;
 use shell_core::sonari::downloads::format_size;
 use shell_core::sonari::groups::GroupId;
 use shell_core::sonari::profiles::{Symbol, Tint};
@@ -138,6 +139,8 @@ impl Pane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Key {
     OpensWith,
+    /// Sonari starts when the user signs in to Windows.
+    StartWithWindows,
     /// The same choice, where the tabs are: on, it opens with those of last time.
     TabsComeBack,
     NewWindows,
@@ -158,12 +161,17 @@ pub(super) enum Key {
     Welcome,
     Theme,
     DeeperDark,
+    /// How frosted the dark glass is, and how thick its border lines are.
+    GlassOpacity,
+    GlassBorder,
     /// Mako's Marbles, or the buttons Windows has.
     WindowButtons,
     ColorInTabBar,
     PageUnderToolbar,
     FavoritesBar,
     FavoritesButton,
+    /// One of the buttons Safari's toolbar may have.
+    Bar(shell_core::sonari::bar_buttons::BarButton),
     PrivacyButton,
     StatusBar,
     FullAddress,
@@ -186,7 +194,11 @@ pub(super) enum Key {
     OfflineReading,
     EngineSuggestions,
     SonariSuggestions,
+    HistorySuggestions,
     ShowStartPage,
+    MakoPasswords,
+    OpenVault,
+    VaultImport,
     SavePasswords,
     AutofillForms,
     ClearData,
@@ -256,6 +268,12 @@ pub(super) enum Key {
     MemorySaver,
     DownloadsShowDone,
     DownloadsInParts,
+    TorrentsAsk,
+    TorrentsShare,
+    TorrentsDown,
+    TorrentsUp,
+    /// Sonari for the magnet links of other apps, which is chosen in Windows' own settings.
+    TorrentsMagnet,
     DownloadsKept,
     OpenSafe,
     AppLanguage,
@@ -366,6 +384,12 @@ pub(super) enum Control {
     Toggle(bool),
     /// The choices and the one chosen, in a menu.
     Choice(Vec<String>, usize),
+    /// The dark glass's opacity or border, as Settings' slider: where the knob is, and its value.
+    Slider {
+        at: super::glass_slider::At,
+        fraction: f32,
+        value: String,
+    },
     /// The same as small pictures one beside the other, each with its name.
     Pictures(Vec<String>, usize),
     /// A few of a profile's symbols, with the one it has, and the button for all of them.
@@ -452,6 +476,11 @@ fn choice(key: Key, label: &str, choices: &[&str], index: usize) -> Row {
     Row::new(key, label, Control::Choice(choices.iter().map(|c| c.to_string()).collect(), index))
 }
 
+/// One of the dark glass's sliders, with its value as the settings have it now.
+pub(super) fn glass_slider(key: Key, at: super::glass_slider::At, set: &SonariSettings, t: &SonariStrings) -> Row {
+    Row::new(key, at.label(t), Control::Slider { at, fraction: at.fraction_in(set), value: at.value_in(set) })
+}
+
 pub(super) fn button(key: Key, label: &str, caption: &str) -> Row {
     Row::new(key, label, Control::Button(caption.to_string()))
 }
@@ -510,6 +539,8 @@ const COOKIES: [ThirdPartyCookies; 3] = [
     ThirdPartyCookies::Block,
 ];
 /// The sizes a page's letters can be held to; without the first of all, which is none.
+/// How fast torrents may go, in KB a second: the first is as fast as they can.
+const LIMITS: [u32; 9] = [0, 100, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
 const LEAST_FONTS: &[u8] = FONT_SIZES.split_at(1).1;
 const SAVERS: [MemorySaver; 4] = [
     MemorySaver::Off,
@@ -676,6 +707,7 @@ pub(super) fn control_width(text: &mut TextEngine, control: &Control, s: f32) ->
             let widest = choices.iter().map(|c| text.measure_width(c, FontFace::Regular, size)).fold(0.0f32, f32::max);
             widest + super::prefs_form::POPUP_ROOM * s
         }
+        Control::Slider { .. } => 300.0 * s,
         Control::Pictures(choices, _) => choices.len() as f32 * super::prefs_form::PICTURE_STEP * s,
         Control::Symbols(_) => (MARK_IN * 2.0 + ON_LINE as f32 * MARK_STEP + MARK) * s,
         Control::Tints(_) => WELL.0 * s,
@@ -835,6 +867,10 @@ pub(super) fn groups(
                 ),
                 group(
                     "",
+                    vec![toggle(Key::StartWithWindows, t.start_with_windows, set.start_with_windows).noted(t.start_with_windows_note)],
+                ),
+                group(
+                    "",
                     vec![
                         choice(Key::HistoryKept, t.remove_history_items, &kept, index_of(&HistoryKept::ALL, set.history_kept)),
                         choice(Key::StartFolder, t.favorites_on_start, &folders, shown).with_glyph(if shown == 0 { WebIcon::Star } else { WebIcon::Folder }),
@@ -873,6 +909,8 @@ pub(super) fn groups(
             let mut first = vec![
                 choice(Key::Theme, t.theme_mode, &[t.theme_device, t.theme_light, t.theme_dark], index_of(&THEMES, set.theme)),
                 toggle(Key::DeeperDark, t.deeper_dark, set.deeper_dark).noted(t.deeper_dark_note),
+                glass_slider(Key::GlassOpacity, super::glass_slider::At::Opacity, set, t),
+                glass_slider(Key::GlassBorder, super::glass_slider::At::Border, set, t),
                 named(Key::WindowButtons, t.caption_buttons, window_buttons(set, t)),
                 choice(Key::AppLanguage, t.app_language, &said, index_of(&spoken, set.language)),
             ];
@@ -885,7 +923,10 @@ pub(super) fn groups(
             )];
             start.push(button(Key::StartPicture, t.start_picture_row, t.ext_choose));
             start.push(toggle(Key::StartSoft, t.start_soft_row, set.start_soft));
-            start.push(toggle(Key::StartMonitor, t.start_monitor_row, set.shows_start_monitor()));
+            // It is one of the widgets, where there are any.
+            if set.start_pages.page().is_some() {
+                start.push(toggle(Key::StartMonitor, t.start_monitor_row, set.shows_start_monitor()));
+            }
             let translated = toggle(Key::TranslateOffer, t.translate, !set.translate.quiet).noted(t.tr_offer_detail);
             vec![
                 group("", first),
@@ -893,10 +934,11 @@ pub(super) fn groups(
                 group(
                     t.form_toolbar,
                     vec![
-                        toggle(Key::ShowHome, t.show_home_button, set.show_home_button),
+                        toggle(Key::ShowHome, t.show_home_button, set.toolbar_has(BarItem::Home)),
                         toggle(Key::FavoritesBar, t.show_favorites_bar, set.favorites_bar),
-                        toggle(Key::FavoritesButton, t.show_favorites_button, set.favorites_button),
-                        toggle(Key::PrivacyButton, t.privacy_button_row, set.privacy_button),
+                        toggle(Key::FavoritesButton, t.show_favorites_button, set.toolbar_has(BarItem::Favorites)),
+                        toggle(Key::PrivacyButton, t.privacy_button_row, set.toolbar_has(BarItem::Privacy)),
+                        super::bar_buttons::row(t),
                         toggle(Key::StatusBar, t.show_status_bar, set.status_bar),
                     ],
                 ),
@@ -945,14 +987,21 @@ pub(super) fn groups(
                 },
             ]
         }
-        Pane::AutoFill => vec![group(
-            t.autofill_caption,
-            vec![
+        Pane::AutoFill => {
+            let mut rows = vec![
                 leads(toggle(Key::SavePasswords, t.autofill_passwords, set.save_passwords), Place::Kept(Kept::Passwords), String::new()),
                 leads(toggle(Key::AutofillForms, t.autofill_forms, set.autofill_forms), Place::Kept(Kept::Entries), String::new()),
                 leads(info(t.kept_never, ""), Place::Kept(Kept::Never), String::new()),
-            ],
-        )],
+            ];
+            if super::vault::available() {
+                rows.push(toggle(Key::MakoPasswords, t.mako_passwords, set.mako_passwords));
+                if set.mako_passwords {
+                    rows.push(button(Key::OpenVault, t.pane_passwords, t.vault_open));
+                    rows.push(button(Key::VaultImport, t.vault_import, t.vault_import_button));
+                }
+            }
+            vec![group(t.autofill_caption, rows)]
+        }
         Pane::Passwords => vec![{
             let how = if about.passwords_status.is_empty() { t.import_passwords_how } else { about.passwords_status.as_str() };
             let mut own = group("", vec![toggle(Key::SavePasswords, t.autofill_passwords, set.save_passwords), button(Key::ImportPasswords, t.import_title, t.import_choose)]);
@@ -977,6 +1026,7 @@ pub(super) fn groups(
                     vec![
                         toggle(Key::EngineSuggestions, t.engine_suggestions, set.engine_suggestions),
                         toggle(Key::SonariSuggestions, t.sonari_suggestions, set.sonari_suggestions),
+                        toggle(Key::HistorySuggestions, t.history_suggestions, set.history_suggestions).off_when(!set.sonari_suggestions),
                         leads(toggle(Key::QuickSearch, t.quick_search, set.quick_search), Place::Quick, t.form_manage_websites.to_string()),
                         toggle(Key::PreloadTop, t.preload_top, set.preload_top),
                         toggle(Key::ShowStartPage, t.show_start_page, set.show_favorites_in_search),
@@ -1049,6 +1099,8 @@ pub(super) fn groups(
                 })
                 .collect();
             let sizes: Vec<String> = LEAST_FONTS.iter().map(u8::to_string).collect();
+            let limits: Vec<String> = LIMITS.iter().map(|limit| limit_label(*limit, t)).collect();
+            let limit = |key, label: &'static str, now| Row::new(key, label, Control::Choice(limits.clone(), index_of(&LIMITS, now)));
             let sheet = last_part(&set.style_sheet);
             let sheets: Vec<&str> = std::iter::once(t.form_none).chain((!sheet.is_empty()).then_some(sheet)).chain([t.form_other]).collect();
             vec![
@@ -1094,6 +1146,16 @@ pub(super) fn groups(
                         toggle(Key::DownloadsInParts, t.downloads_in_parts, set.downloads_in_parts),
                     ],
                 ),
+                group(
+                    t.sec_torrents,
+                    vec![
+                        toggle(Key::TorrentsAsk, t.torrents_ask, set.torrents_ask).noted(t.torrents_ask_note),
+                        toggle(Key::TorrentsShare, t.torrents_share, set.torrents_share).noted(t.torrents_share_note),
+                        limit(Key::TorrentsDown, t.torrents_down, set.torrents_down),
+                        limit(Key::TorrentsUp, t.torrents_up, set.torrents_up),
+                        button(Key::TorrentsMagnet, t.torrents_magnet, t.torrents_magnet_choose).noted(t.torrents_magnet_note),
+                    ],
+                ),
                 Group {
                     near: true,
                     ..group(t.sec_performance, restarts(toggle(Key::HardwareAcceleration, t.hardware_acceleration, set.hardware_acceleration), about.waiting.graphics, t))
@@ -1134,6 +1196,16 @@ pub(super) fn groups(
     }
 }
 
+/// What a limit of `kilobytes` a second is called.
+fn limit_label(kilobytes: u32, t: &SonariStrings) -> String {
+    if kilobytes == 0 {
+        return t.torrents_no_limit.to_string();
+    }
+    let mark = t.decimal_mark.chars().next().unwrap_or('.');
+    let size = format_size(u64::from(kilobytes) * 1000, mark).replace(&format!("{mark}0 "), " ");
+    fill(t.download_speed, &[&size])
+}
+
 /// Every section's rows whose label has every word of `query`, each group named after its
 /// section, as Chrome's settings search shows them.
 pub(super) fn search(
@@ -1171,12 +1243,14 @@ pub(super) fn search(
 /// Turns a switch.
 pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
     match key {
-        Key::ShowHome => set.show_home_button = on,
+        Key::StartWithWindows => set.start_with_windows = on,
+        Key::ShowHome => set.put_in_toolbar(BarItem::Home, on),
         Key::ColorInTabBar => set.color_in_tab_bar = on,
         Key::PageUnderToolbar => set.page_under_toolbar = on,
         Key::FavoritesBar => set.favorites_bar = on,
-        Key::FavoritesButton => set.favorites_button = on,
-        Key::PrivacyButton => set.privacy_button = on,
+        Key::FavoritesButton => set.put_in_toolbar(BarItem::Favorites, on),
+        Key::Bar(button) => set.put_in_toolbar(BarItem::Button(button), on),
+        Key::PrivacyButton => set.put_in_toolbar(BarItem::Privacy, on),
         Key::BlockTrackers => set.block_trackers = on,
         Key::BlockAds => set.block_ads = on,
         Key::CloseNotices => set.close_notices = on,
@@ -1196,7 +1270,9 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
         Key::WebsiteIcons => set.website_icons_in_tabs = on,
         Key::EngineSuggestions => set.engine_suggestions = on,
         Key::SonariSuggestions => set.sonari_suggestions = on,
+        Key::HistorySuggestions => set.history_suggestions = on,
         Key::ShowStartPage => set.show_favorites_in_search = on,
+        Key::MakoPasswords => set.mako_passwords = on,
         Key::SavePasswords => set.save_passwords = on,
         Key::AutofillForms => set.autofill_forms = on,
         Key::HttpsFirst => set.https_first = on,
@@ -1205,6 +1281,8 @@ pub(super) fn set_toggle(set: &mut SonariSettings, key: Key, on: bool) {
         Key::Images => set.images = on,
         Key::DownloadsShowDone => set.downloads_show_done = on,
         Key::DownloadsInParts => set.downloads_in_parts = on,
+        Key::TorrentsAsk => set.torrents_ask = on,
+        Key::TorrentsShare => set.torrents_share = on,
         Key::OpenSafe => set.open_safe_downloads = on,
         Key::CaptureCopy => set.captures.copy = on,
         Key::HardwareAcceleration => set.hardware_acceleration = on,
@@ -1239,6 +1317,8 @@ pub(super) fn set_choice(set: &mut SonariSettings, key: Key, index: usize) {
         Key::DownloadsKept => {
             set.downloads_kept = pick(&DownloadsKept::ALL, index).unwrap_or_default();
         }
+        Key::TorrentsDown => set.torrents_down = pick(&LIMITS, index).unwrap_or_default(),
+        Key::TorrentsUp => set.torrents_up = pick(&LIMITS, index).unwrap_or_default(),
         Key::Theme => set.theme = pick(&THEMES, index).unwrap_or_default(),
         Key::WindowButtons => set.window_buttons = pick(&BUTTONS, index).unwrap_or_default(),
         Key::StartBackground => set.start_background = pick(&StartBackground::ALL, index).unwrap_or_default(),
@@ -1338,6 +1418,7 @@ pub(super) fn control_text(row: &Row) -> &str {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::sonari::glass_slider::At;
     use shell_core::Language;
     use shell_core::i18n::sonari_strings_in;
     use shell_core::sonari::settings::{OpensWith, UserAgent};
@@ -1419,15 +1500,27 @@ pub(super) mod tests {
         for key in [
             Key::OpensWith, Key::TabsComeBack, Key::NewWindows, Key::NewTabs, Key::Homepage, Key::SetHomepage, Key::ShowHome, Key::HistoryKept, Key::DownloadPlace,
             Key::CaptureKeys, Key::CapturePlace, Key::CapturePaper, Key::CaptureCopy,
-            Key::DefaultBrowser, Key::Welcome, Key::Theme, Key::DeeperDark, Key::WindowButtons, Key::ColorInTabBar, Key::PageUnderToolbar, Key::FavoritesBar, Key::FavoritesButton, Key::PrivacyButton, Key::StatusBar, Key::FullAddress,
+            Key::StartWithWindows, Key::DefaultBrowser, Key::Welcome, Key::Theme, Key::DeeperDark, Key::GlassOpacity, Key::GlassBorder, Key::WindowButtons, Key::ColorInTabBar, Key::PageUnderToolbar, Key::FavoritesBar, Key::FavoritesButton, Key::PrivacyButton, Key::StatusBar, Key::FullAddress,
             Key::TabLayout, Key::AlwaysTitles, Key::CloseAtEnd, Key::PagesInTabs, Key::CtrlClick, Key::NewTabActive, Key::CtrlNumber, Key::WebsiteIcons, Key::SearchEngine,
-            Key::EngineSuggestions, Key::SonariSuggestions, Key::ShowStartPage, Key::SavePasswords, Key::AutofillForms, Key::ClearData, Key::Tracking, Key::ThirdPartyCookies,
+            Key::EngineSuggestions, Key::SonariSuggestions, Key::HistorySuggestions, Key::ShowStartPage, Key::SavePasswords, Key::AutofillForms, Key::ClearData, Key::Tracking, Key::ThirdPartyCookies,
             Key::BlockTrackers, Key::BlockAds, Key::CloseNotices, Key::PrivacyReport, Key::SafeBrowsing, Key::HttpsFirst, Key::JavaScript, Key::Certificates, Key::Import, Key::MemorySaver,
-            Key::DownloadsShowDone, Key::DownloadsInParts, Key::DownloadsKept, Key::OpenSafe, Key::AppLanguage, Key::PageLanguage, Key::HardwareAcceleration, Key::Proxy,
-            Key::Develop, Key::UserAgent, Key::Reset, Key::StartBackground, Key::StartSoft, Key::StartMonitor, Key::ReduceMotion, Key::UpdateNow, Key::AutoUpdate, Key::UpdateNotes,
+            Key::DownloadsShowDone, Key::DownloadsInParts, Key::TorrentsAsk, Key::TorrentsShare, Key::TorrentsDown, Key::TorrentsUp, Key::TorrentsMagnet, Key::DownloadsKept, Key::OpenSafe, Key::AppLanguage, Key::PageLanguage, Key::HardwareAcceleration, Key::Proxy,
+            Key::Develop, Key::UserAgent, Key::Reset, Key::StartBackground, Key::StartSoft, Key::ReduceMotion, Key::UpdateNow, Key::AutoUpdate, Key::UpdateNotes,
         ] {
             assert!(keys.contains(&key), "{key:?} is nowhere");
         }
+        // The monitor is a widget: it is to be chosen only where there is a page of them.
+        assert!(!keys.contains(&Key::StartMonitor));
+        set.start_pages.pages.push(shell_core::sonari::start::templates::Template::Classic.page(1, shell_core::calendar::date::Date::new(2026, 1, 1)));
+        assert!(groups(Pane::Appearance, &set, t, &about).iter().flat_map(|g| &g.rows).any(|row| row.key == Key::StartMonitor));
+    }
+
+    #[test]
+    fn a_limit_says_how_much_in_the_languages_own_way() {
+        let (pt, fr) = (sonari_strings_in(Language::PtBr), sonari_strings_in(Language::FrFr));
+        assert_eq!(limit_label(0, pt), pt.torrents_no_limit);
+        assert_eq!((limit_label(500, pt).as_str(), limit_label(2_000, pt).as_str(), limit_label(50_000, pt).as_str()), ("500 KB/s", "2 MB/s", "50 MB/s"));
+        assert!(!limit_label(1_000, fr).contains(','));
     }
 
     #[test]
@@ -1533,5 +1626,43 @@ pub(super) mod tests {
             let found = search("atualizações", &set, t, &about);
             assert!(found.iter().flat_map(|g| &g.rows).any(|row| matches!(row.control, Control::Update { .. })), "{name}");
         }
+    }
+
+    #[test]
+    fn starting_with_windows_is_off_in_general_until_it_is_turned_on() {
+        let t = sonari_strings_in(Language::PtBr);
+        let about = About::default();
+        let mut set = SonariSettings::default();
+        let row = groups(Pane::General, &set, t, &about).into_iter().flat_map(|g| g.rows).find(|r| r.key == Key::StartWithWindows).expect("the row in General");
+        assert!(matches!(row.control, Control::Toggle(false)), "off by default");
+        assert!(!row.label.is_empty() && !row.note.is_empty());
+        set_toggle(&mut set, Key::StartWithWindows, true);
+        assert!(set.start_with_windows);
+        let on = groups(Pane::General, &set, t, &about).into_iter().flat_map(|g| g.rows).find(|r| r.key == Key::StartWithWindows).unwrap();
+        assert!(matches!(on.control, Control::Toggle(true)));
+        set_toggle(&mut set, Key::StartWithWindows, false);
+        assert!(!set.start_with_windows);
+        assert!(search("windows", &set, t, &about).into_iter().flat_map(|g| g.rows).any(|r| r.key == Key::StartWithWindows));
+    }
+
+    #[test]
+    fn the_glass_sliders_offer_the_measured_values_and_move_as_settings_does() {
+        let t = sonari_strings_in(Language::PtBr);
+        let about = About::default();
+        let set = SonariSettings::default();
+        let rows = groups(Pane::Appearance, &set, t, &about).into_iter().flat_map(|g| g.rows).collect::<Vec<_>>();
+        let of = |key| rows.iter().find(|r| r.key == key).unwrap_or_else(|| panic!("{key:?}"));
+        let opacity = &of(Key::GlassOpacity).control;
+        let border = &of(Key::GlassBorder).control;
+        assert!(matches!(opacity, Control::Slider { at: At::Opacity, fraction, value } if (*fraction - 0.5).abs() < 1e-6 && value == "50%"), "{opacity:?}");
+        assert!(matches!(border, Control::Slider { at: At::Border, fraction, value } if (*fraction - 0.75 / 2.75).abs() < 1e-6 && value == "1.0 pt"), "{border:?}");
+        // Both are found by their words and by their value.
+        let found = search("vidro", &set, t, &about);
+        assert!(found.iter().flat_map(|g| &g.rows).any(|r| r.key == Key::GlassOpacity && matches!(r.control, Control::Slider { .. })));
+        // And each can be moved through its own key, as the slider and Settings do.
+        let mut moved = set.clone();
+        At::Opacity.set_in(&mut moved, 0.75);
+        let row = groups(Pane::Appearance, &moved, t, &about).into_iter().flat_map(|g| g.rows).find(|r| r.key == Key::GlassOpacity).unwrap();
+        assert!(matches!(row.control, Control::Slider { fraction, value, .. } if (fraction - 0.75).abs() < 1e-6 && value == "75%"));
     }
 }

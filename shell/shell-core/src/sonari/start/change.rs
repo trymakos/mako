@@ -2,7 +2,7 @@
 //! put in line, copied and taken away, the others making room. Each of these leaves a page with
 //! no widget over another.
 
-use super::layout::{Align, Bounds, Piece, align, distribute, free_place, make_room, tidy};
+use super::layout::{Align, Bounds, Landing, Piece, align, distribute, free_place, gentlest, in_way, land, make_room, tidy};
 use super::{Kind, MOST_PAGES, MOST_WIDGETS, Place, Size, StartBoard, StartPages, Widget, WidgetId, WidgetKind};
 use crate::calendar::date::Date;
 use std::collections::HashMap;
@@ -106,6 +106,18 @@ impl StartBoard {
         self.put(&moved);
     }
 
+    /// Puts `held` down by where they are told: see [`land`]. What is in their way makes way for them
+    /// when `give` says so of it.
+    pub fn land(&mut self, held: &[(WidgetId, Place)], home: Option<(i32, i32)>, bounds: Bounds, give: impl FnOnce(&[WidgetId]) -> bool) -> Landing {
+        let ids: Vec<WidgetId> = held.iter().map(|h| h.0).collect();
+        let (places, others): (Vec<Place>, _) = (held.iter().map(|h| h.1).collect(), self.places_but(&ids));
+        let landing = land(&places, &others, home, bounds, give(&in_way(&places, &others)));
+        let (dx, dy) = landing.by;
+        self.put(&held.iter().map(|&(id, place)| (id, place.moved(dx, dy))).collect::<Vec<_>>());
+        self.put(&landing.moved);
+        landing
+    }
+
     /// Those of `ids` that are not locked.
     pub fn loose(&self, ids: &[WidgetId]) -> Vec<WidgetId> {
         self.widgets.iter().filter(|w| !w.locked && ids.contains(&w.id)).map(|w| w.id).collect()
@@ -123,7 +135,8 @@ impl StartBoard {
         self.move_to(&held, bounds);
     }
 
-    /// Gives `ids` one of the ready-made sizes, each from its own middle and its top.
+    /// Gives `ids` one of the ready-made sizes. Each keeps its top and the side that leaves the others
+    /// most in peace, its left if they are alike; one in the page's middle stays in the middle.
     pub fn resize(&mut self, ids: &[WidgetId], size: Size, bounds: Bounds) {
         for id in self.loose(ids) {
             let Some(widget) = self.widget_mut(id) else {
@@ -133,8 +146,12 @@ impl StartBoard {
             let was = widget.place;
             widget.grows = false;
             let w = w.min(bounds.width());
-            let place = bounds.hold(Place::new(was.x + (was.w - w) / 2, was.y, w, h));
-            self.move_to(&[(id, place)], bounds);
+            let (left, right, middle) = (was.x, was.right() - w, was.x + (was.w - w) / 2);
+            let sides = if (was.x * 2 + was.w).abs() <= 2 { [middle, left, right] } else { [left, right, middle] };
+            let places = sides.map(|x| bounds.hold(Place::new(x, was.y, w, h)));
+            if let Some(place) = gentlest(places, &self.places_but(&[id]), bounds) {
+                self.move_to(&[(id, place)], bounds);
+            }
         }
     }
 
@@ -357,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ready_made_size_keeps_the_middle_and_makes_room() {
+    fn a_ready_made_size_makes_room() {
         let mut page = board(&[(0, 24, 164, 164), (180, 24, 164, 164)]);
         page.resize(&[1], Size::L, BOUNDS);
         let (w, h) = Kind::Note.size(Size::L);
@@ -366,6 +383,25 @@ mod tests {
         apart(&page);
         page.stretch(&[1], (-9000, -9000), BOUNDS);
         assert_eq!((page.widgets[0].place.w, page.widgets[0].place.h), Kind::Note.least());
+    }
+
+    #[test]
+    fn a_ready_made_size_keeps_the_side_that_leaves_the_others_in_peace() {
+        let at = |page: &StartBoard| page.widgets.iter().map(|w| (w.place.x, w.place.y, w.place.w)).collect::<Vec<_>>();
+        // In line with what is over it, it still is.
+        let mut page = board(&[(0, 204, 164, 164), (0, 24, 164, 164)]);
+        page.resize(&[1], Size::M, BOUNDS);
+        assert_eq!(at(&page), [(0, 204, 344), (0, 24, 164)]);
+        // With another to its right it grows to its left.
+        let mut page = board(&[(0, 24, 164, 164), (180, 24, 164, 164)]);
+        page.resize(&[1], Size::M, BOUNDS);
+        assert_eq!(at(&page), [(-180, 24, 344), (180, 24, 164)]);
+        // In the middle of the page, there it stays.
+        let mut page = board(&[(-82, 24, 164, 164)]);
+        page.resize(&[1], Size::M, BOUNDS);
+        assert_eq!(at(&page), [(-172, 24, 344)]);
+        page.resize(&[1], Size::S, BOUNDS);
+        assert_eq!(at(&page), [(-82, 24, 164)]);
     }
 
     #[test]

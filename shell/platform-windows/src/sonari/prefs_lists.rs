@@ -959,6 +959,7 @@ pub(super) fn page(place: &Place, facts: &Facts<'_>) -> Page {
         Place::Data => every_data(facts),
         Place::Offers => offers(facts),
         Place::Translation => super::prefs_translate::page(facts),
+        Place::Toolbar => super::bar_buttons::page(facts),
         Place::Keys => super::shortcuts::page(facts),
         Place::Extension(id) => extension_page(id, facts),
         Place::Profile(id) => profile_page(id, false, facts),
@@ -1020,6 +1021,7 @@ pub(super) fn found(query: &str, facts: &Facts<'_>) -> Page {
     let sites = facts.set.sites.iter().map(|(site, own)| (Place::Site(site.clone()), place_name(site), summary(t, own, &facts.set.profiles)));
     add(t.configured_websites, Some(Place::Sites), &mut sites.into_iter());
     add(t.translation, Some(Place::Translation), &mut super::prefs_translate::found(facts));
+    add(t.form_toolbar, Some(Place::Toolbar), &mut super::bar_buttons::found(facts));
     add(t.keys_title, Some(Place::Keys), &mut super::shortcuts::found(facts));
     let engines = facts.set.custom_engines.iter().map(|e| (Place::Engines, e.name.clone(), e.address.clone()));
     add(t.engines_custom_title, Some(Place::Engines), &mut engines.into_iter());

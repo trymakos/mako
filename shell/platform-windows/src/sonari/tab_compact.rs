@@ -44,12 +44,12 @@ const SPEAKER_IN: f32 = 60.9;
 const PAST_CROSS: f32 = 22.2;
 const BUTTON: f32 = 22.0;
 /// From the capsule's start to what is typed in it.
-const TYPED_AT: f32 = 28.0;
+pub(super) const TYPED_AT: f32 = 28.0;
 /// A field draws its words this many points in, whatever the scale.
-const FIELD_PAD: f32 = 4.0;
+pub(super) const FIELD_PAD: f32 = 4.0;
 /// Safari's line of text stands this much off the bar's middle.
 pub(super) const TEXT_UP: f32 = -0.4;
-/// How tall the band behind selected words is.
+/// How tall the band behind selected words is, and the caret.
 const SELECTED_H: f32 = 16.0;
 /// From an icon's plate to the words after it.
 pub(super) const ICON_GAP: f32 = 4.0;
@@ -57,6 +57,13 @@ pub(super) const ICON_GAP: f32 = 4.0;
 pub(super) const NEW_FROM: f32 = 120.0;
 /// How long what is on a tab that comes to the front takes to show, from its middle out, in seconds.
 pub(super) const OPENS: f32 = 0.12;
+
+/// The line of what is typed in `room`, around `cy`: the field leaves 2 pixels over the band behind the
+/// chosen words, and 2 under it.
+pub(super) fn typing_line(room: RectF, cy: f32, s: f32) -> RectF {
+    let tall = (SELECTED_H * s).round() + 4.0;
+    RectF::new(room.x, (cy - tall * 0.5).round(), room.width, tall)
+}
 
 /// What the field on the tab in front has besides its words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,16 +169,11 @@ impl Layout {
         if !has.steps
             && let Some(row) = self.compact_row.as_mut()
         {
-            // The shield, when there is one, and the bar take the place of the two arrows, right
-            // after the sidebar's button or the group's name.
-            let before = self.start.right();
-            let gone = self.nav_group.x - before + self.nav_group.width;
-            (row.x, row.width) = (row.x - gone, row.width + gone);
-            for button in [&mut self.privacy, &mut self.home].into_iter().flatten() {
-                button.x -= gone;
-            }
-            let none = RectF::new(before, self.nav_group.y, 0.0, self.nav_group.height);
-            (self.nav_group, self.back, self.forward) = (none, none, none);
+            // What is by them, as the shield, and the bar take the place of the two arrows, right after
+            // the sidebar's button or the group's name, or the open sidebar they are on.
+            self.placed.without_nav(self.start.right().max(self.toolbar.x));
+            *row = self.placed.field;
+            self.take_places();
         }
     }
 
@@ -328,16 +330,11 @@ pub(super) fn closer(canvas: &mut Canvas<'_>, cx: f32, cy: f32, argb: u32, s: f3
     });
 }
 
-/// The page menu: a page over two lines of words.
+/// The page menu: three lines of words, as in the field ([`Icon::Page`](super::toolbar_marks::Icon)).
 fn page_mark(canvas: &mut Canvas<'_>, cx: f32, cy: f32, argb: u32, s: f32) {
-    let left = cx - 5.6 * s;
-    let (page, thick) = (RectF::new(left, cy - 6.6 * s, 11.5 * s, 7.1 * s), 1.05 * s);
-    canvas.fill_sdf(RectF::new(page.x - 1.0, page.y - 1.0, page.width + 2.0, page.height + 2.0), argb, |x, y| {
-        let d = rounded_rect_sdf(x, y, page, 2.0 * s).0;
-        d.max(-d - thick)
-    });
-    for (y, wide) in [(2.7, 11.5), (6.0, 8.7)] {
-        canvas.fill_rounded_rect(RectF::new(left, cy + y * s, wide * s, thick), thick * 0.5, argb);
+    let (left, thick) = (cx - 5.9 * s, 1.05 * s);
+    for (y, wide) in [(-3.8, 11.75), (0.0, 11.75), (3.8, 8.0)] {
+        canvas.fill_rounded_rect(RectF::new(left, cy + y * s - thick * 0.5, wide * s, thick), thick * 0.5, argb);
     }
 }
 
@@ -388,7 +385,7 @@ impl Scene {
             // No caret while words are selected.
             style.caret = 0;
         }
-        (self.site_chip, self.star_chip, self.sound_chip, self.translate_chip) = (None, None, None, None);
+        (self.site_chip, self.star_chip, self.sound_chip, self.translate_chip, self.popup_chip) = (None, None, None, None, None);
         self.permit_chips.clear();
         let mut room = layout.address_text;
         room.x += dx;
@@ -397,10 +394,7 @@ impl Scene {
             let cross = if layout.close_right { 0.0 } else { view.bar.crosses.get(&tab.id).copied().unwrap_or(0.0) };
             let from = shape.x.max(layout.track.map_or(shape.x, |t| t.x + INSET * s));
             blit_toolbar_icon(canvas, &mut self.icons, ToolbarIconKind::Search, (13.0 * s).round() as u32, from + CROSS_IN * s, cy, with_alpha(look.ink | 0xFF00_0000, 0.6 * (1.0 - cross)));
-            // The field leaves 2 points over the band and 2 under it.
-            let tall = (SELECTED_H * s).round() + 4.0;
-            let line = RectF::new(room.x, (cy - tall * 0.5).round(), room.width, tall);
-            self.draw_typing(canvas, view, line, cy, &style, s);
+            self.draw_typing(canvas, view, room, cy, &style, s);
             return;
         }
         if view.notice.is_none() && (tab.url.starts_with("http") || file_key(&tab.url).is_some()) {
@@ -495,23 +489,22 @@ impl SonariApp {
         self.separate() || self.compact()
     }
 
-    /// The whole address, selected, is seen from its start, the field being narrow.
+    /// The whole address, selected, is seen from its start.
     pub(super) fn select_address(&mut self) {
-        self.field.select_all();
-        if self.compact() {
-            self.field.select_range(usize::MAX, 0);
-        }
+        self.field.select_range(usize::MAX, 0);
     }
 
     /// What the field on the tab in front has now.
     pub(super) fn field_has(&self) -> Has {
         let (back, forward) = self.can_step();
+        // They can be moved while the toolbar is customized, so they are there.
+        let steps = back || forward || self.bar_edit.editing();
         let Some(tab) = self.tabs.active() else {
-            return Has { steps: back || forward, ..Default::default() };
+            return Has { steps, ..Default::default() };
         };
         let own = is_own_page(&tab.url);
         Has {
-            steps: back || forward,
+            steps,
             menu: !(own && self.field_focused),
             reload: !own,
             speaker: (tab.playing_audio || tab.muted) && !tab.pinned,

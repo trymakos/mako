@@ -148,9 +148,11 @@ pub(super) fn give(view: &ICoreWebView2) {
     };
 }
 
-/// The note for `message`, if it is of a page's scrolling.
+/// The note for `message`, if it is of a page's scrolling, or of two fingers on it.
 pub(super) fn note(id: u64, message: &str) -> Option<Note> {
-    under_bar::said(message).map(|said| Note::Scrolled { id, said })
+    under_bar::said(message)
+        .map(|said| Note::Scrolled { id, said })
+        .or_else(|| under_bar::fingers(message).map(|by| Note::Fingers { id, by }))
 }
 
 impl Web {
@@ -161,7 +163,7 @@ impl Web {
         if before.is_some_and(|turn| turn.gives(id, wide, still)) {
             return;
         }
-        let Some(view) = self.view(id).cloned() else {
+        let Some((view, stirred)) = self.page(id).map(|page| (page.view.clone(), (still && !page.bare.get()).then(|| page.controller.clone()))) else {
             return;
         };
         // The one there was stops first: they are the same page's, and the engine has one for each.
@@ -185,7 +187,13 @@ impl Web {
         let how = serde_json::json!({
             "format": "jpeg", "quality": 60, "maxWidth": wide, "maxHeight": 16384, "everyNthFrame": 1,
         });
-        devtools(&view, "Page.startScreencast", &how.to_string(), || {});
+        devtools(&view, "Page.startScreencast", &how.to_string(), move || {
+            // A page that stands still gives none for more than a second: what is behind it changes by
+            // the least there is, which nobody sees, for the engine to have it to show again.
+            if let Some(controller) = stirred {
+                put_behind(&controller, PAGE_WHITE ^ (number & 1) as u32);
+            }
+        });
         self.cast = Some(Cast { turn, view, _ear: ear });
     }
 

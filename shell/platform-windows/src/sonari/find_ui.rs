@@ -158,7 +158,7 @@ impl SonariApp {
         }
         let front = self.tabs.active_id();
         // The report and the welcome are of the window itself, under every panel.
-        let covered = self.privacy.report_open() || self.welcome.open();
+        let covered = self.privacy.report_open() || self.welcome.open() || self.bar_edit.open() || self.print.open();
         let visible = !covered && self.surface() == Surface::Web && self.find.as_ref().is_some_and(|b| Some(b.tab) == front);
         let palette = self.tokens_on(self.find_layer.as_ref());
         let Some(layer) = self.find_layer.as_mut() else {

@@ -2,15 +2,19 @@
 
 use shell_core::sonari::start::{StartPages, WidgetId, WidgetKind};
 
-use super::live::{timer_left, unix_ms};
+use super::live::{timer_left, today, unix_ms};
 use super::panel::Command;
+use super::tools::press;
 use super::{Part, View};
 use crate::app_window::MakoAppWindow;
 use crate::sonari::downloads_view::{self, DownloadHit};
 use crate::sonari::extensions_ui::Pick;
+use crate::sonari::favorites::favorite_menu;
 use crate::sonari::favorites_menu::Hung;
-use crate::sonari::pages::Entry;
+use crate::sonari::menus::Builder;
+use crate::sonari::pages::{Entry, PageHit};
 use crate::sonari::input::ctrl_held;
+use crate::sonari::tab_groups::GroupAction;
 use crate::sonari::{Damage, SonariApp};
 use crate::system_status::{MediaCommand, send_media_command};
 
@@ -24,6 +28,35 @@ impl SonariApp {
             _ => None,
         }
         .filter(|entry| !entry.url.is_empty() || entry.folder.is_some())
+    }
+
+    /// The favorite that `hit` is, on a folder that is a widget.
+    pub(in crate::sonari) fn widget_favorite(&self, hit: PageHit) -> Option<u64> {
+        let PageHit::Widget(id, _) = hit else {
+            return None;
+        };
+        let (data, _) = self.surfaces.start.as_ref()?;
+        let item = data.items.iter().find(|item| item.id == id)?;
+        data.favorite_at(item, hit).map(|entry| entry.favorite).filter(|id| *id != 0)
+    }
+
+    /// The menu of what is under the pointer on a folder that is a widget: that favorite's own.
+    pub(in crate::sonari) fn widget_row_menu(&self, x: f32, y: f32) -> Option<Builder> {
+        let hit = self.surfaces.start.as_ref()?.1.hit(x, y)?;
+        favorite_menu(self.strings(), &self.library, self.widget_favorite(hit)?, self.around())
+    }
+
+    /// What widget `id` lists goes `by` DIPs up.
+    pub(in crate::sonari) fn scroll_widget(&mut self, id: WidgetId, by: f32) {
+        let Some(over) = self.surfaces.start.as_ref().and_then(|(_, geom)| geom.panels.iter().find(|panel| panel.id == id)).map(|panel| panel.over) else {
+            return;
+        };
+        let now = self.live.scroll.get(&id).copied().unwrap_or(0.0);
+        let to = (now + by).clamp(0.0, over / self.scale);
+        if to != now {
+            self.live.scroll.insert(id, to);
+            self.damage.mark(Damage::Full);
+        }
     }
 
     /// The widgets' own states (a timer's, a note's) changed: they are kept, and shown.
@@ -69,7 +102,46 @@ impl SonariApp {
                 None if part == Part::Body => self.widget_command(window, Command::Edit(id)),
                 None => {}
             },
-            (WidgetKind::World { .. } | WidgetKind::Weather { .. }, Part::Body) => self.widget_command(window, Command::Edit(id)),
+            // And so is one with nothing to tell yet; the others only tell it.
+            (WidgetKind::World { cities }, Part::Body) if cities.is_empty() => self.widget_command(window, Command::Edit(id)),
+            (WidgetKind::Weather { city: said, .. } | WidgetKind::Sun { city: said, .. } | WidgetKind::Feed { address: said }, Part::Body) if said.is_empty() => self.widget_command(window, Command::Edit(id)),
+            (WidgetKind::History | WidgetKind::Feed { .. }, Part::Row(_)) => {
+                if let Some(entry) = self.widget_entry(id, part) {
+                    self.open_entry(window, &entry.url, ctrl_held());
+                }
+            }
+            (WidgetKind::Groups, Part::Row(n)) => {
+                if let Some((group, _)) = self.all_groups().into_iter().nth(n) {
+                    self.group_act(window, GroupAction::Show(Some(group)));
+                }
+            }
+            (WidgetKind::Focus { .. }, Part::Play | Part::Reset | Part::Next) => {
+                crate::alerts::hush();
+                let (now, day) = (unix_ms(), today().to_days());
+                self.change_widget(window, id, |kind| {
+                    if let WidgetKind::Focus { focus } = kind {
+                        match part {
+                            Part::Play => focus.turn(now),
+                            Part::Reset => focus.reset(),
+                            _ => focus.skip(now, day),
+                        }
+                    }
+                });
+            }
+            (WidgetKind::Convert { .. } | WidgetKind::Currency { .. }, Part::Previous | Part::Next) => self.told_menu(id, part),
+            (WidgetKind::Convert { .. } | WidgetKind::Currency { .. }, Part::Play) => self.change_widget(window, id, |kind| {
+                if let WidgetKind::Convert { from, to, .. } | WidgetKind::Currency { from, to, .. } = kind {
+                    std::mem::swap(from, to);
+                }
+            }),
+            (WidgetKind::Calculator { .. }, Part::Key(n)) => {
+                let mark = self.strings().decimal_mark;
+                self.change_widget(window, id, |kind| {
+                    if let WidgetKind::Calculator { asked } = kind {
+                        *asked = press(asked, n, mark);
+                    }
+                });
+            }
             (WidgetKind::Photo { path }, Part::Body) if path.is_empty() => self.pick_for(Some(id), Pick::Photo),
             (WidgetKind::Slides { folder, .. }, Part::Body) if folder.is_empty() => self.pick_for(Some(id), Pick::Pictures),
             (WidgetKind::Calendar, Part::Previous) => self.turn_calendar(id, -1),
@@ -90,7 +162,24 @@ impl SonariApp {
             (WidgetKind::Stopwatch { .. }, Part::Play) => self.change_widget(window, id, |kind| play_stopwatch(kind, unix_ms())),
             (WidgetKind::Stopwatch { .. }, Part::Reset) => self.change_widget(window, id, |kind| *kind = WidgetKind::Stopwatch { since: None, gathered: 0 }),
             // A private window leaves nothing behind: its lists are only read.
-            (WidgetKind::Todos { .. }, _) if self.private => {}
+            (WidgetKind::Todos { .. } | WidgetKind::Habits { .. }, _) if self.private => {}
+            (WidgetKind::Habits { .. }, Part::Tick(n)) => {
+                let day = today().to_days();
+                self.change_widget(window, id, |kind| {
+                    if let WidgetKind::Habits { habits } = kind
+                        && let Some(habit) = habits.get_mut(n)
+                    {
+                        habit.turn(day);
+                    }
+                });
+            }
+            (WidgetKind::Habits { .. }, Part::Drop(n)) => self.change_widget(window, id, |kind| {
+                if let WidgetKind::Habits { habits } = kind
+                    && n < habits.len()
+                {
+                    habits.remove(n);
+                }
+            }),
             (WidgetKind::Todos { .. }, Part::Tick(n)) => self.change_widget(window, id, |kind| {
                 if let WidgetKind::Todos { items } = kind
                     && let Some(item) = items.get_mut(n)

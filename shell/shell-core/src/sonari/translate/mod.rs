@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
 
+mod words;
+
+pub use words::{Hints, joined, pieces, right_to_left, words_into, words_tongue};
+
 /// Every pack, as `> from into` and a line for each of its files: what it is, its size, its size
 /// as it comes (gzip), its SHA-256 and its path. A file that is not the one listed is not kept.
 const PACKS: &str = include_str!("packs.txt");

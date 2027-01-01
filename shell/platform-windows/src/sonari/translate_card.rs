@@ -24,7 +24,7 @@ use super::translate_ui::{Stage, Trouble};
 const WIDTH: f32 = 328.0;
 const PAD: f32 = 16.0;
 /// From the toolbar's foot to the card.
-const DROP: f32 = 5.5;
+const DROP: f32 = crate::mac_popover::TAIL;
 /// From the window's sides.
 const MARGIN: f32 = 8.0;
 /// A line, as large as it is written and as tall as it is.

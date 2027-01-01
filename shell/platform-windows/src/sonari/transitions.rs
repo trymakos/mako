@@ -13,6 +13,13 @@ const SLIDE: SpringSpec = SpringSpec {
     pos_eps: 0.002,
     vel_eps: 0.02,
 };
+/// The sidebar's, which is Safari's own: 1000 on a mass of 3, and no swing.
+const SIDEBAR: SpringSpec = SpringSpec {
+    stiffness: 1000.0 / 3.0,
+    zeta: 1.0,
+    pos_eps: 0.002,
+    vel_eps: 0.02,
+};
 /// A tab gliding, in pixels.
 const GLIDE: SpringSpec = SpringSpec {
     stiffness: 480.0,
@@ -50,7 +57,7 @@ pub(super) struct Transitions {
 impl Default for Transitions {
     fn default() -> Self {
         Self {
-            sidebar: DampedSpring::new(0.0, SLIDE),
+            sidebar: DampedSpring::new(0.0, SIDEBAR),
             strip: DampedSpring::new(0.0, SLIDE),
             favorites: DampedSpring::new(0.0, SLIDE),
             tabs: HashMap::new(),

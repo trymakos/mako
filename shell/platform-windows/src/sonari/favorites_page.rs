@@ -527,7 +527,7 @@ impl SonariApp {
         let around = Around { page: false, ..self.around() };
         let mut menu = folder_menu(self.strings(), &self.library, folder, around);
         self.exchange_menu(&mut menu);
-        menu
+        menu.bare()
     }
 
     /// The menu of what is under `(x, y)` on the page: a line's, or the folder's own.
@@ -634,7 +634,8 @@ impl SonariApp {
     /// Whether Back and Forward go anywhere in the tab in front: among the folders seen on the
     /// Favorites page, the places seen in the settings, or in the engine's own history.
     pub(super) fn can_step(&self) -> (bool, bool) {
-        let Some(tab) = self.tabs.active() else {
+        // All the tabs are in front, and none of them goes back.
+        let Some(tab) = self.tabs.active().filter(|_| !self.overview) else {
             return (false, false);
         };
         let surface = self.surface();

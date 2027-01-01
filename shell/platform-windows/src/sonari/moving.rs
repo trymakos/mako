@@ -28,6 +28,8 @@ pub(super) struct Moving {
     error: Option<Failed>,
     asked: Option<Vec<PermissionKind>>,
     told: Option<Vec<(PermissionKind, Permission)>>,
+    /// The windows its page was kept from opening.
+    kept_popups: Option<Vec<String>>,
     https_try: Option<String>,
     typed_next: bool,
     /// The trackers its page was kept from.
@@ -158,6 +160,7 @@ impl SonariApp {
             error: self.errors.remove(&id),
             asked: self.asked.remove(&id),
             told: self.told.remove(&id),
+            kept_popups: self.kept_popups.remove(&id),
             https_try: self.https_tries.remove(&id),
             typed_next: self.typed_next.remove(&id),
             user,
@@ -255,6 +258,7 @@ impl SonariApp {
         self.errors.extend(moving.error.map(|error| (id, error)));
         self.asked.extend(moving.asked.map(|asked| (id, asked)));
         self.told.extend(moving.told.map(|told| (id, told)));
+        self.kept_popups.extend(moving.kept_popups.map(|kept| (id, kept)));
         self.https_tries.extend(moving.https_try.map(|url| (id, url)));
         if moving.typed_next {
             self.typed_next.insert(id);
@@ -270,6 +274,13 @@ impl SonariApp {
         }
         self.translation.take_in(id, moving.translation);
         if !moving.sheets.is_empty() {
+            for sheet in &moving.sheets {
+                if let AskKind::Torrent(new) = &sheet.ask.kind
+                    && let Some(look) = &new.look
+                {
+                    look.moves_to(self.web.wakes());
+                }
+            }
             self.sheets.extend(moving.sheets);
             self.list_dirty = true;
         }

@@ -133,7 +133,7 @@ impl Apart {
             state,
             anim: ChromeAnimation::from_state(&state),
             before: Instant::now(),
-            text: TextEngine::from_system_fonts(&Win32FontSource.load_ui_fonts()),
+            text: TextEngine::from_system_fonts(&Win32FontSource.load_ui_fonts()).like_the_macs(),
             cache: TrafficLightRasterCache::default(),
             pixels: Vec::new(),
             dirty: true,

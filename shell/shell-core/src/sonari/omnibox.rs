@@ -56,7 +56,9 @@ pub enum InputKind {
 }
 
 pub fn input_kind(typed: &str, looks_like_address: bool) -> InputKind {
-    let typed = typed.trim();
+    // A space after a word says that another comes, as Chrome takes it
+    // (`prevent_inline_autocomplete`): it is not the start of an address any more.
+    let typed = typed.trim_start();
     if typed.contains("://") || looks_like_address {
         InputKind::Url
     } else if typed.contains(char::is_whitespace) || typed.starts_with('?') {
@@ -288,13 +290,19 @@ fn quick(input: &str, library: &Library, now: i64) -> Vec<Scored> {
 
 /// Everything the field can offer for `input`, best first, one line per page.
 pub fn rank(input: &str, library: &Library, looks_like_address: bool, now: i64) -> Vec<Scored> {
+    rank_of(input, library, looks_like_address, now, true)
+}
+
+/// The same, and without what was only `visited` when that is not to be told: Favorites stay.
+pub fn rank_of(input: &str, library: &Library, looks_like_address: bool, now: i64, visited: bool) -> Vec<Scored> {
+    let kind = input_kind(input, looks_like_address);
     let input = input.trim();
     if input.is_empty() {
         return Vec::new();
     }
-    let kind = input_kind(input, looks_like_address);
     let mut all = history_url(input, library, now);
     all.extend(quick(input, library, now));
+    all.retain(|m| visited || m.source != Source::History);
     if kind == InputKind::Url {
         all.push(Scored {
             source: Source::WhatYouTyped,
@@ -410,6 +418,22 @@ mod tests {
         assert_eq!(ranked[0].relevance, VERBATIM_SEARCH);
         assert!(ranked.iter().all(|m| !m.inline));
         assert!(ranked.iter().any(|m| m.target.contains("rust-lang")), "found by its title");
+    }
+
+    /// The address stayed in the field after `git` and a space, as if the space was not there.
+    #[test]
+    fn a_space_after_a_word_makes_it_words() {
+        let mut lib = library(vec![visit("https://github.com/", "GitHub", 30, 12, 0)]);
+        lib.toggle_favorite("https://gitlab.com/", "GitLab");
+        assert!(rank("git", &lib, false, NOW)[0].inline);
+        for typed in ["git ", "git  ", " git "] {
+            let ranked = rank(typed, &lib, false, NOW);
+            assert_eq!((ranked[0].source, ranked[0].target.as_str()), (Source::Search, "git"), "{typed:?}");
+            assert!(ranked.iter().all(|m| !m.inline), "{typed:?}");
+            assert!(ranked.iter().any(|m| m.target.contains("github")), "it is still offered");
+        }
+        // An address with a space after it is an address all the same.
+        assert_eq!(rank("example.org ", &Library::default(), true, NOW)[0].source, Source::WhatYouTyped);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use shell_core::sonari::settings::{Permission, PermissionKind, site_key};
 
-use super::SonariApp;
+use super::{SonariApp, torrent_work};
 use super::dialog::{Answer, Ask, AskKind};
 use super::web::{MenuTarget, PageMenuItem};
 use crate::app_window::MakoAppWindow;
@@ -128,6 +128,12 @@ impl SonariApp {
         if chosen.is_some_and(|saving| saving.url == file) || self.retries.contains_key(&tab) {
             return self.web.answer(request, Answer::Allow);
         }
+        // One of this PC, opened as a page: it is read where it is.
+        if let Some(path) = torrent_work::on_disk(&file) {
+            self.empty_tabs.extend(matches!(self.senders.get(&tab), Some(Sender::Page { .. })).then_some(tab));
+            self.refuse_file(window, request);
+            return self.torrent_file_opened(window, path);
+        }
         let sender = self.senders.get(&tab);
         let over = match sender {
             // Nobody sees the empty tab behind the page that opened it: that page asks.
@@ -142,7 +148,11 @@ impl SonariApp {
         if empty {
             self.empty_tabs.insert(tab);
         }
+        let is_torrent = self.web.asks_for_torrent(request);
         let Some(url) = url else {
+            if is_torrent {
+                return self.torrent_file_comes(request, tab, over, None);
+            }
             return self.web.answer(request, Answer::Allow);
         };
         let origin = site_key(&url).unwrap_or_default();
@@ -153,6 +163,10 @@ impl SonariApp {
         };
         if rule != Permission::Allow {
             self.permission_seen(over, PermissionKind::Downloads);
+        }
+        // Its own sheet asks about it, whatever else its site may send.
+        if is_torrent && rule != Permission::Deny {
+            return if self.holds_torrents(over) { self.refuse_file(window, request) } else { self.torrent_file_comes(request, tab, over, Some(origin)) };
         }
         let again = self.refused.as_ref().is_some_and(|(site, at)| *site == origin && at.elapsed() < NO_LASTS);
         match rule {

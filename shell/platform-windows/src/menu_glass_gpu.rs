@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
     D3D11_FILL_SOLID, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
     D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Threading::{
@@ -23,7 +24,7 @@ use windows::core::{BOOL, Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
-    CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+    CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture, intersection,
     watched_around,
 };
 use crate::dock_glass::{
@@ -32,7 +33,10 @@ use crate::dock_glass::{
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, SHEET, TILES};
 use crate::gpu::Gpu;
+use crate::mac_menu;
+use crate::mac_pyramid::{self, Desktop, Pyramid};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
+use crate::window_moves::WindowMove;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -424,13 +428,6 @@ impl MenuMaterial {
     pub(crate) fn with_dye(mut self, index: usize, [r, g, b, much]: [f32; 4]) -> Self {
         self.aside = [self.aside[0], r, g, b];
         self.tile_fx[index][2] = much.clamp(0.0, 1.0);
-        self
-    }
-
-    /// The colour of tile `index` is a plain coat, as far as `even` (`0..=1`) has it: the same all
-    /// over, as macOS 27's widgets have it, and not lit as a cover's is. After `with_dye`.
-    pub(crate) fn with_even_dye(mut self, index: usize, even: f32) -> Self {
-        self.tile_fx[index][3] = even.clamp(0.0, 1.0);
         self
     }
 
@@ -920,47 +917,44 @@ impl GlassPane {
 }
 
 impl MenuMaterial {
-    /// What is behind it is the first `used` pixels of a picture of `size`.
-    pub(crate) fn over(&mut self, size: (u32, u32), used: (u32, u32)) {
-        self.crop = [0.0, 0.0, used.0 as f32, used.1 as f32];
-        self.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
-    }
-
-    /// How far what is behind is to be blurred for it, when it is to be at all: a deviation in
-    /// pixels.
-    pub(crate) fn blur_wanted(&self) -> Option<f32> {
-        self.wants_blur()
-    }
-
     /// How far the light of what is behind spreads through it, as a deviation in pixels, for glass that
     /// is macOS's Spotlight's (`GlassFace::calm`): 120 points, as measured there.
     fn wants_far_blur(&self) -> Option<f32> {
         (self.aside[0] > 0.0).then_some(120.0 * self.geometry[0])
     }
-
-    /// The blurred picture is of this scale (`GlassBlur::scale`).
-    pub(crate) fn blurred(&mut self, [across, down]: [f32; 2]) {
-        [self.frost[2], self.frost[3]] = [across, down];
-    }
-
-    /// Glass `depth` times as thick (its edge bends that much more, over that much more of it),
-    /// blurred by `blur` DIPs (a deviation) where it says so. Goes last.
-    pub(crate) fn deepen(&mut self, depth: f32, blur: Option<f32>) {
-        self.dock_pill[1] *= depth.max(0.0).sqrt();
-        self.dock_optics[2] *= depth.max(0.0).sqrt();
-        if let Some(blur) = blur {
-            self.page_fx[3] = blur.max(0.0) * self.geometry[0];
-        }
-    }
-}
-
-/// The program every menu's and panel's glass is drawn with, for `device`.
-pub(crate) fn menu_program(device: &ID3D11Device) -> Result<Program> {
-    let (vs, ps) = menu_shaders()?;
-    Program::from_shaders(device, vs, ps, size_of::<MenuMaterial>() as u32)
 }
 
 static SHADERS: OnceLock<Result<(ID3DBlob, ID3DBlob)>> = OnceLock::new();
+
+static MAC_SHADER: OnceLock<Result<ID3DBlob>> = OnceLock::new();
+
+/// How long a glass goes on trying for a picture it could not take. The capture hands each over
+/// once, and over a page where nothing moves no other comes: given up at the first error, the glass
+/// stayed a plain grey for as long as it was open.
+const LOOKS_AGAIN_FOR: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// How many of the next crops this thread cannot take.
+    pub(crate) static LOST_CROPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The program a context menu of macOS's is drawn with, for `device`.
+fn mac_program(device: &ID3D11Device) -> Result<Program> {
+    let (vertex, _) = menu_shaders()?;
+    let pixel = MAC_SHADER
+        .get_or_init(|| {
+            compile_source(
+                include_str!("mac_menu.hlsl"),
+                s!("mac_menu.hlsl"),
+                s!("mac_menu_pixel"),
+                s!("ps_4_0"),
+            )
+        })
+        .as_ref()
+        .map_err(|error| Error::new(error.code(), error.message()))?;
+    Program::from_shaders(device, vertex, pixel, size_of::<mac_menu::Constants>() as u32)
+}
 
 fn menu_shaders() -> Result<&'static (ID3DBlob, ID3DBlob)> {
     SHADERS
@@ -1022,8 +1016,14 @@ pub(super) fn prewarm() {
                 {
                     gpu.keep(program);
                 }
+                if let Some(gpu) = &gpu
+                    && let Ok(program) = mac_program(gpu.device())
+                {
+                    gpu.keep(program);
+                }
                 crate::glass_ink::prewarm(gpu.as_ref());
                 crate::glass_blur::prewarm(gpu.as_ref());
+                mac_pyramid::prewarm(gpu.as_ref());
                 let started = Instant::now();
                 let drawn = warm_driver();
                 set();
@@ -1111,6 +1111,19 @@ pub(crate) fn warm_driver() -> Result<()> {
         let view = Some(picture.view.clone());
         context.PSSetShaderResources(0, Some(&[view.clone(), view.clone(), view.clone(), view]));
         context.Draw(3, 0);
+        // The context menus' own program too, the same few pixels.
+        let mac = mac_program(&device)?;
+        let constants = mac_menu::Constants {
+            body: material.body,
+            place: [1.0, 2.0, 0.0, 1.0],
+            crop: material.crop,
+            sampling: material.sampling,
+            ..Default::default()
+        };
+        context.UpdateSubresource(&mac.constants, 0, None, (&raw const constants).cast(), 0, 0);
+        context.PSSetShader(&mac.pixel, None);
+        context.PSSetConstantBuffers(0, Some(&[Some(mac.constants.clone())]));
+        context.Draw(3, 0);
         context.End(&query);
         context.Flush();
         // Until it is through, so that what is logged is how long it took; some seconds at the most.
@@ -1146,12 +1159,20 @@ pub(crate) struct MenuShader {
     surface: DCompWindowSurface,
     program: Program,
     overlay: Texture,
+    /// Whether `overlay` has had all of its pixels once (`part_to_write`).
+    written: bool,
     /// The page turned away from, where it was, as large as `overlay`.
     going: Option<Texture>,
     crops: [Option<RenderCrop>; CROP_SLOTS],
     backdrop: Option<MenuCrop>,
     retry_crop: bool,
+    /// Since when no crop could be taken, for an error (`LOOKS_AGAIN_FOR`).
+    failing: Option<Instant>,
     rect: ScreenRect,
+    /// How far around that the glass looks besides (`MenuShader::look_around`).
+    beyond: i32,
+    /// The part of the surface its glass is in, where that is not all of it (`MenuShader::show_in`).
+    seen: Option<ScreenRect>,
     material: MenuMaterial,
     uploaded: Option<MenuMaterial>,
     pub(super) backdrop_presents: u32,
@@ -1169,6 +1190,17 @@ pub(crate) struct MenuShader {
     /// The only part of the surface there is anything on (`draw_only_on`), and what keeps to it.
     only_on: Option<ScreenRect>,
     keeps_to: Option<ID3D11RasterizerState>,
+    /// A context menu of macOS's (`MenuShader::mac_menu`), drawn by its own program.
+    mac: Option<Box<MacPane>>,
+}
+
+/// What draws a menu as macOS 27 draws one (`mac_menu.hlsl`).
+struct MacPane {
+    program: Program,
+    constants: mac_menu::Constants,
+    uploaded: Option<mac_menu::Constants>,
+    /// What is behind, halved again and again.
+    pyramid: Option<Pyramid>,
 }
 
 /// How far around the island its shadow goes, in DIPs.
@@ -1195,6 +1227,35 @@ fn dirty_rect_to_d3d_box(dirty: ScreenRect, surface: (u32, u32)) -> Option<D3D11
         bottom: bottom as u32,
         back: 1,
     })
+}
+
+/// What is behind a menu of macOS's, for its program to read as soft as it asks, and `constants` told
+/// where that is. It is made once, as the glass at rest needs it: one as fine as a balloon that is still
+/// growing would be thousands of pixels wide at first, and another with each frame.
+fn soft_behind(
+    kept: &mut Option<Pyramid>,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    desktop: &Desktop<'_>,
+    constants: &mut mac_menu::Constants,
+) -> Option<(ID3D11ShaderResourceView, ID3D11SamplerState)> {
+    let dpi = constants.blurs[3];
+    if kept.as_ref().is_none_or(|pyramid| !pyramid.fits(desktop.region, dpi)) {
+        *kept = Pyramid::new(device, desktop.region, dpi).ok();
+    }
+    let pyramid = kept.as_mut()?;
+    let soft = (pyramid.of(context, desktop, dpi), pyramid.sampler().clone());
+    [constants.frost[0], constants.frost[1]] = pyramid.scale(dpi);
+    [constants.frost[2], constants.frost[3]] = [constants.crop[0], constants.crop[1]];
+    constants.blurs[2] = 1.0;
+    Some(soft)
+}
+
+/// What to write of the foreground where `part` of it changed: `None` is all of it, as the first
+/// time. Until then a surface holds whatever was in that memory, and shows it wherever nothing is
+/// written, as in a balloon's tail (it stayed grey, 2026-12-31).
+fn part_to_write(written: &mut bool, part: Option<ScreenRect>) -> Option<ScreenRect> {
+    if std::mem::replace(written, true) { part } else { None }
 }
 
 impl MenuShader {
@@ -1251,11 +1312,15 @@ impl MenuShader {
             surface,
             program,
             overlay,
+            written: false,
             going: None,
             crops: std::array::from_fn(|_| None),
             backdrop: None,
             retry_crop: false,
+            failing: None,
             rect,
+            beyond: 0,
+            seen: None,
             material: MenuMaterial::default(),
             uploaded: None,
             backdrop_presents: 0,
@@ -1268,7 +1333,99 @@ impl MenuShader {
             backdrops: 0,
             only_on: None,
             keeps_to: None,
+            mac: None,
         })
+    }
+
+    /// From now on it is a context menu of macOS's, as `constants` has it, and the material given
+    /// with each frame is not used. `false` where its program cannot be made.
+    pub(crate) fn mac_menu(&mut self, constants: mac_menu::Constants) -> bool {
+        if self.mac.is_none() {
+            let Ok(program) = mac_program(&self.device) else {
+                return false;
+            };
+            self.mac = Some(Box::new(MacPane { program, constants, uploaded: None, pyramid: None }));
+        }
+        if let Some(mac) = &mut self.mac {
+            mac.constants = constants;
+        }
+        true
+    }
+
+    /// From now on it is the Dock's glass again, as the material given with each frame has it.
+    pub(crate) fn no_mac_menu(&mut self) {
+        self.mac = None;
+    }
+
+    /// What its frames are shown on, for how the compositor has them go.
+    pub(crate) fn surface(&self) -> &DCompWindowSurface {
+        &self.surface
+    }
+
+    /// No more frames are made for it: what it shows stays, and what is behind is no longer read.
+    pub(crate) fn rest(&mut self) {
+        self.capture = None;
+    }
+
+    fn draw_mac(&mut self, context: &ID3D11DeviceContext) {
+        let Some(mac) = self.mac.as_mut() else { return };
+        let mut constants = mac.constants;
+        let cached = self.backdrop.as_ref().filter(|crop| !crop.region.is_empty());
+        let mut behind = None;
+        if let Some(crop) = cached {
+            let region = crop.region;
+            constants.crop = [
+                (region.x - self.rect.x) as f32,
+                (region.y - self.rect.y) as f32,
+                region.width as f32,
+                region.height as f32,
+            ];
+            constants.sampling = [
+                1.0 / crop.size.0 as f32,
+                1.0 / crop.size.1 as f32,
+                crop.rotation as f32,
+                1.0,
+            ];
+            let desktop = Desktop {
+                view: &crop.texture.view,
+                size: crop.size,
+                region: (region.width as u32, region.height as u32),
+                rotation: crop.rotation,
+                turn: self.backdrops,
+            };
+            behind = soft_behind(&mut mac.pyramid, &self.device, context, &desktop, &mut constants);
+        }
+        // SAFETY: The context is this thread's for the frame, and the textures are the popup's own.
+        unsafe {
+            if mac.uploaded != Some(constants) {
+                let at = (&raw const constants).cast();
+                context.UpdateSubresource(&mac.program.constants, 0, None, at, 0, 0);
+                mac.uploaded = Some(constants);
+            }
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: self.rect.width as f32,
+                Height: self.rect.height as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            context.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&mac.program.vertex, None);
+            context.PSSetShader(&mac.program.pixel, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(mac.program.constants.clone())]));
+            let (pyramid, between_levels) = behind.unzip();
+            context.PSSetSamplers(0, Some(&[Some(mac.program.sampler.clone()), between_levels]));
+            context.PSSetShaderResources(
+                0,
+                Some(&[
+                    cached.map(|crop| crop.texture.view.clone()),
+                    Some(self.overlay.view.clone()),
+                    pyramid,
+                ]),
+            );
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None, None]));
+        }
     }
 
     pub(crate) fn waitable_handle(&self) -> Option<HANDLE> {
@@ -1316,8 +1473,6 @@ impl MenuShader {
         }
         if let Some(capture) = &self.capture {
             if seen {
-                // A picture handed over while it was going away is from before too.
-                let _ = capture.with_frame(true, |_| ());
                 capture.show_again();
             } else {
                 capture.set_pace(CapturePace::Asleep);
@@ -1338,8 +1493,44 @@ impl MenuShader {
         }
         self.rect.x = x;
         self.rect.y = y;
+        self.ask();
+    }
+
+    /// From now on the glass reads what is `beyond` pixels around its window too, or no more than
+    /// is just around it (0).
+    pub(crate) fn look_around(&mut self, beyond: i32) {
+        if self.beyond != beyond {
+            self.beyond = beyond;
+            self.ask();
+        }
+    }
+
+    /// Its glass is in `part` of the surface alone from now on, which may be larger by far: what is
+    /// behind it is looked for on the display that part is on.
+    pub(crate) fn show_in(&mut self, part: ScreenRect) {
+        if self.seen != Some(part) {
+            self.seen = Some(part);
+            self.ask();
+        }
+    }
+
+    /// A window of this process did `what`: nobody else tells the capture of those.
+    pub(crate) fn hear(&self, what: WindowMove) {
         if let Some(capture) = &self.capture {
-            capture.request(self.rect, (self.rect.width as u32, self.rect.height as u32));
+            capture.source().hear(what);
+        }
+    }
+
+    fn ask(&self) {
+        if let Some(capture) = &self.capture {
+            let (r, by) = (self.rect, self.beyond);
+            let around = ScreenRect::new(r.x - by, r.y - by, r.width + by * 2, r.height + by * 2);
+            // The pictures are as large as what there is of that on the display, or as the window.
+            let seen_at = self.seen.map(|part| {
+                let part = ScreenRect::new(r.x + part.x, r.y + part.y, part.width, part.height);
+                middle_seen(part, crate::dpi::monitor_metrics_at(part).screen_rect)
+            });
+            capture.request_seen(around, (r.width as u32, r.height as u32), seen_at);
         }
     }
 
@@ -1395,9 +1586,11 @@ impl MenuShader {
         if pixels.len() < size.0 as usize * size.1 as usize {
             return;
         }
+        let whole = ScreenRect::new(0, 0, size.0 as i32, size.1 as i32);
         let turn = self.gpu.turn();
         for part in parts {
-            let Some(place) = dirty_rect_to_d3d_box(*part, size) else {
+            let part = part_to_write(&mut self.written, Some(*part)).unwrap_or(whole);
+            let Some(place) = dirty_rect_to_d3d_box(part, size) else {
                 continue;
             };
             let from = place.top as usize * size.0 as usize + place.left as usize;
@@ -1432,7 +1625,7 @@ impl MenuShader {
             let surface_w = self.rect.width.max(0) as u32;
             let surface_h = self.rect.height.max(0) as u32;
             let row_pitch = surface_w * 4;
-            match dirty {
+            match part_to_write(&mut self.written, dirty) {
                 Some(rect) => {
                     if let Some(box_) = dirty_rect_to_d3d_box(rect, (surface_w, surface_h)) {
                         let offset =
@@ -1641,12 +1834,32 @@ impl MenuShader {
         let Some(copied) = copied else {
             return Ok(false);
         };
-        let copied = copied?;
-        self.retry_crop = !copied;
-        Ok(copied)
+        match copied {
+            Ok(copied) => {
+                self.failing = None;
+                self.retry_crop = !copied;
+                Ok(copied)
+            }
+            Err(error) => {
+                if self.failing.is_none() {
+                    crate::probe_dwm_visual::capture_log(&format!(
+                        "a glass could not take its picture: {:?}",
+                        error.code()
+                    ));
+                }
+                let since = *self.failing.get_or_insert_with(Instant::now);
+                self.retry_crop = since.elapsed() < LOOKS_AGAIN_FOR;
+                if self.retry_crop { Ok(false) } else { Err(error) }
+            }
+        }
     }
 
     fn copy_crop(&mut self, frame: &CaptureFrame) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(left) = LOST_CROPS.get().checked_sub(1) {
+            LOST_CROPS.set(left);
+            return Err(E_FAIL.into());
+        }
         let slot = &mut self.crops[frame.slot];
         if slot
             .as_ref()
@@ -1705,6 +1918,9 @@ impl MenuShader {
     }
 
     fn draw(&mut self, context: &ID3D11DeviceContext) {
+        if self.mac.is_some() {
+            return self.draw_mac(context);
+        }
         let mut material = self.material;
         let cached = self
             .backdrop
@@ -1819,6 +2035,18 @@ impl MenuShader {
     }
 }
 
+/// The middle of what is seen of `part` on `display`, the one most of it is on: a point of that
+/// display whatever goes past its edge.
+fn middle_seen(part: ScreenRect, display: ScreenRect) -> (i32, i32) {
+    let seen = intersection(part, display);
+    let at = if seen.is_empty() { part } else { seen };
+    let within = |at: i32, from: i32, size: i32| at.clamp(from, from + (size - 1).max(0));
+    (
+        within(at.x + at.width / 2, display.x, display.width),
+        within(at.y + at.height / 2, display.y, display.height),
+    )
+}
+
 #[cfg(test)]
 #[path = "menu_glass_bench.rs"]
 mod bench;
@@ -1837,6 +2065,17 @@ pub(crate) mod tests {
         ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    /// A panel at the side of its window, dragged half off the display, is on that display still.
+    #[test]
+    fn what_is_seen_of_a_glass_is_on_the_display_it_is_seen_on() {
+        let display = ScreenRect::new(0, 0, 1920, 1080);
+        assert_eq!(middle_seen(ScreenRect::new(1590, 68, 320, 586), display), (1750, 361));
+        assert_eq!(middle_seen(ScreenRect::new(1820, 68, 320, 586), display), (1870, 361));
+        assert_eq!(middle_seen(ScreenRect::new(5000, 68, 320, 586), display), (1919, 361));
+        let second = ScreenRect::new(-1366, 0, 1366, 768);
+        assert_eq!(middle_seen(ScreenRect::new(-330, 68, 320, 586), second), (-170, 361));
+    }
 
     #[test]
     fn nothing_of_the_island_is_drawn_off_the_part_it_is_drawn_on() {
@@ -1940,6 +2179,279 @@ pub(crate) mod tests {
         }
     }
 
+    /// A balloon's tail, its tip and where it leaves the edge are as fine as those of a picture eight
+    /// times as large brought down to size.
+    #[test]
+    fn a_balloons_tail_is_as_fine_as_one_of_many_more_pixels() {
+        use crate::mac_popover::{Edge, RADIUS, TAIL, Tail};
+        const FINER: usize = 8;
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = mac_program_of(&gpu);
+        // The tail clear of the corners' curves, as the program places it.
+        let (pad, w, h) = (24.0f32, 96.0f32, 98.0f32);
+        for (edge, page, glass) in [(Edge::Top, 62u32, 180.0f32), (Edge::Left, 250, 60.0), (Edge::Bottom, 10, 240.0)] {
+            let side = |scale: f32| (((w + 2.0 * pad) * scale) as u32, ((h + 2.0 * pad) * scale) as u32);
+            let draw = |scale: f32| {
+                let size = side(scale);
+                let behind = vec![0xFF00_0000 | (page * 0x0001_0101); (size.0 * size.1) as usize];
+                let mut constants = mac_menu::Constants::new(&mac_menu::Frame {
+                    body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5].map(|v| v * scale),
+                    scale,
+                    radius: RADIUS * scale,
+                    dark: true,
+                    shown: 1.0,
+                    hover: [0.0; 4],
+                    hover_radius: 0.0,
+                    hover_amount: 0.0,
+                    parent: false,
+                    accent: [0.0; 3],
+                    access: mac_menu::Access::default(),
+                });
+                // Between two pixels, where nothing lines up by luck.
+                let (tip, ends) = match edge {
+                    Edge::Top => ([pad + 47.3, pad - TAIL], [pad, pad + w]),
+                    Edge::Bottom => ([pad + 47.3, pad + h + TAIL], [pad, pad + w]),
+                    Edge::Left => ([pad - TAIL, pad + 48.4], [pad, pad + h]),
+                    Edge::Right => ([pad + w + TAIL, pad + 48.4], [pad, pad + h]),
+                };
+                let tail = Tail::to(tip.map(|v| v * scale), ends.map(|v| v * scale), edge, scale);
+                let glass = glass / 255.0;
+                constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+                constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+                constants.face_fill = [glass, glass, glass, 1.0];
+                (constants.bleed[1], constants.ring[3], constants.shadow[2]) = (0.0, 0.0, 0.0);
+                constants.text[3] = 1.0 - (0.125 + 0.775 * glass) / glass;
+                constants.edge = [0.0; 4];
+                let constants = constants.with_tail(tail);
+                gpu.render_with(&program, size, &behind, &vec![0; behind.len()], None, |_| constants).expect("drawn")
+            };
+            let seen = |px: u32| (px >> 8 & 255) as f32 + page as f32 / 255.0 * (255 - (px >> 24)) as f32;
+            let (one, fine) = (draw(1.0), draw(FINER as f32));
+            let ((wide, tall), (row, _)) = (side(1.0), side(FINER as f32));
+            let (mut worst, mut all, mut count, mut place) = (0.0f32, 0.0, 0, (0, 0));
+            for y in 0..tall as usize {
+                for x in 0..wide as usize {
+                    let cells = (0..FINER * FINER).map(|k| seen(fine[(y * FINER + k / FINER) * row as usize + x * FINER + k % FINER]));
+                    let (low, high) = cells.clone().fold((255.0f32, 0.0f32), |(low, high), v| (low.min(v), high.max(v)));
+                    if high - low < 8.0 {
+                        continue;
+                    }
+                    let want = (cells.map(|v| (v / 255.0).powf(2.2)).sum::<f32>() / (FINER * FINER) as f32).powf(1.0 / 2.2) * 255.0;
+                    let off = (seen(one[y * wide as usize + x]) - want).abs();
+                    if off > worst {
+                        (worst, place) = (off, (x, y));
+                    }
+                    (all, count) = (all + off, count + 1);
+                }
+            }
+            let mean = all / count as f32;
+            println!("TAIL {edge:?}: {worst:.1} at worst, at {place:?}; {mean:.2} on average of {count}");
+            assert!(count > 100 && worst <= 12.0 && mean <= 2.0, "{edge:?}: {worst} at worst, at {place:?}; {mean} on average of {count}");
+        }
+    }
+
+    /// What a menu of macOS's is drawn with. With `MAKO_MENU_SHADER` it is the shader in that file, to
+    /// tell one from another by the same tests.
+    fn mac_program_of(gpu: &HeadlessMenuGpu) -> Program {
+        let Ok(path) = std::env::var("MAKO_MENU_SHADER") else {
+            return mac_program(gpu.device()).expect("the menu's shader");
+        };
+        let source = std::fs::read_to_string(path).expect("the shader's file");
+        let (vertex, _) = menu_shaders().expect("the shaders");
+        let pixel = compile_source(&source, s!("other.hlsl"), s!("mac_menu_pixel"), s!("ps_4_0")).expect("compiled");
+        let from = Instant::now();
+        let program = Program::from_shaders(gpu.device(), vertex, &pixel, size_of::<mac_menu::Constants>() as u32).expect("the menu's program");
+        println!("SHADER {} bytes, given to the driver in {:.0} ms", unsafe { pixel.GetBufferSize() }, from.elapsed().as_secs_f32() * 1000.0);
+        program
+    }
+
+    /// The shadow beside a balloon's tail had a step in it, a slanted line from each foot outwards
+    /// (2026-12-31).
+    #[test]
+    fn the_shadow_beside_a_tail_has_no_steps() {
+        use crate::mac_popover::{Edge, RADIUS, TAIL, Tail};
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = mac_program_of(&gpu);
+        let (pad, w, h) = (32.0f32, 160.0f32, 110.0f32);
+        for (edge, dark) in [(Edge::Top, false), (Edge::Bottom, true), (Edge::Left, false), (Edge::Right, true)] {
+            let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+            let behind = vec![0xFFFF_FFFF; (size.0 * size.1) as usize];
+            let mut constants = mac_menu::Constants::new(&mac_menu::Frame {
+                body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+                scale: 1.0,
+                radius: RADIUS,
+                dark,
+                shown: 1.0,
+                hover: [0.0; 4],
+                hover_radius: 0.0,
+                hover_amount: 0.0,
+                parent: false,
+                accent: [0.0; 3],
+                access: mac_menu::Access::default(),
+            });
+            constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+            constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+            let (across, down) = (pad + w * 0.5, pad + h * 0.5);
+            let tip = match edge {
+                Edge::Top => [across, pad - TAIL],
+                Edge::Bottom => [across, pad + h + TAIL],
+                Edge::Left => [pad - TAIL, down],
+                Edge::Right => [pad + w + TAIL, down],
+            };
+            let ends = if edge.is_side() { [pad, pad + h] } else { [pad, pad + w] };
+            let constants = constants.with_tail(Tail::to(tip, ends, edge, 1.0));
+            let out = gpu.render_with(&program, size, &behind, &vec![0; behind.len()], None, |_| constants).expect("drawn");
+            let shade = |x: i32, y: i32| (out[(y * size.0 as i32 + x) as usize] >> 24) as i32;
+            // Beside the tail, clear of the line round it: further out it only ever gets lighter.
+            for side in [-1, 1] {
+                for out_by in 3..14 {
+                    let row: Vec<i32> = (24..50)
+                        .map(|along| match edge {
+                            Edge::Top => shade(across as i32 + side * along, pad as i32 - out_by),
+                            Edge::Bottom => shade(across as i32 + side * along, (pad + h) as i32 + out_by),
+                            Edge::Left => shade(pad as i32 - out_by, down as i32 + side * along),
+                            Edge::Right => shade((pad + w) as i32 + out_by, down as i32 + side * along),
+                        })
+                        .collect();
+                    let step = row.windows(2).map(|two| (two[0] - two[1]).abs()).max().unwrap_or(0);
+                    assert!(step <= 3, "{edge:?}, {out_by} out: a step of {step} in {row:?}");
+                }
+            }
+        }
+    }
+
+    /// A large panel half over a dark bar and half over a light page had a seam from each upper corner
+    /// inwards: the colour that runs in came from above on one side of it, from beside on the other
+    /// (2026-12-31).
+    #[test]
+    fn a_large_panel_has_no_seam_from_its_corners() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = mac_program_of(&gpu);
+        let (pad, w, h) = (32.0f32, 560.0f32, 400.0f32);
+        let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+        // Dark above and light below, with no edge of its own.
+        let behind: Vec<u32> = (0..size.0 * size.1).map(|i| 0xFF00_0000 | ((20 + (i / size.0) * 220 / size.1) * 0x0001_0101)).collect();
+        for dark in [true, false] {
+            let mut constants = mac_menu::Constants::new(&mac_menu::Frame {
+                body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+                scale: 1.0,
+                radius: 20.0,
+                dark,
+                shown: 1.0,
+                hover: [0.0; 4],
+                hover_radius: 0.0,
+                hover_amount: 0.0,
+                parent: false,
+                accent: [0.0; 3],
+                access: mac_menu::Access::default(),
+            });
+            constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+            constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+            let out = gpu.render_with(&program, size, &behind, &vec![0; behind.len()], None, |_| constants).expect("drawn");
+            let grey = |x: u32, y: u32| (out[(y * size.0 + x) as usize] >> 8 & 255) as i32;
+            // Deeper than the lens, which is a Mac's own.
+            let (mut most, mut at) = (0, (0, 0));
+            for y in pad as u32 + 30..(pad + h) as u32 - 30 {
+                for x in pad as u32 + 30..(pad + w) as u32 - 31 {
+                    let step = (grey(x + 1, y) - grey(x, y)).abs();
+                    if step > most {
+                        (most, at) = (step, (x, y));
+                    }
+                }
+            }
+            println!("SEAM dark {dark}: {most} at {at:?}");
+            assert!(most <= 2, "dark {dark}: a step of {most} at {at:?}");
+        }
+    }
+
+    /// A list and a balloon on a plain page, for their edges to be looked at: laid on it, and by
+    /// themselves over black, as a picture of the program's own window has them.
+    /// `MAKO_MENU_SNAPSHOT_DIR=<dir> cargo test -p platform-windows mac_menu_edges_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn mac_menu_edges_snapshot() {
+        use crate::mac_popover::{Edge, RADIUS, TAIL, Tail};
+        let Some(dir) = std::env::var_os("MAKO_MENU_SNAPSHOT_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let program = mac_program_of(&gpu);
+        for (theme, page, dark) in [("dark", 62u32, true), ("light", 255, false)] {
+            for (name, w, h, pad, radius) in [("list", 129.0f32, 106.0f32, 28.0f32, mac_menu::CORNER_RADIUS), ("balloon", 160.0, 106.0, 32.0, RADIUS)] {
+                let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+                let behind = vec![0xFF00_0000 | (page * 0x0001_0101); (size.0 * size.1) as usize];
+                let mut constants = mac_menu::Constants::new(&mac_menu::Frame {
+                    body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+                    scale: 1.0,
+                    radius,
+                    dark,
+                    shown: 1.0,
+                    hover: [0.0; 4],
+                    hover_radius: 0.0,
+                    hover_amount: 0.0,
+                    parent: false,
+                    accent: [0.0; 3],
+                    access: mac_menu::Access::default(),
+                });
+                constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+                constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+                if name == "balloon" {
+                    constants = constants.with_tail(Tail::to([pad + w * 0.5, pad - TAIL], [pad, pad + w], Edge::Top, 1.0));
+                }
+                let out = gpu.render_with(&program, size, &behind, &vec![0; behind.len()], None, |_| constants).expect("drawn");
+                let over = |back: u32| -> Vec<u8> {
+                    let laid = |px: u32, at: u32| ((px >> at & 255) + (back * (255 - (px >> 24)) + 127) / 255).min(255) as u8;
+                    out.iter().flat_map(|px| [16, 8, 0].map(|at| laid(*px, at))).collect()
+                };
+                for (on, back) in [("page", page), ("black", 0)] {
+                    let png = crate::test_png::encode_png(size.0, size.1, &over(back));
+                    std::fs::write(dir.join(format!("edges-{name}-{theme}-{on}.png")), png).unwrap();
+                }
+            }
+        }
+    }
+
+    /// What a menu of macOS's takes the GPU, and a tall panel.
+    #[test]
+    #[ignore = "prints what the glass costs the GPU"]
+    fn what_a_mac_menu_costs() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let program = mac_program_of(&gpu);
+        gpu.timing.set(true);
+        for (name, w, h) in [("menu", 230.0f32, 260.0f32), ("tall panel", 460.0, 700.0)] {
+            for dark in [true, false] {
+                let pad = 32.0;
+                let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+                let behind: Vec<u32> = (0..size.0 * size.1).map(|i| 0xFF00_0000 | (i.wrapping_mul(2_654_435_761) >> 8)).collect();
+                let mut constants = mac_menu::Constants::new(&mac_menu::Frame {
+                    body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+                    scale: 1.0,
+                    radius: mac_menu::CORNER_RADIUS,
+                    dark,
+                    shown: 1.0,
+                    hover: [pad + w * 0.5, pad + 60.0, w * 0.5 - 5.0, 12.0],
+                    hover_radius: mac_menu::HIGHLIGHT_RADIUS,
+                    hover_amount: 1.0,
+                    parent: false,
+                    accent: [0.0, 0.4, 1.0],
+                    access: mac_menu::Access::default(),
+                });
+                constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+                constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+                let from = Instant::now();
+                gpu.render_with(&program, size, &behind, &vec![0; behind.len()], None, |_| constants).expect("drawn");
+                println!("COST {name}, dark {dark}: draw {:.1} us, all of it {:.0} ms", gpu.took.get().1, from.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
+    }
+
     /// `desktop` with stripes over all of it but `part`.
     pub(crate) fn striped_but_for(desktop: &[u32], width: u32, part: ScreenRect) -> Vec<u32> {
         let place = |i: usize| (i as i32 % width as i32, i as i32 / width as i32);
@@ -2012,6 +2524,543 @@ pub(crate) mod tests {
         }
     }
 
+    /// A Mac menu's own shader over a flat page, where every blur of it is the page itself: its face
+    /// as macOS resolves it, the accent on the row, its window's shadow and rim, and the light on
+    /// its edge.
+    #[test]
+    fn a_mac_menu_is_drawn_with_the_macs_colours_shadow_and_rim() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = mac_program(gpu.device()).expect("the menu's shader");
+        // As large as the one photographed on a Mac, with its second row lit.
+        let (width, height) = (194.0f32, 163.0f32);
+        for (scale, dark, parent) in [1.0f32, 2.0].into_iter().flat_map(|scale| {
+            [(scale, false, false), (scale, true, false), (scale, false, true)]
+        }) {
+            let pad = mac_menu::SHADOW_REACH * scale;
+            let (w, h) = (width * scale, height * scale);
+            let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+            let page: u32 = if dark { 38 } else { 237 };
+            let behind = vec![0xFF00_0000 | (page * 0x0001_0101); (size.0 * size.1) as usize];
+            let nothing = vec![0u32; behind.len()];
+            let center = pad + w * 0.5;
+            let row = mac_menu::ROW_HEIGHT * scale;
+            let lit = pad + mac_menu::PADDING * scale + row * 1.5;
+            let hex = mac_menu::accent(dark);
+            let accent = [16, 8, 0].map(|at| (hex >> at & 255) as f32 / 255.0);
+            let frame = mac_menu::Frame {
+                body: [center, pad + h * 0.5, w * 0.5, h * 0.5],
+                scale,
+                radius: mac_menu::CORNER_RADIUS * scale,
+                dark,
+                shown: 1.0,
+                hover: [center, lit, w * 0.5 - mac_menu::PADDING * scale, row * 0.5],
+                hover_radius: mac_menu::HIGHLIGHT_RADIUS * scale,
+                hover_amount: 1.0,
+                parent,
+                accent,
+                access: mac_menu::Access::default(),
+            };
+            let out = gpu
+                .render_with(&program, size, &behind, &nothing, None, |_| {
+                    let mut constants = mac_menu::Constants::new(&frame);
+                    let (w, h) = (size.0 as f32, size.1 as f32);
+                    constants.crop = [0.0, 0.0, w, h];
+                    constants.sampling = [1.0 / w, 1.0 / h, 0.0, 1.0];
+                    constants
+                })
+                .expect("drawn");
+            let at = |x: f32, y: f32| out[y as usize * size.0 as usize + x as usize];
+            let rgb = |px: u32| [16, 8, 0].map(|at| (px >> at & 255) as f32);
+            let close = |px: u32, want: [f32; 3], by: f32| {
+                rgb(px).iter().zip(want).all(|(one, other)| (one - other).abs() <= by)
+            };
+
+            // The face, far from every edge.
+            let face = at(center, pad + 120.0 * scale);
+            let glass = mac_menu::Glass::of(width, height, dark, frame.access);
+            let want = glass.face_over([page as f32 / 255.0; 3]).map(|c| c * 255.0);
+            assert_eq!(face >> 24, 255);
+            assert!(close(face, want, 2.0), "{scale} {dark}: {:?} for {want:?}", rgb(face));
+            if !dark {
+                assert!(close(face, [245.0; 3], 2.0), "as on the Mac: {:?}", rgb(face));
+            }
+
+            // The row, at its left end where no words are.
+            let pill = at(pad + (mac_menu::PADDING + 3.0) * scale, lit);
+            if parent {
+                let bias = mac_menu::vibrancy_bias(dark);
+                let want = want.map(|c| {
+                    let vivid = (mac_menu::VIBRANCY * c / 255.0 + bias).clamp(0.0, 1.0) * 255.0;
+                    c + (vivid - c) * mac_menu::PARENT_ALPHA
+                });
+                assert!(close(pill, want, 3.0), "{scale}: {:?} for {want:?}", rgb(pill));
+            } else {
+                let want = accent.map(|c| c * 255.0);
+                assert!(close(pill, want, 1.0), "{scale} {dark}: {:?} for {want:?}", rgb(pill));
+            }
+
+            // The window's shadow: half its density where its moved edge is, and much less above.
+            let below = at(center, pad + h + mac_menu::SHADOW_OFFSET * scale) >> 24;
+            let half = 0.5 * mac_menu::shadow_density(dark) * 255.0;
+            assert!((below as f32 - half).abs() <= 3.0, "{scale} {dark}: {below} for {half}");
+            let above = at(center, pad - mac_menu::SHADOW_OFFSET * scale) >> 24;
+            assert!(above * 2 < below, "{scale} {dark}: {above} above, {below} below");
+            // The window's rim: a black line just outside, a white one just inside (which only
+            // shows on a dark menu).
+            let middle = pad + h * 0.5;
+            let outline = at(pad - 1.0, middle) >> 24;
+            let [first, _] = if dark { [1.0, 1.0] } else { mac_menu::SOFT_RIM };
+            let black = mac_menu::window_rim(dark)[1] * first;
+            let want = (black + mac_menu::shadow_density(dark) * 0.5 * (1.0 - black)) * 255.0;
+            assert!((outline as f32 - want).abs() <= 6.0, "{scale} {dark}: {outline} for {want}");
+            if dark {
+                let [rim, inside] = [pad, pad + 3.0].map(|x| rgb(at(x, middle))[0]);
+                assert!(rim > inside + 10.0, "{scale}: {rim} at the edge, {inside} inside");
+            }
+            // The corner is round: what the box would hold there is outside the glass.
+            assert!(at(pad + 1.0, pad + 1.0) >> 24 < 128);
+            // The light along the top edge.
+            if dark {
+                let edge = at(center, pad);
+                assert!(rgb(edge)[0] > rgb(face)[0] + 15.0, "{:?} {:?}", rgb(edge), rgb(face));
+            }
+        }
+    }
+
+    /// Its outline came out as a row of dots on the curves, half as heavy again as along the sides
+    /// (2026-12-31): a pixel an edge goes through shows the light of what is in it, each by its share.
+    #[test]
+    fn a_mac_menus_corner_is_as_fine_as_one_of_many_more_pixels() {
+        use mako_ui::geom::RectF;
+        use mako_ui::sdf::apple_supercircle_dist;
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = mac_program_of(&gpu);
+        const FINER: usize = 16;
+        for (scale, page, glass, dark) in [
+            (1.0f32, 62u32, 84.0f32, true),
+            (1.0, 255, 30.0, true),
+            (1.0, 250, 237.0, false),
+            (1.0, 10, 240.0, false),
+            (1.25, 62, 84.0, true),
+            (2.0, 62, 84.0, true),
+            (2.0, 250, 237.0, false),
+        ] {
+            let (pad, side) = (8.0f32, 80.0 * scale);
+            let size = ((side + 2.0 * pad) as u32, (side + 2.0 * pad) as u32);
+            let behind = vec![0xFF00_0000 | (page * 0x0001_0101); (size.0 * size.1) as usize];
+            let nothing = vec![0u32; behind.len()];
+            let middle = pad + side * 0.5;
+            let radius = mac_menu::CORNER_RADIUS * scale;
+            let mut constants = mac_menu::Constants::new(&mac_menu::Frame {
+                body: [middle, middle, side * 0.5, side * 0.5],
+                scale,
+                radius,
+                dark,
+                shown: 1.0,
+                hover: [0.0; 4],
+                hover_radius: 0.0,
+                hover_amount: 0.0,
+                parent: false,
+                accent: [0.0; 3],
+                access: mac_menu::Access::default(),
+            });
+            let (page, glass) = (page as f32 / 255.0, glass / 255.0);
+            constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+            constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+            // Of one colour, with neither shadow nor light on it: only its shape and its lines.
+            constants.face_fill = [glass, glass, glass, 1.0];
+            (constants.bleed[1], constants.ring[3], constants.shadow[2]) = (0.0, 0.0, 0.0);
+            constants.text[3] = 1.0 - (0.125 + 0.775 * glass) / glass;
+            let out = gpu.render_with(&program, size, &behind, &nothing, None, |_| constants).expect("drawn");
+            let [first, second, white, wide] = constants.edge;
+            let body = RectF::new(pad, pad, side, side);
+            let light = |x: f32, y: f32| {
+                let d = apple_supercircle_dist(x, y, body, radius);
+                let seen = match d {
+                    d if d <= -wide => glass,
+                    d if d <= 0.0 => glass + (1.0 - glass) * white,
+                    d if d <= 1.0 => page * (1.0 - first),
+                    d if d <= 2.0 => page * (1.0 - second),
+                    _ => page,
+                };
+                seen.powf(2.2)
+            };
+            let (mut worst, mut all, mut count) = (0.0f32, 0.0, 0);
+            for (n, px) in out.iter().enumerate() {
+                let (x, y) = ((n % size.0 as usize) as f32, (n / size.0 as usize) as f32);
+                if apple_supercircle_dist(x + 0.5, y + 0.5, body, radius).abs() > 3.0 {
+                    continue;
+                }
+                let places = (0..FINER * FINER).map(|k| [k % FINER, k / FINER].map(|at| (at as f32 + 0.5) / FINER as f32));
+                let sum: f32 = places.map(|[u, v]| light(x + u, y + v)).sum();
+                let want = (sum / (FINER * FINER) as f32).powf(1.0 / 2.2) * 255.0;
+                let got = (px >> 8 & 255) as f32 + page * (255 - (px >> 24)) as f32;
+                let off = (got - want).abs();
+                (worst, all, count) = (worst.max(off), all + off, count + 1);
+            }
+            let mean = all / count as f32;
+            println!("CORNER {scale}x, {glass:.2} over {page:.2}: {worst:.1} at worst, {mean:.2} on average");
+            assert!(worst <= 9.0 && mean <= 1.0, "{scale}x, {glass} over {page}: {worst} at worst, {mean} on average");
+        }
+    }
+
+    /// A sheet of `w` by `h` points on `page`, a grey, with `pad` around it.
+    fn sheet_on(gpu: &HeadlessMenuGpu, page: u32, (w, h, pad): (f32, f32, f32), scale: f32, dark: bool, tuned: impl Fn(&mut mac_menu::Constants)) -> ((u32, u32), Vec<u32>) {
+        let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+        let behind = vec![0xFF00_0000 | (page * 0x0001_0101); (size.0 * size.1) as usize];
+        let mut constants = mac_menu::Constants::sheet(&mac_menu::Frame {
+            body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+            scale,
+            radius: mac_menu::SHEET_RADIUS * scale,
+            dark,
+            shown: 1.0,
+            hover: [0.0; 4],
+            hover_radius: 0.0,
+            hover_amount: 0.0,
+            parent: false,
+            accent: [0.0; 3],
+            access: mac_menu::Access::default(),
+        });
+        constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+        tuned(&mut constants);
+        let out = gpu.render_with(&mac_program_of(gpu), size, &behind, &vec![0; behind.len()], None, |_| constants).expect("drawn");
+        (size, out)
+    }
+
+    /// The shade round Safari's own Customize Toolbar, photographed on a white page. That Mac's glass
+    /// was set a little clearer, which takes a twentieth of it away.
+    #[test]
+    fn a_sheet_has_the_macs_shadow_and_none_of_a_windows_lines() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let (w, h, pad) = (640.0f32, 400.0f32, 60.0f32);
+        let (size, out) = sheet_on(&gpu, 255, (w, h, pad), 1.0, true, |_| {});
+        let shade = |x: u32, y: u32| (out[(y * size.0 + x) as usize] >> 24) as f32;
+        let beside = [230, 231, 233, 234, 235, 236, 237, 238, 240, 241, 242, 243];
+        let below = [218, 219, 220, 221, 223, 224, 225, 226, 228, 229, 230, 231, 233, 234, 235, 236, 237, 238, 240, 241, 242, 243];
+        for (n, seen) in beside.into_iter().enumerate().skip(1) {
+            let (got, want) = (shade(pad as u32 - 1 - n as u32, (pad + h * 0.5) as u32), (255 - seen) as f32 * 1.05);
+            assert!((got - want).abs() <= 1.6, "{n} beside: {got} for {want}");
+        }
+        for (n, seen) in below.into_iter().enumerate() {
+            let (got, want) = (shade((pad + w * 0.5) as u32, (pad + h) as u32 + n as u32), (255 - seen) as f32 * 1.05);
+            assert!((got - want).abs() <= 1.6, "{n} below: {got} for {want}");
+        }
+        // The dark light is at the sides and nowhere else, and no black line goes round.
+        let by = |x: f32, y: f32| shade(x as u32, y as u32);
+        let side = by(pad - 1.0, pad + h * 0.5) - by(pad - 2.0, pad + h * 0.5);
+        assert!((24.0..34.0).contains(&side), "{side}");
+        let above = by(pad + w * 0.5, pad - 1.0) - by(pad + w * 0.5, pad - 2.0);
+        assert!((0.0..2.0).contains(&above), "{above}");
+        // Nothing of it is cut off where its room ends.
+        for (x, y) in [(0.0, pad + h * 0.5), (pad + w * 0.5, 0.0), (pad + w * 0.5, pad * 2.0 + h - 1.0)] {
+            assert!(by(x, y) <= 1.0, "{x} {y}: {}", by(x, y));
+        }
+    }
+
+    /// "Each pixel can be seen" (2026-12-31): a sheet's corners are those of a picture 16 times as fine
+    /// each way, on dark and light pages and at every scale.
+    #[test]
+    fn a_sheets_corner_is_as_fine_as_one_of_many_more_pixels() {
+        use mako_ui::geom::RectF;
+        use mako_ui::sdf::apple_supercircle_dist;
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        const FINER: usize = 16;
+        for (scale, page, glass, dark) in [
+            (1.0f32, 17u32, 45.0f32, true),
+            (1.0, 255, 60.0, true),
+            (1.0, 255, 240.0, false),
+            (1.0, 17, 200.0, false),
+            (1.25, 17, 45.0, true),
+            (1.5, 255, 240.0, false),
+            (2.0, 17, 45.0, true),
+        ] {
+            let (pad, side) = (8.0f32, 80.0 * scale);
+            let (page, glass) = (page as f32 / 255.0, glass / 255.0);
+            let told = std::cell::Cell::new(mac_menu::Constants::default());
+            let (size, out) = sheet_on(&gpu, (page * 255.0) as u32, (side, side, pad), scale, dark, |constants| {
+                // Of one colour, with neither shadow nor light on it: only its shape and its sides.
+                constants.face_fill = [glass, glass, glass, 1.0];
+                (constants.bleed[1], constants.ring[3], constants.shadow[2]) = (0.0, 0.0, 0.0);
+                constants.text[3] = 1.0 - (0.125 + 0.775 * glass) / glass;
+                told.set(*constants);
+            });
+            let [cos, bias, takes, _] = told.get().flank;
+            let body = RectF::new(pad, pad, side, side);
+            let radius = mac_menu::SHEET_RADIUS * scale;
+            let far = |x: f32, y: f32| apple_supercircle_dist(x, y, body, radius);
+            let light = |x: f32, y: f32| {
+                let d = far(x, y);
+                let seen = if d <= 0.0 {
+                    glass
+                } else if d <= scale {
+                    let (dx, dy) = (far(x + 0.1, y) - far(x - 0.1, y), far(x, y + 0.1) - far(x, y - 0.1));
+                    let across = dx / dx.hypot(dy).max(0.0001);
+                    let of = |c: f32| {
+                        let x = (0.25 + 0.75 * d / scale) * ((c - cos) / (1.0 - cos)).clamp(0.0, 1.0);
+                        x / (1.0 + bias * (1.0 - x))
+                    };
+                    page * (1.0 - takes * (of(across) + of(-across)) * (3.0 - 2.0 * page))
+                } else {
+                    page
+                };
+                seen.max(0.0).powf(2.2)
+            };
+            let (mut worst, mut all, mut count) = (0.0f32, 0.0, 0);
+            for (n, px) in out.iter().enumerate() {
+                let (x, y) = ((n % size.0 as usize) as f32, (n / size.0 as usize) as f32);
+                if far(x + 0.5, y + 0.5).abs() > 3.0 {
+                    continue;
+                }
+                let places = (0..FINER * FINER).map(|k| [k % FINER, k / FINER].map(|at| (at as f32 + 0.5) / FINER as f32));
+                let sum: f32 = places.map(|[u, v]| light(x + u, y + v)).sum();
+                let want = (sum / (FINER * FINER) as f32).powf(1.0 / 2.2) * 255.0;
+                let got = (px >> 8 & 255) as f32 + page * (255 - (px >> 24)) as f32;
+                let off = (got - want).abs();
+                (worst, all, count) = (worst.max(off), all + off, count + 1);
+            }
+            let mean = all / count as f32;
+            println!("SHEET CORNER {scale}x, {glass:.2} over {page:.2}: {worst:.1} at worst, {mean:.2} on average");
+            assert!(worst <= 9.0 && mean <= 1.2, "{scale}x, {glass} over {page}: {worst} at worst, {mean} on average");
+        }
+    }
+
+    /// While it slides it is one picture, as sharp as at rest: what is on it goes with its glass.
+    #[test]
+    fn a_sheet_that_slides_is_the_same_picture_higher_up() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let (w, h, pad) = (240.0f32, 160.0f32, 60.0f32);
+        let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+        let behind = vec![0xFF80_8080; (size.0 * size.1) as usize];
+        let mut on = vec![0u32; behind.len()];
+        for y in 0..20 {
+            for x in 0..30 {
+                on[((pad as u32 + 40 + y) * size.0 + pad as u32 + 50 + x) as usize] = 0xFFFF_4000;
+            }
+        }
+        let program = mac_program_of(&gpu);
+        let drawn = |by: f32| {
+            let frame = mac_menu::Frame {
+                body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+                scale: 1.0,
+                radius: mac_menu::SHEET_RADIUS,
+                dark: true,
+                shown: 1.0,
+                hover: [0.0; 4],
+                hover_radius: 0.0,
+                hover_amount: 0.0,
+                parent: false,
+                accent: [0.0; 3],
+                access: mac_menu::Access::default(),
+            };
+            let mut constants = mac_menu::Constants::sheet(&frame);
+            if by != 0.0 {
+                constants = constants.slid(by);
+            }
+            constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+            constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+            gpu.render_with(&program, size, &behind, &on, None, |_| constants).expect("drawn")
+        };
+        let (still, up) = (drawn(0.0), drawn(-32.0));
+        let mut most = 0;
+        for y in 32..size.1 {
+            for x in 0..size.0 {
+                let (a, b) = (still[(y * size.0 + x) as usize], up[((y - 32) * size.0 + x) as usize]);
+                most = most.max([24, 16, 8, 0].map(|at| (a >> at & 255).abs_diff(b >> at & 255)).into_iter().max().unwrap_or(0));
+            }
+        }
+        // The fine grain over the glass is the screen's, not the sheet's.
+        assert!(most <= 2, "{most}");
+    }
+
+    /// A balloon of a popover: its tail is glass from its foot to a round tip, lit and shaded as one
+    /// with the rest, and all of it is the same picture as it grows.
+    #[test]
+    fn a_balloon_has_the_macs_tail_and_grows_out_of_it() {
+        use crate::mac_popover::{Edge, RADIUS, TAIL, TAIL_TIP, Tail};
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = mac_program(gpu.device()).expect("the menu's shader");
+        for (scale, dark, edge) in [(1.0f32, true, Edge::Top), (2.0, false, Edge::Top), (1.0, false, Edge::Bottom), (1.0, true, Edge::Left), (2.0, false, Edge::Right)] {
+            let pad = 32.0 * scale;
+            let (w, h) = (264.0 * scale, 180.0 * scale);
+            let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+            let page: u32 = if dark { 38 } else { 237 };
+            let behind = vec![0xFF00_0000 | (page * 0x0001_0101); (size.0 * size.1) as usize];
+            // A block of ink, to be seen where the glass is and as large.
+            let mut ink = vec![0u32; behind.len()];
+            let block = ScreenRect::new((pad + 40.0 * scale) as i32, (pad + 60.0 * scale) as i32, (80.0 * scale) as i32, (40.0 * scale) as i32);
+            for y in block.y..block.bottom() {
+                for x in block.x..block.right() {
+                    ink[y as usize * size.0 as usize + x as usize] = 0xFF20_90F0;
+                }
+            }
+            // So far along its edge from the middle of the tail, and so far out of it, in points.
+            let spot = |along: f32, out: f32| {
+                let (along, out) = (pad + (90.0 + along) * scale, out * scale);
+                match edge {
+                    Edge::Top => [along, pad - out],
+                    Edge::Bottom => [along, pad + h + out],
+                    Edge::Left => [pad - out, along],
+                    Edge::Right => [pad + w + out, along],
+                }
+            };
+            let tip = spot(0.0, TAIL);
+            let tail = Tail::to(tip, [pad, pad + if edge.is_side() { h } else { w }], edge, scale);
+            assert_eq!(tail.tip, tip);
+            let frame = mac_menu::Frame {
+                body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+                scale,
+                radius: RADIUS * scale,
+                dark,
+                shown: 1.0,
+                hover: [0.0; 4],
+                hover_radius: 0.0,
+                hover_amount: 0.0,
+                parent: false,
+                accent: [0.0; 3],
+                access: mac_menu::Access::default(),
+            };
+            let of = |constants: mac_menu::Constants| {
+                let (w, h) = (size.0 as f32, size.1 as f32);
+                let constants = mac_menu::Constants { crop: [0.0, 0.0, w, h], sampling: [1.0 / w, 1.0 / h, 0.0, 1.0], ..constants };
+                gpu.render_with(&program, size, &behind, &ink, None, |_| constants).expect("drawn")
+            };
+            let whole = of(mac_menu::Constants::new(&frame).with_tail(tail));
+            let at = |picture: &[u32], x: f32, y: f32| picture[y as usize * size.0 as usize + x as usize];
+            let solid = |along: f32, out: f32| {
+                let [x, y] = spot(along, out);
+                at(&whole, x, y) >> 24
+            };
+            assert_eq!(solid(0.0, TAIL_TIP - 1.5), 255, "{scale}, {edge:?}: its tip");
+            assert!(solid(0.0, TAIL_TIP + 1.5) < 160, "{scale}, {edge:?}: past its tip");
+            assert_eq!(solid(0.0, -1.0), 255, "{scale}, {edge:?}: nothing parts it from the rest");
+            for side in [-1.0f32, 1.0] {
+                assert_eq!(solid(side * 7.0, 3.0), 255, "{scale}, {edge:?}: its side");
+                assert!(solid(side * 12.0, 5.0) < 160, "{scale}, {edge:?}: beside it");
+                assert!(solid(side * 30.0, 3.0) < 160, "{scale}, {edge:?}: far from it");
+            }
+            // The face is as without it.
+            let plain = of(mac_menu::Constants::new(&frame));
+            let far = |picture: &[u32]| at(picture, pad + w - 60.0 * scale, pad + h * 0.5);
+            assert!(furthest_apart(&[far(&whole)], &[far(&plain)]) <= 1);
+            assert_eq!(at(&whole, block.x as f32 + 4.0, block.y as f32 + 4.0), 0xFF20_90F0);
+            // At half its size it is that picture, half as large, from the tip.
+            let half = of(mac_menu::Constants::new(&frame).with_tail(tail).grown(tip, 0.5));
+            let there = |x: f32, y: f32| (tip[0] + (x - tip[0]) * 0.5, tip[1] + (y - tip[1]) * 0.5);
+            let (x, y) = there(block.x as f32 + 10.0 * scale, block.y as f32 + 10.0 * scale);
+            assert_eq!(at(&half, x, y), 0xFF20_90F0, "{scale}: what is written goes with it");
+            let (x, y) = there(pad + w - 60.0 * scale, pad + h * 0.5);
+            assert!(furthest_apart(&[at(&half, x, y)], &[far(&whole)]) <= 2, "{scale}: the glass is the same");
+            // Beside the glass, away from a tail that is there.
+            let (x, y) = there(pad + w + 6.0 * scale, pad + h * 0.25);
+            assert!(at(&half, x, y) >> 24 < 160, "{scale}: and ends there");
+            // From nothing, as it begins.
+            let none = of(mac_menu::Constants::new(&frame).with_tail(tail).grown(tip, 0.0));
+            assert!(none.iter().all(|px| px >> 24 < 90), "{scale}: nothing yet");
+        }
+    }
+
+    /// What `soft_behind` has of a balloon's surroundings at each of its sizes, from nearly nothing
+    /// to a little past its own and at rest, and the balloon drawn over it.
+    fn balloon_growing(gpu: &HeadlessMenuGpu, scale: f32, sizes: &[f32], as_fine_as_itself: bool) -> Vec<(Option<isize>, Vec<u32>)> {
+        use crate::mac_popover::{Edge, RADIUS, TAIL, Tail};
+        let program = mac_program(gpu.device()).expect("the menu's shader");
+        let pad = 32.0 * scale;
+        let (w, h) = (264.0 * scale, 180.0 * scale);
+        let size = ((w + 2.0 * pad) as u32, (h + 2.0 * pad) as u32);
+        // Stripes, as wide as a menu's blur: what is read of them shows how soft it is.
+        let stripe = (24.0 * scale) as u32;
+        let page = [0xFFE0_3030u32, 0xFFFF_FFFF, 0xFF20_70C0, 0xFF10_1010];
+        let behind: Vec<u32> = (0..size.0 * size.1).map(|i| page[(i % size.0 / stripe % 4) as usize]).collect();
+        let picture = Texture::new(gpu.device(), size).expect("a picture");
+        // SAFETY: `behind` is exactly as large as the texture.
+        unsafe { gpu.context().UpdateSubresource(&picture.texture, 0, None, behind.as_ptr().cast(), size.0 * 4, 0) };
+        let tip = [pad + 90.0 * scale, pad - TAIL * scale];
+        let tail = Tail::to(tip, [pad, pad + w], Edge::Top, scale);
+        let frame = mac_menu::Frame {
+            body: [pad + w * 0.5, pad + h * 0.5, w * 0.5, h * 0.5],
+            scale,
+            radius: RADIUS * scale,
+            dark: true,
+            shown: 1.0,
+            hover: [0.0; 4],
+            hover_radius: 0.0,
+            hover_amount: 0.0,
+            parent: false,
+            accent: [0.0; 3],
+            access: mac_menu::Access::default(),
+        };
+        let mut kept = None;
+        let drawn = sizes.iter().map(|of_it| {
+            let mut constants = mac_menu::Constants::new(&frame).with_tail(tail);
+            constants.crop = [0.0, 0.0, size.0 as f32, size.1 as f32];
+            constants.sampling = [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0];
+            if *of_it != 1.0 {
+                constants = constants.grown(tip, *of_it);
+            }
+            if as_fine_as_itself {
+                constants.blurs[3] = constants.place[0];
+            }
+            let desktop = Desktop { view: &picture.view, size, region: size, rotation: 0, turn: 1 };
+            let soft = soft_behind(&mut kept, gpu.device(), gpu.context(), &desktop, &mut constants);
+            let which = soft.as_ref().map(|(view, _)| windows::core::Interface::as_raw(view) as isize);
+            *gpu.soft.borrow_mut() = soft;
+            let blank = vec![0; behind.len()];
+            (which, gpu.render_with(&program, size, &behind, &blank, None, |_| constants).expect("drawn"))
+        });
+        let drawn = drawn.collect();
+        *gpu.soft.borrow_mut() = None;
+        drawn
+    }
+
+    /// A balloon begins at nearly nothing. Were what is behind it softened anew for each of its sizes,
+    /// as fine as itself, it would be thousands of pixels wide at first: up to 2 GB of the card's
+    /// memory, and a frame held for as long as that took, up to 100 ms (2027-01-01).
+    #[test]
+    fn what_is_behind_a_balloon_is_softened_once_however_small_it_is() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for scale in [1.0, 1.25, 2.0] {
+            let sizes = [0.001, 0.013, 0.05, 0.3, 0.71, 1.04, 1.0];
+            let seen: Vec<_> = balloon_growing(&gpu, scale, &sizes, false).into_iter().map(|(which, _)| which).collect();
+            assert!(seen[0].is_some(), "{scale}: there from the first frame on");
+            assert!(seen.iter().all(|which| *which == seen[0]), "{scale}: one for all of it: {seen:?}");
+        }
+    }
+
+    /// And it looks as it did with one as fine as itself.
+    #[test]
+    fn a_balloon_that_grows_is_as_soft_as_it_is_at_rest() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        for scale in [1.0, 2.0] {
+            let sizes = [0.25, 0.5, 0.75, 1.0];
+            let [ours, fine] = [false, true].map(|fine| balloon_growing(&gpu, scale, &sizes, fine));
+            for ((of_it, (_, ours)), (_, fine)) in sizes.iter().zip(&ours).zip(&fine) {
+                let apart: Vec<u32> = ours.iter().zip(fine).map(|(one, other)| furthest_apart(&[*one], &[*other])).collect();
+                let most = apart.iter().max().copied().unwrap_or(0);
+                let glass = fine.iter().filter(|px| **px >> 24 == 255).count().max(1);
+                let mean = apart.iter().map(|by| f64::from(*by)).sum::<f64>() / glass as f64;
+                println!("SOFT {scale} at {of_it}: most {most}, mean {mean:.2}");
+                assert!(most <= 24 && mean < 2.0, "{scale} at {of_it}: most {most}, mean {mean:.2}");
+            }
+        }
+    }
+
     pub(crate) struct HeadlessMenuGpu {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -2020,6 +3069,8 @@ pub(crate) mod tests {
         /// rest.
         pub(crate) took: std::cell::Cell<(f64, f64)>,
         pub(crate) timing: std::cell::Cell<bool>,
+        /// What is behind, softened (`soft_behind`), for a menu of macOS's to read.
+        soft: std::cell::RefCell<Option<(ID3D11ShaderResourceView, ID3D11SamplerState)>>,
     }
 
     impl HeadlessMenuGpu {
@@ -2073,6 +3124,7 @@ pub(crate) mod tests {
                 program,
                 took: Default::default(),
                 timing: Default::default(),
+                soft: Default::default(),
             })
         }
 
@@ -2328,14 +3380,15 @@ pub(crate) mod tests {
                 self.context.PSSetShader(&program.pixel, None);
                 self.context
                     .PSSetConstantBuffers(0, Some(&[Some(program.constants.clone())]));
+                let (soft, between_levels) = self.soft.borrow().clone().unzip();
                 self.context
-                    .PSSetSamplers(0, Some(&[Some(program.sampler.clone())]));
+                    .PSSetSamplers(0, Some(&[Some(program.sampler.clone()), between_levels]));
                 self.context.PSSetShaderResources(
                     0,
                     Some(&[
                         Some(desktop_srv),
                         Some(fg_srv),
-                        blurred.clone(),
+                        soft.or(blurred.clone()),
                         going.or(blurred),
                         far,
                     ]),
@@ -3709,6 +4762,17 @@ pub(crate) mod tests {
             (b.left, b.top, b.right, b.bottom, b.front, b.back),
             (0, 25, 90, 400, 0, 1)
         );
+    }
+
+    #[test]
+    fn a_new_surface_is_written_whole_before_any_part_of_it() {
+        let part = Some(ScreenRect::new(10, 20, 30, 40));
+        for first in [part, Some(ScreenRect::default()), None] {
+            let mut written = false;
+            assert_eq!(part_to_write(&mut written, first), None, "all of it, whatever changed: {first:?}");
+            assert_eq!(part_to_write(&mut written, part), part, "and then no more than what did");
+            assert_eq!(part_to_write(&mut written, None), None);
+        }
     }
 
     #[test]

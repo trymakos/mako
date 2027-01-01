@@ -13,7 +13,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$folders = "shell/platform-windows/src/sonari", "shell/shell-core/src/sonari", "shell/sonari-bin"
+$folders = "shell/platform-windows/src/sonari", "shell/shell-core/src/sonari", "shell/sonari-bin", "shell/sonari-torrents"
 $files = "installer/sonari.nsi", "scripts/package-sonari.ps1", "scripts/sonari-update-key.ps1"
 
 $Commit = (git rev-parse --verify "$Commit^{commit}").Trim()

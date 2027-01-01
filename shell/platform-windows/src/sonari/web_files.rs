@@ -55,9 +55,55 @@ pub(super) struct Waiting {
 
 /// A file Sonari brings, and the window that hears of it.
 pub(super) struct Own {
-    work: Bringing,
-    home: AppWakeHandle,
-    private: bool,
+    pub work: Work,
+    pub home: AppWakeHandle,
+    pub private: bool,
+}
+
+/// How Sonari brings a file: from its site, in parts, or from other people who have it.
+#[derive(Clone)]
+pub(super) enum Work {
+    Parts(Bringing),
+    Torrent(torrents::Coming),
+}
+
+impl Work {
+    pub(super) fn torrent(&self) -> Option<&torrents::Coming> {
+        match self {
+            Self::Torrent(torrent) => Some(torrent),
+            Self::Parts(_) => None,
+        }
+    }
+
+    pub(super) fn is_wanted(&self) -> bool {
+        match self {
+            Self::Parts(work) => work.is_wanted(),
+            Self::Torrent(torrent) => torrent.is_wanted(),
+        }
+    }
+
+    pub(super) fn path(&self) -> String {
+        match self {
+            Self::Parts(work) => work.path(),
+            Self::Torrent(torrent) => torrent.path(),
+        }
+    }
+
+    fn rest(&self, rest: bool) {
+        match self {
+            Self::Parts(work) if rest => work.pause(),
+            Self::Parts(work) => work.resume(),
+            Self::Torrent(torrent) if rest => torrent.pause(),
+            Self::Torrent(torrent) => torrent.resume(),
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::Parts(work) => work.cancel(),
+            Self::Torrent(torrent) => torrent.cancel(),
+        }
+    }
 }
 
 /// Brings what a site said to the windows' thread. Let go unanswered, it did not say.
@@ -141,7 +187,7 @@ impl Common {
         if waiting.paused {
             work.pause();
         }
-        self.own.borrow_mut().insert(key, Own { work, home, private });
+        self.own.borrow_mut().insert(key, Own { work: Work::Parts(work), home, private });
     }
 
     /// Whether page `id` is needed for a file its site is being asked for.
@@ -289,6 +335,10 @@ impl Web {
 
     /// Whether an extension may choose the way out to the network. Sonari's own connections would
     /// not take it, and would show the address it hides.
+    pub(in super::super) fn is_proxied(&self) -> bool {
+        self.common.proxied.get()
+    }
+
     pub(in super::super) fn set_proxied(&self, on: bool) {
         self.common.proxied.set(on);
     }
@@ -306,6 +356,7 @@ impl Web {
         let own = self.common.own.borrow_mut().remove(&key);
         if let Some(own) = own {
             own.work.cancel();
+            self.common.torrent_over(&own);
         }
     }
 
@@ -317,7 +368,7 @@ impl Web {
         }
         let work = self.common.own.borrow().get(&key).map(|own| own.work.clone());
         if let Some(work) = &work {
-            if rest { work.pause() } else { work.resume() }
+            work.rest(rest);
         }
         work.is_some()
     }
@@ -335,13 +386,21 @@ impl Web {
         for waiting in waiting {
             waiting.let_go();
         }
-        let works: Vec<Bringing> = self.common.own.borrow_mut().extract_if(|_, own| like(own.private)).map(|(_, own)| own.work).collect();
+        let works: Vec<Work> = self.common.own.borrow_mut().extract_if(|_, own| like(own.private)).map(|(_, own)| own.work).collect();
         for work in &works {
-            if self.private { work.cancel() } else { work.leave() }
+            match work {
+                _ if self.private => work.cancel(),
+                Work::Parts(work) => work.leave(),
+                // They leave together, with their program.
+                Work::Torrent(_) => {}
+            }
         }
         let until = Instant::now() + LEAVES_IN;
+        self.common.torrents_leave(self.private, until);
         for work in works {
-            work.rests(until);
+            if let Work::Parts(work) = work {
+                work.rests(until);
+            }
         }
     }
 }

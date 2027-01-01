@@ -239,6 +239,9 @@ pub struct AutoFillStore {
 /// A line under a field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offer {
+    Vault,
+    VaultCode,
+    VaultNew,
     /// A saved sign-in (by its place in [`AutoFillStore::logins`]).
     Login { index: usize, username: String },
     /// Something typed before.

@@ -23,6 +23,8 @@ pub(super) enum Pick {
     PagePicture,
     Photo,
     Pictures,
+    /// The folder a torrent goes to.
+    TorrentFolder,
     /// The style sheet every page gets.
     StyleSheet,
     /// A page of widgets to write, and one to read.
@@ -219,6 +221,7 @@ impl SonariApp {
             self.extensions_changed = true;
             extensions::forget(&id, &self.profile);
             self.prefs.settings.extension_bar.forget(&id);
+            self.prefs.settings.toolbars.forget_extension(&id);
             self.forget_extension_button(&id);
         }
     }
@@ -321,6 +324,8 @@ impl SonariApp {
 
     pub(super) fn extension_added(&mut self, id: &str, folder: &std::path::Path) {
         extensions::remember_id(folder, id, &self.profile);
+        // It may show a page of its own to begin with.
+        super::web::extension_pressed();
         self.forget_extension_button(id);
         let name = extensions::read_manifest(folder).map(|m| m.name).unwrap_or_default();
         let t = self.strings();

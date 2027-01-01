@@ -15,7 +15,8 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTMAXBUTTON, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
+    HTCAPTION, HTMAXBUTTON, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
+    WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
 };
 
 use super::SonariApp;
@@ -37,9 +38,9 @@ pub(super) fn place(buttons: WindowButtons, width: f32, height: f32, inset: f32,
     match buttons {
         WindowButtons::Marbles => {
             let bar = ChromeRect::new(0.0, 0.0, width, height);
-            let metrics = TrafficLightMetrics::default();
-            // On the Mac those of the settings are a little larger, and further from one another.
-            let metrics = if closed { TrafficLightMetrics { diameter: 14.0, spacing: 23.0, ..metrics } } else { metrics };
+            // Safari 27.2 live: all three Marbles are 14 DIP across, 23 DIP apart centre to centre
+            // (the 12/20 of the generic macOS spec read visibly smaller and more crowded).
+            let metrics = TrafficLightMetrics { diameter: 14.0, spacing: 23.0, ..TrafficLightMetrics::default() };
             TrafficLightsLayout::compute_centered_in_band(bar, TrafficLightSide::Left, inset, s, metrics)
         }
         WindowButtons::Windows => {
@@ -69,6 +70,13 @@ pub(super) fn room(buttons: WindowButtons, closed: bool) -> f32 {
 
 pub(super) fn are_windows(at: &TrafficLightsLayout) -> bool {
     at.side == TrafficLightSide::Right
+}
+
+/// The marbles of `at`, whose colours say what each does; none where the buttons are Windows' own.
+pub(super) fn marbles(at: &TrafficLightsLayout) -> impl Iterator<Item = RectF> + use<> {
+    let ours = !are_windows(at);
+    let discs = [at.close, at.minimize, at.maximize].map(|disc| RectF::new(disc.x, disc.y, disc.width, disc.height));
+    discs.into_iter().filter(move |disc| ours && disc.width > 0.0)
 }
 
 /// Draws Windows' three: no plate at rest, one under the pointer, red under Close.
@@ -144,6 +152,13 @@ fn glyph(canvas: &mut Canvas<'_>, kind: TrafficLightKind, maximized: bool, rect:
     }
 }
 
+/// Whether the message is the right button on what the window is dragged by, and so whether it went
+/// down there. Windows would answer with a menu of its own.
+fn right_on_caption(msg: u32, part: usize) -> Option<bool> {
+    let ours = matches!(msg, WM_NCRBUTTONDOWN | WM_NCRBUTTONDBLCLK | WM_NCRBUTTONUP) && part == HTCAPTION as usize;
+    ours.then_some(msg != WM_NCRBUTTONUP)
+}
+
 impl SonariApp {
     /// Windows offers its layouts over a maximize button it knows of. So Windows' own is told to it
     /// as one, and what the mouse then does there, which comes as news of the frame, is taken as
@@ -154,6 +169,15 @@ impl SonariApp {
                 self.on_event(window, AppWindowEvent::MouseLeave);
             }
             return None;
+        }
+        if let Some(down) = right_on_caption(msg, wparam) {
+            if down {
+                let mut at = POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) };
+                // SAFETY: Turns a point of the screen into one of this thread's own window.
+                let _ = unsafe { ScreenToClient(window.hwnd(), &mut at) };
+                self.on_event(window, AppWindowEvent::MouseDown { x: at.x as f32, y: at.y as f32, button: 1, mods: current_modifiers() });
+            }
+            return Some(0);
         }
         if !matches!(msg, WM_NCHITTEST | WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK) || !are_windows(&self.layout.lights) {
             return None;
@@ -213,6 +237,13 @@ mod tests {
     }
 
     #[test]
+    fn the_right_button_on_the_empty_bar_is_sonaris_and_not_windows() {
+        let (caption, close) = (HTCAPTION as usize, 20);
+        assert_eq!([WM_NCRBUTTONDOWN, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONUP].map(|msg| right_on_caption(msg, caption)), [Some(true), Some(true), Some(false)]);
+        assert_eq!([right_on_caption(WM_NCRBUTTONUP, close), right_on_caption(WM_NCLBUTTONDOWN, caption)], [None, None]);
+    }
+
+    #[test]
     fn a_window_that_only_closes_has_that_button_alone() {
         let of = |buttons, closed| place(buttons, 700.0, 32.0, 8.0, 1.0, closed);
         let (all, one) = (of(WindowButtons::Windows, false), of(WindowButtons::Windows, true));
@@ -244,8 +275,27 @@ mod tests {
         assert_eq!(state.pressed, Some(TrafficLightKind::Close));
     }
 
+    #[test]
+    fn an_ordinary_windows_marbles_are_safaris_live_14_dip_and_23_apart() {
+        // Safari 27.2 live (1920): circles are 14 px across, their centres 23 px apart, and the
+        // first centre 24.5 px from the window's left edge. `place` is given 18 DIP inset, so the
+        // first centre is 25 (half a pixel from the capture); all three are the same 14×14.
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let at = place(WindowButtons::Marbles, (1920.0 * s).round(), (52.0 * s).round(), 18.0, s, false);
+            let radius = (14.0 * 0.5 * s).round().max(3.0);
+            let d = radius * 2.0;
+            let step = (23.0 * s).round();
+            let first = (18.0 * s).round() + radius;
+            for (n, one) in [at.close, at.minimize, at.maximize].iter().enumerate() {
+                assert_eq!((one.width, one.height), (d, d), "diameter at {s}");
+                assert_eq!(one.center_x(), first + step * n as f32, "centre at {s}");
+            }
+            assert!(at.hit_button(at.close.center_x(), at.close.center_y()) == Some(TrafficLightKind::Close));
+        }
+    }
+
     fn shot(state: &WindowChromeState, dark: bool, s: f32) -> (Vec<u32>, usize, TrafficLightsLayout) {
-        let palette = if dark { ThemeTokens::dark() } else { ThemeTokens::light() };
+        let palette = if dark { super::super::material::dress(ThemeTokens::dark()) } else { ThemeTokens::light() };
         let (w, h) = ((160.0 * s) as usize, (52.0 * s) as usize);
         let at = place(WindowButtons::Windows, w as f32, h as f32, 0.0, s, false);
         let mut px = vec![if dark { 0xFF_202020 } else { 0xFF_F3F3F3 }; w * h];

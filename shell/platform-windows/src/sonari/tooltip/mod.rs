@@ -55,6 +55,8 @@ enum Spot {
     Viewport(super::responsive::Part),
     /// Of the bar of a page that is read out loud.
     Listen(super::listen_bar::Part),
+    /// Of the bar with the page's zoom.
+    Zoom(super::zoom_bar::Part),
 }
 
 /// What the mouse is over.
@@ -383,7 +385,8 @@ impl SonariApp {
             || self.page_pressed.is_some()
             || self.drag.is_some()
             || self.fav_held.is_some()
-            || self.ext_buttons.holds()
+            || self.line_drag.is_some()
+            || self.bar_edit.holds()
             || self.groups.held.is_some()
             || self.carry.holds()
             || self.adder.is_held()
@@ -396,6 +399,7 @@ impl SonariApp {
             || self.privacy.panel_open()
             || self.privacy.report_open()
             || self.welcome.open()
+            || self.bar_edit.open()
             || self.arranging()
             || self.front_sheet().is_some()
             || self.pending_menu.is_some()
@@ -422,6 +426,8 @@ impl SonariApp {
             Some(Spot::Site)
         } else if let Some(part) = self.listen_over() {
             Some(Spot::Listen(part))
+        } else if let Some(part) = self.zoom_over() {
+            Some(Spot::Zoom(part))
         } else if let Some(part) = self.responsive_over() {
             Some(Spot::Viewport(part))
         } else {
@@ -440,6 +446,7 @@ impl SonariApp {
             Spot::Keep => t.menu_add_reading_list,
             Spot::Viewport(part) => self.responsive_words(part),
             Spot::Listen(part) => self.listen_words(part)?,
+            Spot::Zoom(part) => self.zoom_words(part)?,
             Spot::Control(hit) => match hit {
                 Hit::Address => return None,
                 // In the other layouts a card comes by the tab, with the page's picture and its name.
@@ -461,19 +468,22 @@ impl SonariApp {
                 Hit::Reload => t.tip_reload,
                 Hit::Share => t.tip_share,
                 Hit::Downloads => t.tip_downloads,
-                Hit::Extension(n) => return self.extension_tip(n),
-                Hit::MoreExtensions => t.tip_extensions,
+                Hit::Extension(id) => return self.extension_tip(id),
+                Hit::MoreExtensions => t.bar_more,
                 Hit::NewTab => t.tip_new_tab,
+                Hit::Overview if self.overview => t.group_hide_overview,
                 Hit::Overview | Hit::MoreTabs => t.tip_overview,
                 Hit::Favorites => t.tip_favorites,
                 Hit::FavoritesMore => t.tip_more_favorites,
                 Hit::Privacy => t.tip_privacy,
+                Hit::Bar(part) => self.bar_tip(part),
                 Hit::TabClose(_) => t.tip_close_tab,
                 Hit::TabAudio(n) if self.tabs.all().get(n)?.muted => t.tip_unmute,
-                Hit::Sound if self.tabs.active()?.muted => t.tip_unmute,
-                Hit::TabAudio(_) | Hit::Sound => t.tip_mute,
+                Hit::TabAudio(_) => t.tip_mute,
+                Hit::Sound => self.speaker_tip(),
+                Hit::Popups => return self.popups_tip(),
                 Hit::Translate => return self.translate_tip(),
-                Hit::Tab(n) => return Some(self.tabs.all().get(n)?.label(t.new_tab).into_owned()),
+                Hit::Tab(n) => return Some(self.tabs.all().get(n)?.label(t.page_start).into_owned()),
                 Hit::Favorite(n) => {
                     let favorite = self.library.favorites.get(n)?;
                     let (label, address) = (favorite.label(), display_address(&favorite.url));

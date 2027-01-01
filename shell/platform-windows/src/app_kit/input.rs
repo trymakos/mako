@@ -44,6 +44,9 @@ const KEY_A: u16 = b'A' as u16;
 const KEY_C: u16 = b'C' as u16;
 const KEY_V: u16 = b'V' as u16;
 const KEY_X: u16 = b'X' as u16;
+const KEY_Y: u16 = b'Y' as u16;
+const KEY_Z: u16 = b'Z' as u16;
+const INSERT: u16 = 0x2D;
 
 #[inline]
 pub(crate) fn to_ui_modifiers(mods: WinModifiers) -> Modifiers {
@@ -75,6 +78,9 @@ pub(crate) fn to_ui_key(key: u16) -> Key {
         KEY_C => Key::C,
         KEY_V => Key::V,
         KEY_X => Key::X,
+        KEY_Y => Key::Y,
+        KEY_Z => Key::Z,
+        INSERT => Key::Insert,
         _ => Key::Other,
     }
 }

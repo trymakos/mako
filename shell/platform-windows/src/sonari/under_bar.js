@@ -83,7 +83,16 @@
     clearTimeout(rest);
     rest = setTimeout(tell, EVERY, true);
   };
-  const listen = () => document.addEventListener('scroll', scrolled, { capture: true, passive: true });
+  // Two fingers on the trackpad come as a wheel with Ctrl. What the page does not do with them, and
+  // does not show larger for them, is Sonari's.
+  const fingers = event => {
+    if (!event.ctrlKey || window.visualViewport && visualViewport.scale > 1.01) return;
+    setTimeout(() => event.defaultPrevented || send({ sonari: 'pinch', by: -event.deltaY / 100 }));
+  };
+  const listen = () => {
+    document.addEventListener('scroll', scrolled, { capture: true, passive: true });
+    addEventListener('wheel', fingers, { passive: true });
+  };
   listen();
   // A document written anew forgets who listens to it (see `pointer.js`).
   new MutationObserver(listen).observe(document, { childList: true });

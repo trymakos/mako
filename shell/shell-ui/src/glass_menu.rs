@@ -55,6 +55,9 @@ pub enum AnchorPlacement {
     /// Cursor-anchored context menu: opens down-right from the pointer and flips up/left
     /// automatically when near monitor edges.
     Cursor,
+    /// As a popover of macOS: below the anchor, its tail pointing at it, or over it where there is no
+    /// room below.
+    Balloon,
     /// Over what it is of: the menu's own top left corner is the anchor, and near the monitor's
     /// edges it moves only as far as it has to.
     Over,
@@ -66,7 +69,7 @@ impl AnchorPlacement {
     pub const fn flipped(self) -> Self {
         match self {
             Self::Above => Self::Below,
-            Self::Below | Self::BelowLeft | Self::BelowRight => Self::Above,
+            Self::Below | Self::BelowLeft | Self::BelowRight | Self::Balloon => Self::Above,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
             Self::Cursor => Self::Above,
@@ -105,7 +108,7 @@ pub fn compute_menu_origin(
                 (ax - w / 2, above_y, AnchorPlacement::Above)
             }
         }
-        AnchorPlacement::Below => {
+        AnchorPlacement::Below | AnchorPlacement::Balloon => {
             let below_y = ay + gap;
             let above_y = ay - h - gap;
             if below_y + h > monitor_rect.bottom() - margin && above_y >= min_y {
@@ -249,6 +252,7 @@ pub enum GlassMenuIcon {
 /// Safari's have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WebIcon {
+    Wrench,
     Add,
     PrivateWindow,
     NewTab,
@@ -322,6 +326,8 @@ pub enum WebIcon {
     CloseRight,
     SwapSides,
     Unsplit,
+    /// Out of the Reader.
+    ReaderOff,
     Reader,
     Camera,
     Microphone,
@@ -379,7 +385,8 @@ impl From<WebIcon> for GlassMenuIcon {
 }
 
 impl WebIcon {
-    pub const ALL: [Self; 99] = [
+    pub const ALL: [Self; 101] = [
+        Self::Wrench,
         Self::Add,
         Self::PrivateWindow,
         Self::NewTab,
@@ -450,6 +457,7 @@ impl WebIcon {
         Self::CloseRight,
         Self::SwapSides,
         Self::Unsplit,
+        Self::ReaderOff,
         Self::Reader,
         Self::Camera,
         Self::Microphone,
@@ -504,7 +512,36 @@ pub enum GlassMenuEntry {
     Section {
         label: String,
     },
+    /// What the menu is about, over its rows: a picture, a title and a line under it. Only the
+    /// first of a menu that hangs as a balloon.
+    Heading {
+        picture: MenuPicture,
+        title: String,
+        detail: String,
+    },
+    /// The command most looked for, over the rows of a menu that hangs as a balloon: a wide button
+    /// on the accent, with its symbol and its words in the middle.
+    Button {
+        id: u32,
+        label: String,
+        icon: GlassMenuIcon,
+    },
+    /// A submenu of which one is chosen: `value`, which its row says at the end.
+    Choice {
+        label: String,
+        icon: GlassMenuIcon,
+        value: String,
+        items: Vec<GlassMenuEntry>,
+    },
     Separator,
+}
+
+/// A square picture in the colours it is shown in: premultiplied `0xAARRGGBB`, `side` by `side`
+/// pixels of the display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuPicture {
+    pub side: usize,
+    pub argb: std::sync::Arc<[u32]>,
 }
 
 impl GlassMenuEntry {
@@ -516,13 +553,23 @@ impl GlassMenuEntry {
         }
     }
 
+    /// What opens beside the row, when it is one that opens another menu.
+    #[inline]
+    pub fn items(&self) -> Option<&[GlassMenuEntry]> {
+        match self {
+            Self::Submenu { items, .. } | Self::Choice { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
     /// Returns `true` for interactive rows (enabled `Item` or non-empty `Submenu`).
     #[inline]
     pub fn is_interactive(&self) -> bool {
         match self {
             Self::Item { enabled, .. } => *enabled,
-            Self::Submenu { items, .. } => !items.is_empty(),
-            Self::Section { .. } | Self::Separator => false,
+            Self::Button { .. } => true,
+            Self::Submenu { items, .. } | Self::Choice { items, .. } => !items.is_empty(),
+            Self::Section { .. } | Self::Heading { .. } | Self::Separator => false,
         }
     }
 
@@ -532,7 +579,10 @@ impl GlassMenuEntry {
         match self {
             Self::Item { label, .. }
             | Self::Submenu { label, .. }
-            | Self::Section { label } => Some(label.as_str()),
+            | Self::Button { label, .. }
+            | Self::Choice { label, .. }
+            | Self::Section { label }
+            | Self::Heading { title: label, .. } => Some(label.as_str()),
             Self::Separator => None,
         }
     }
@@ -599,6 +649,13 @@ mod tests {
         assert_eq!(over((400, 300)), (400, 300, AnchorPlacement::Over));
         let (x, y, _) = over((1850, 980));
         assert_eq!((x, y), (1920 - margin - 220, 1080 - margin - 260));
+
+        // 8. A balloon hangs from its button, in the middle, over it where there is no room below,
+        // and near a side only its tail still points there
+        let balloon = |at| compute_menu_origin(at, menu, monitor, AnchorPlacement::Balloon, margin, gap);
+        assert_eq!(balloon((500, 100)), (390, 112, AnchorPlacement::Below));
+        assert_eq!(balloon((500, 1000)), (390, 1000 - 260 - 12, AnchorPlacement::Above));
+        assert_eq!(balloon((30, 100)), (margin, 112, AnchorPlacement::Below));
     }
 
     #[test]

@@ -31,7 +31,7 @@ impl Store {
     /// What the last Sonari left in `path`, or in its settings before there was such a file.
     pub(super) fn load(&self, path: PathBuf, prefs: &SonariPreferences) {
         let (now, days) = (now_secs(), prefs.settings.history_kept.days());
-        let read = std::fs::read_to_string(&path).ok().and_then(|raw| LeftWindows::from_json(&raw, now, days));
+        let read = super::read_whole(&path, |raw| LeftWindows::from_json(raw, now, days));
         *self.windows.borrow_mut() = read.unwrap_or_else(|| LeftWindows::from_settings(prefs, now));
         *self.path.borrow_mut() = Some(path);
     }

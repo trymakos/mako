@@ -299,7 +299,7 @@ fn draw(canvas: &mut Canvas<'_>, text: &mut TextEngine, t: &SonariStrings, view:
             Some((_, field)) => {
                 let rect = field_rect(rect, s);
                 let good = field.is_empty() || responsive::side(field.text()).is_some();
-                canvas.fill_rounded_rect(rect, 4.0 * s, if palette.dark { 0xFF_2A2A2A } else { 0xFF_FFFFFF });
+                canvas.fill_rounded_rect(rect, 4.0 * s, if palette.dark { super::night::dusk(super::material::GROUND) } else { 0xFF_FFFFFF });
                 canvas.focus_ring(rect, 4.0 * s, with_alpha(palette.blue, 0.6), s);
                 field.draw(text, &mut canvas, rect, &side_style(palette, if good { ink.text } else { palette.destructive }, s), true, "");
             }
@@ -455,7 +455,7 @@ impl SonariApp {
 
     fn responsive_at(&self, x: f32, y: f32) -> Option<Part> {
         let geom = self.responsive.geom.as_ref().filter(|_| self.surface() == Surface::Web)?;
-        let hidden = self.is_covered(x, y) || self.front_sheet().is_some() || self.find_geom.as_ref().is_some_and(|find| find.contains(x, y));
+        let hidden = self.is_covered(x, y) || self.front_sheet().is_some() || self.find_geom.as_ref().is_some_and(|find| find.contains(x, y)) || self.on_zoom_bar(x, y);
         geom.part_at(x, y, self.scale).filter(|_| !hidden)
     }
 

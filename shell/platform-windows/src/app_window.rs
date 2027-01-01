@@ -633,6 +633,10 @@ pub trait AppWindowHandler {
     fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget;
     fn cursor_shape(&self) -> WinCursor;
     fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent);
+    /// Whether Alt with the up or the down arrow is for it now. Alt with the other two always is.
+    fn takes_alt_up_down(&self) -> bool {
+        false
+    }
     /// Optional hook to dequeue modal operations (context menus, OLE drag-out) outside `DispatchMessageW`.
     fn take_deferred_modal(&mut self, _window: &mut MakoAppWindow) -> Option<ModalTask> {
         None
@@ -649,6 +653,12 @@ pub trait AppWindowHandler {
     ) -> Option<isize> {
         None
     }
+}
+
+/// Whether a window tells its app of `key` held with Alt, where `up_down` is what the app said of
+/// those two arrows.
+fn told_with_alt(key: u16, up_down: bool) -> bool {
+    matches!(key, vk::LEFT | vk::RIGHT) || (up_down && matches!(key, vk::UP | vk::DOWN))
 }
 
 /// Thread-safe handle allowing background worker threads to wake the Win32 `GetMessageW` loop.
@@ -863,6 +873,9 @@ impl MakoAppWindow {
         } else {
             apply_system_rounded_corners(hwnd)
         };
+        if show {
+            crate::win_anim::opening::tell_coming(hwnd);
+        }
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC, 0, None);
         let mut win = Self {
             hwnd,
@@ -922,6 +935,10 @@ impl MakoAppWindow {
     /// cover the screen first, so it opens like a window brought forward from the Dock.
     /// Takes `hwnd`, not `&self`: the window's messages are handled while it waits and shows.
     fn show_opening(hwnd: HWND) {
+        // An older shell has in its copy of the screen the menu it was chosen in, which may still be going.
+        if crate::win_anim::opening::copies_menus() {
+            crate::glass_menu::cut_short();
+        }
         crate::win_anim::opening::request_cover(hwnd);
         // SAFETY: Displays and activates the app window.
         unsafe {
@@ -1106,6 +1123,11 @@ impl MakoAppWindow {
     /// renders (Sonari's pages). `None` while the window has no compositor backdrop.
     pub(crate) fn content_visual(&self) -> Option<windows::UI::Composition::ContainerVisual> {
         self.host_backdrop.as_ref()?.add_top_container().ok()
+    }
+
+    /// A stage over what the window draws and under `pages`, its [`Self::content_visual`].
+    pub(crate) fn stage_layer(&self, pages: &windows::UI::Composition::ContainerVisual) -> Option<crate::comp_backdrop::StageLayer> {
+        self.host_backdrop.as_ref()?.add_stage(pages).ok()
     }
 
     /// A layer above everything the window shows, for popovers over a page. `None` while the
@@ -1328,6 +1350,7 @@ impl MakoAppWindow {
     pub fn request_close(&self) {
         if self.hosted {
             self.leaving.set(true);
+            crate::glass_menu::dismiss_open_menus();
             // SAFETY: Has the loop come round, to see it.
             let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
             return;
@@ -2012,9 +2035,10 @@ unsafe extern "system" fn app_wnd_proc(
             );
             LRESULT(0)
         }
-        // Alt+Left / Alt+Right walk history, as in a browser. Every other system key
-        // (Alt+F4, Alt+Space, menu mnemonics) keeps its default handling.
-        WM_SYSKEYDOWN if matches!((wparam.0 & 0xFFFF) as u16, vk::LEFT | vk::RIGHT) => {
+        // Alt+Left / Alt+Right walk history, as in a browser, and Alt+Up / Alt+Down are for an app
+        // that asks for them. Every other system key (Alt+F4, Alt+Space, menu mnemonics) keeps its
+        // default handling.
+        WM_SYSKEYDOWN if told_with_alt((wparam.0 & 0xFFFF) as u16, ctx.handler.takes_alt_up_down()) => {
             ctx.handler.on_event(
                 ctx.window,
                 AppWindowEvent::KeyDown {
@@ -2134,6 +2158,21 @@ unsafe extern "system" fn app_wnd_proc(
             // pump synchronous messages (`WM_SIZE`, `WM_GETMINMAXINFO`, `WM_PAINT`, `WM_CLOSE`).
             drop(context);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod alt_key_tests {
+    use super::*;
+
+    #[test]
+    fn alt_with_up_or_down_is_told_only_to_an_app_that_asks_for_it() {
+        for asked in [false, true] {
+            assert!(told_with_alt(vk::LEFT, asked) && told_with_alt(vk::RIGHT, asked), "history");
+            assert_eq!((told_with_alt(vk::UP, asked), told_with_alt(vk::DOWN, asked)), (asked, asked));
+            // Alt+F4 and Alt+Space stay Windows'.
+            assert!(!told_with_alt(0x73, asked) && !told_with_alt(0x20, asked));
         }
     }
 }

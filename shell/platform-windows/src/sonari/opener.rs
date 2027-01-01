@@ -92,6 +92,9 @@ pub(super) fn finish(most: Duration) {
     let _ = GOING.1.wait_timeout_while(going, most, |going| *going > 0);
 }
 
+/// Any folder, for the icon of one that is not there yet.
+pub(super) const FOLDER: &str = r"\";
+
 /// The files' and programs' own icons, each read once.
 pub(super) struct FileIcons {
     got: HashMap<String, IconBitmap>,
@@ -133,7 +136,8 @@ impl FileIcons {
         let (tx, wake) = (self.tx.clone(), self.wake);
         aside(move || {
             for path in new {
-                let icon = crate::icons::extract_path_icon_bitmap(Path::new(&path), false, side);
+                let path_of = Path::new(&path);
+                let icon = crate::icons::extract_path_icon_bitmap(path_of, path_of.is_dir(), side);
                 if tx.send((path, icon)).is_err() {
                     break;
                 }

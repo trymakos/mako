@@ -19,6 +19,7 @@ use mako_ui::geom::RectF;
 use shell_core::IconBitmap;
 use shell_core::sonari::library::{Bookmark, Place};
 use shell_core::sonari::links::{Link, file_address, is_shown};
+use shell_core::sonari::torrents::is_torrent_file;
 use shell_core::sonari::{display_address, is_own_page};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
@@ -291,6 +292,7 @@ impl SonariApp {
             && !self.forms.panel_at(x, y)
             && !self.identity.geom.as_ref().is_some_and(|g| g.panel.contains(x, y))
             && !self.find_geom.as_ref().is_some_and(|g| g.contains(x, y))
+            && !self.on_zoom_bar(x, y)
             && self.web.takes_drags_at(x as i32, y as i32)
     }
 
@@ -386,6 +388,7 @@ impl SonariApp {
                 Some(c) => self.shared.order(Order::Fetch { from: c.window, tab: c.tab, window: window.hwnd(), at: usize::MAX, side: Some(side) }),
                 None => {
                     let urls = self.addresses_in(&step.offer);
+                    let urls = self.keep_pages(window, urls);
                     self.open_on_side(urls.into_iter(), side);
                     self.persist(window);
                 }
@@ -397,7 +400,8 @@ impl SonariApp {
             self.land_tab(window, tab, n);
             return;
         }
-        let mut urls = self.addresses_in(&step.offer).into_iter();
+        let urls = self.addresses_in(&step.offer);
+        let mut urls = self.keep_pages(window, urls).into_iter();
         let Some(first) = urls.next() else {
             return;
         };
@@ -526,6 +530,7 @@ impl SonariApp {
     /// to come up there, since the file can also be dragged away.
     pub(super) fn press_download(&mut self, window: &MakoAppWindow, hit: DownloadHit, x: f32, y: f32) {
         self.carry.download = Some(hit);
+        self.list_dirty = true;
         window.capture_pointer();
         if let DownloadHit::Item(id, Part::Body) = hit
             && let Some(cargo) = self.library.downloads.get(id).and_then(finished_file)
@@ -563,7 +568,7 @@ impl SonariApp {
     }
 
     /// What the page at `url` was called when it was last seen.
-    fn title_known(&self, url: &str) -> String {
+    pub(super) fn title_known(&self, url: &str) -> String {
         let library = &self.library;
         let seen = library.history.iter().find(|v| v.url == url).map(|v| &v.title);
         seen.or_else(|| library.reading_list.iter().find(|r| r.url == url).map(|r| &r.title)).cloned().unwrap_or_default()
@@ -662,7 +667,8 @@ fn finished_file(item: &shell_core::sonari::downloads::Download) -> Option<Cargo
 }
 
 fn shown(file: &Path) -> bool {
-    file.file_name().is_some_and(|name| is_shown(&name.to_string_lossy()))
+    let name = file.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    is_shown(&name) || is_torrent_file(&name)
 }
 
 #[cfg(test)]

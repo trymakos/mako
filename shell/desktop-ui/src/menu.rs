@@ -401,8 +401,9 @@ mod tests {
             .iter()
             .map(|entry| match entry {
                 GlassMenuEntry::Item { label, .. } => label.clone(),
-                GlassMenuEntry::Submenu { label, .. } => format!("> {label}"),
-                GlassMenuEntry::Section { label } => format!("# {label}"),
+                GlassMenuEntry::Submenu { label, .. } | GlassMenuEntry::Choice { label, .. } => format!("> {label}"),
+                GlassMenuEntry::Button { label, .. } => label.clone(),
+                GlassMenuEntry::Section { label } | GlassMenuEntry::Heading { title: label, .. } => format!("# {label}"),
                 GlassMenuEntry::Separator => "-".into(),
             })
             .collect()
@@ -523,12 +524,12 @@ mod tests {
             }
             for entry in entries {
                 match entry {
-                    GlassMenuEntry::Item { id, label, .. } => {
+                    GlassMenuEntry::Item { id, label, .. } | GlassMenuEntry::Button { id, label, .. } => {
                         assert!(menu.action(*id).is_some(), "{label} does nothing");
                         assert!(!label.contains('{'), "{label}");
                     }
-                    GlassMenuEntry::Submenu { items, .. } => check(menu, items),
-                    GlassMenuEntry::Section { .. } | GlassMenuEntry::Separator => {}
+                    GlassMenuEntry::Submenu { items, .. } | GlassMenuEntry::Choice { items, .. } => check(menu, items),
+                    GlassMenuEntry::Section { .. } | GlassMenuEntry::Heading { .. } | GlassMenuEntry::Separator => {}
                 }
             }
         }

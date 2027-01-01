@@ -5,15 +5,29 @@
 //! a window of any width.
 
 pub mod change;
+pub mod feed;
+pub mod focus;
+pub mod habits;
+mod kinds;
 pub mod layout;
+pub mod qr;
+pub mod rates;
+pub mod sections;
+pub mod shows;
+pub mod sun;
+pub mod presets;
 pub mod templates;
+pub mod units;
 pub mod weather;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+#[cfg(test)]
 use crate::calendar::date::Date;
+pub use kinds::{ClockFace, Group, Kind, Size, Todo, WidgetKind};
+pub use shows::{Shows, Step};
 
 /// A widget's number, its own among all the pages.
 pub type WidgetId = u64;
@@ -73,12 +87,19 @@ pub enum Material {
     Tinted,
     /// Nothing seen through it.
     Solid,
+    /// No glass: the flat card Safari's sections have, and for one of those the section itself.
+    Flat,
     /// No panel at all: only what is on it.
     Bare,
 }
 
 impl Material {
-    pub const ALL: [Self; 5] = [Self::Glass, Self::Clear, Self::Tinted, Self::Solid, Self::Bare];
+    pub const ALL: [Self; 6] = [Self::Glass, Self::Clear, Self::Tinted, Self::Solid, Self::Flat, Self::Bare];
+
+    /// Whether what is on it lies on a piece of glass.
+    pub const fn is_glass(self) -> bool {
+        !matches!(self, Self::Flat | Self::Bare)
+    }
 }
 
 /// A widget's looks; what is not set follows the page's, then Mako's.
@@ -132,392 +153,6 @@ impl WidgetLook {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClockFace {
-    #[default]
-    Digital,
-    Hands,
-}
-
-/// A line of a to-do list.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Todo {
-    pub text: String,
-    pub done: bool,
-}
-
-/// What a widget is, with its own options.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WidgetKind {
-    Search,
-    Favorites,
-    /// A folder of Favorites, by its number.
-    Folder {
-        folder: u64,
-    },
-    Shortcut {
-        url: String,
-        #[serde(default)]
-        name: String,
-    },
-    Frequent,
-    Closed,
-    Reading,
-    /// The window's open tabs.
-    Tabs,
-    Downloads,
-    /// What Sonari takes of the computer.
-    Monitor,
-    Clock {
-        #[serde(default)]
-        face: ClockFace,
-        #[serde(default)]
-        seconds: bool,
-    },
-    /// The time in cities, by their names in English.
-    World {
-        #[serde(default)]
-        cities: Vec<String>,
-    },
-    Date,
-    Calendar,
-    /// The days to one.
-    Countdown {
-        #[serde(default)]
-        name: String,
-        day: Date,
-    },
-    /// Of `seconds`; running, the moment it ends (in milliseconds since 1970), else what is left.
-    Timer {
-        seconds: u32,
-        #[serde(default)]
-        ends: Option<u64>,
-        #[serde(default)]
-        left: Option<u64>,
-    },
-    /// Running since a moment, with what it had gathered before, both in milliseconds.
-    Stopwatch {
-        #[serde(default)]
-        since: Option<u64>,
-        #[serde(default)]
-        gathered: u64,
-    },
-    Note {
-        #[serde(default)]
-        text: String,
-    },
-    Todos {
-        #[serde(default)]
-        items: Vec<Todo>,
-    },
-    Photo {
-        #[serde(default)]
-        path: String,
-    },
-    /// The pictures of a folder, another each so many seconds.
-    Slides {
-        #[serde(default)]
-        folder: String,
-        every: u32,
-    },
-    /// The computer's processor and memory.
-    Computer,
-    /// What is playing.
-    Media,
-    /// The weather in a city; its place in tenths of a degree.
-    Weather {
-        #[serde(default)]
-        city: String,
-        #[serde(default)]
-        latitude: i32,
-        #[serde(default)]
-        longitude: i32,
-        #[serde(default)]
-        fahrenheit: bool,
-    },
-}
-
-/// The kinds, without their options: what the gallery lists and a size is known for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Kind {
-    Search,
-    Favorites,
-    Folder,
-    Shortcut,
-    Frequent,
-    Closed,
-    Reading,
-    Tabs,
-    Downloads,
-    Monitor,
-    Clock,
-    World,
-    Date,
-    Calendar,
-    Countdown,
-    Timer,
-    Stopwatch,
-    Note,
-    Todos,
-    Photo,
-    Slides,
-    Computer,
-    Media,
-    Weather,
-}
-
-/// The gallery's groups.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Group {
-    Browsing,
-    Time,
-    Writing,
-    Pictures,
-    Computer,
-}
-
-impl Group {
-    pub const ALL: [Self; 5] = [Self::Browsing, Self::Time, Self::Writing, Self::Pictures, Self::Computer];
-}
-
-/// A widget's ready-made sizes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Size {
-    S,
-    M,
-    L,
-    XL,
-}
-
-impl Size {
-    pub const ALL: [Self; 4] = [Self::S, Self::M, Self::L, Self::XL];
-}
-
-/// A square of the ready-made sizes, and so many of them with the gaps between.
-const ONE: i32 = 164;
-const TWO: i32 = ONE * 2 + layout::GAP;
-const THREE: i32 = ONE * 3 + layout::GAP * 2;
-const FOUR: i32 = ONE * 4 + layout::GAP * 3;
-/// As wide as the sections of the page that Sonari lays out by itself.
-const COLUMN: i32 = 796;
-
-impl Kind {
-    pub const ALL: [Self; 24] = [
-        Self::Search,
-        Self::Favorites,
-        Self::Folder,
-        Self::Shortcut,
-        Self::Frequent,
-        Self::Closed,
-        Self::Reading,
-        Self::Tabs,
-        Self::Downloads,
-        Self::Clock,
-        Self::World,
-        Self::Date,
-        Self::Calendar,
-        Self::Countdown,
-        Self::Timer,
-        Self::Stopwatch,
-        Self::Weather,
-        Self::Note,
-        Self::Todos,
-        Self::Photo,
-        Self::Slides,
-        Self::Monitor,
-        Self::Computer,
-        Self::Media,
-    ];
-
-    pub const fn group(self) -> Group {
-        match self {
-            Self::Search
-            | Self::Favorites
-            | Self::Folder
-            | Self::Shortcut
-            | Self::Frequent
-            | Self::Closed
-            | Self::Reading
-            | Self::Tabs
-            | Self::Downloads => Group::Browsing,
-            Self::Clock | Self::World | Self::Date | Self::Calendar | Self::Countdown | Self::Timer | Self::Stopwatch | Self::Weather => Group::Time,
-            Self::Note | Self::Todos => Group::Writing,
-            Self::Photo | Self::Slides => Group::Pictures,
-            Self::Monitor | Self::Computer | Self::Media => Group::Computer,
-        }
-    }
-
-    /// Whether a page has at most one: two would say the same.
-    pub const fn only_once(self) -> bool {
-        matches!(
-            self,
-            Self::Search
-                | Self::Favorites
-                | Self::Frequent
-                | Self::Closed
-                | Self::Reading
-                | Self::Tabs
-                | Self::Downloads
-                | Self::Monitor
-                | Self::Computer
-                | Self::Media
-        )
-    }
-
-    /// Whether it lists as much as there is, and so may be as tall as that.
-    pub const fn grows(self) -> bool {
-        matches!(self, Self::Favorites | Self::Folder | Self::Frequent | Self::Closed | Self::Reading | Self::Tabs | Self::Downloads)
-    }
-
-    /// Whether there is a heading over it, to show or not.
-    pub const fn has_title(self) -> bool {
-        !matches!(self, Self::Search | Self::Shortcut | Self::Clock | Self::Date | Self::Calendar | Self::Photo | Self::Slides)
-    }
-
-    pub const fn size(self, size: Size) -> (i32, i32) {
-        match self {
-            Self::Search => match size {
-                Size::S => (TWO, 46),
-                Size::M => (THREE, 46),
-                Size::L => (600, 46),
-                Size::XL => (COLUMN, 54),
-            },
-            Self::Monitor => match size {
-                Size::S => (TWO, 80),
-                Size::M => (THREE, 80),
-                Size::L => (FOUR, 80),
-                Size::XL => (COLUMN, 80),
-            },
-            Self::Shortcut => match size {
-                Size::S => (98, 98),
-                Size::M => (130, 130),
-                Size::L => (ONE, ONE),
-                Size::XL => (TWO, ONE),
-            },
-            Self::Favorites | Self::Folder | Self::Frequent => match size {
-                Size::S => (TWO, 168),
-                Size::M => (THREE, 168),
-                Size::L => (FOUR, 266),
-                Size::XL => (COLUMN, 266),
-            },
-            _ => match size {
-                Size::S => (ONE, ONE),
-                Size::M => (TWO, ONE),
-                Size::L => (TWO, TWO),
-                Size::XL => (FOUR, TWO),
-            },
-        }
-    }
-
-    /// The least it can be made.
-    pub const fn least(self) -> (i32, i32) {
-        match self {
-            Self::Search => (220, 40),
-            Self::Monitor => (300, 76),
-            Self::Shortcut => (84, 84),
-            Self::Favorites | Self::Frequent | Self::Folder => (128, 128),
-            Self::Closed | Self::Reading | Self::Tabs | Self::Downloads => (160, 100),
-            Self::Calendar => (ONE, ONE),
-            Self::Photo | Self::Slides => (80, 80),
-            _ => (120, 90),
-        }
-    }
-
-    /// The most it can be made.
-    pub const fn most(self) -> (i32, i32) {
-        match self {
-            Self::Search => (1200, 72),
-            Self::Monitor => (1200, 140),
-            Self::Shortcut => (TWO, TWO),
-            _ => (1600, 1200),
-        }
-    }
-
-    /// The size a new one has.
-    pub const fn first_size(self) -> Size {
-        match self {
-            Self::Search | Self::Monitor | Self::Photo | Self::Slides => Size::L,
-            Self::Favorites
-            | Self::Folder
-            | Self::Frequent
-            | Self::Closed
-            | Self::Reading
-            | Self::Tabs
-            | Self::Downloads
-            | Self::World
-            | Self::Todos
-            | Self::Weather
-            | Self::Media
-            | Self::Computer => Size::M,
-            _ => Size::S,
-        }
-    }
-}
-
-impl WidgetKind {
-    pub const fn kind(&self) -> Kind {
-        match self {
-            Self::Search => Kind::Search,
-            Self::Favorites => Kind::Favorites,
-            Self::Folder { .. } => Kind::Folder,
-            Self::Shortcut { .. } => Kind::Shortcut,
-            Self::Frequent => Kind::Frequent,
-            Self::Closed => Kind::Closed,
-            Self::Reading => Kind::Reading,
-            Self::Tabs => Kind::Tabs,
-            Self::Downloads => Kind::Downloads,
-            Self::Monitor => Kind::Monitor,
-            Self::Clock { .. } => Kind::Clock,
-            Self::World { .. } => Kind::World,
-            Self::Date => Kind::Date,
-            Self::Calendar => Kind::Calendar,
-            Self::Countdown { .. } => Kind::Countdown,
-            Self::Timer { .. } => Kind::Timer,
-            Self::Stopwatch { .. } => Kind::Stopwatch,
-            Self::Note { .. } => Kind::Note,
-            Self::Todos { .. } => Kind::Todos,
-            Self::Photo { .. } => Kind::Photo,
-            Self::Slides { .. } => Kind::Slides,
-            Self::Computer => Kind::Computer,
-            Self::Media => Kind::Media,
-            Self::Weather { .. } => Kind::Weather,
-        }
-    }
-
-    /// A new one of `kind`; a countdown is to the next New Year's Day after `today`.
-    pub fn new(kind: Kind, today: Date) -> Self {
-        match kind {
-            Kind::Search => Self::Search,
-            Kind::Favorites => Self::Favorites,
-            Kind::Folder => Self::Folder { folder: 0 },
-            Kind::Shortcut => Self::Shortcut { url: String::new(), name: String::new() },
-            Kind::Frequent => Self::Frequent,
-            Kind::Closed => Self::Closed,
-            Kind::Reading => Self::Reading,
-            Kind::Tabs => Self::Tabs,
-            Kind::Downloads => Self::Downloads,
-            Kind::Monitor => Self::Monitor,
-            Kind::Clock => Self::Clock { face: ClockFace::Digital, seconds: false },
-            Kind::World => Self::World { cities: Vec::new() },
-            Kind::Date => Self::Date,
-            Kind::Calendar => Self::Calendar,
-            Kind::Countdown => Self::Countdown { name: String::new(), day: Date::new(today.year + 1, 1, 1) },
-            Kind::Timer => Self::Timer { seconds: 300, ends: None, left: None },
-            Kind::Stopwatch => Self::Stopwatch { since: None, gathered: 0 },
-            Kind::Note => Self::Note { text: String::new() },
-            Kind::Todos => Self::Todos { items: Vec::new() },
-            Kind::Photo => Self::Photo { path: String::new() },
-            Kind::Slides => Self::Slides { folder: String::new(), every: 60 },
-            Kind::Computer => Self::Computer,
-            Kind::Media => Self::Media,
-            Kind::Weather => Self::Weather { city: String::new(), latitude: 0, longitude: 0, fahrenheit: false },
-        }
-    }
-}
-
 const fn yes() -> bool {
     true
 }
@@ -539,11 +174,14 @@ pub struct Widget {
     /// It is as tall as what it lists, until it is given a height by hand.
     #[serde(default)]
     pub grows: bool,
+    /// What the user chose of what it shows.
+    #[serde(default, deserialize_with = "shows::lenient", skip_serializing_if = "Shows::comes")]
+    pub shows: Shows,
 }
 
 impl Widget {
     pub fn new(id: WidgetId, kind: WidgetKind, place: Place) -> Self {
-        Self { id, kind, place, look: WidgetLook::default(), title: true, locked: false, grows: false }
+        Self { id, kind, place, look: WidgetLook::default(), title: true, locked: false, grows: false, shows: Shows::default() }
     }
 }
 
@@ -722,8 +360,8 @@ impl StartBoard {
     }
 }
 
-/// The Start Page's pages. Without any it is as Sonari lays it out by itself: the sections one
-/// under the other, each as tall as what it lists.
+/// The Start Page's pages. Without any it is as Sonari lays it out by itself, which is Safari's:
+/// [`sections`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct StartPages {
     pub pages: Vec<StartBoard>,
@@ -766,6 +404,27 @@ impl StartPages {
     /// Widget `id`, on whichever page it is.
     pub fn widget_mut(&mut self, id: WidgetId) -> Option<&mut Widget> {
         self.pages.iter_mut().find_map(|p| p.widget_mut(id))
+    }
+
+    /// Whether it is only the page Sonari laid out by itself when it had no other, written down
+    /// though nothing on it was moved: its sections in the middle, one under the other, each with the
+    /// number it came with.
+    pub fn is_sonaris_own(&self) -> bool {
+        const CAME: [(WidgetId, Kind); 7] =
+            [(1, Kind::Search), (2, Kind::Monitor), (3, Kind::Reading), (4, Kind::Favorites), (5, Kind::Frequent), (6, Kind::Reading), (7, Kind::Closed)];
+        let [page] = &self.pages[..] else {
+            return false;
+        };
+        let bare = StartBoard { widgets: Vec::new(), ..page.clone() } == StartBoard::default();
+        let as_it_came = |w: &Widget| {
+            let kind = w.kind.kind();
+            let plain = w.look == WidgetLook::default() && w.title && !w.locked && w.grows == kind.grows();
+            CAME.contains(&(w.id, kind)) && plain && (w.place.x * 2 + w.place.w).abs() <= 1
+        };
+        // The gaps there were between them, near enough: they grow with what they list.
+        let near = page.widgets.first().is_some_and(|w| w.place.y == 56)
+            && page.widgets.windows(2).all(|two| two[0].id < two[1].id && (8..=28).contains(&(two[1].place.y - two[0].place.bottom())));
+        bare && near && page.widgets.iter().all(as_it_came)
     }
 
     /// A number no widget has.
@@ -884,6 +543,64 @@ mod tests {
         let pages = StartPages { pages: vec![board], current: 0 };
         let back: StartPages = serde_json::from_str(&serde_json::to_string(&pages).unwrap()).unwrap();
         assert_eq!(back, pages);
+    }
+
+    #[test]
+    fn a_page_made_before_opens_as_it_was() {
+        // As Sonari 1.0.6 wrote one: sections with no panel, one in glass, one of no kind known here.
+        let old = r##"{"current":0,"pages":[{"name":"Home","look":{"material":"tinted","tint":16729146},"widgets":[
+            {"id":1,"kind":"search","place":{"x":-300,"y":40,"w":600,"h":46}},
+            {"id":2,"kind":"favorites","place":{"x":-364,"y":120,"w":728,"h":200},"look":{"material":"bare"},"grows":true,"title":false},
+            {"id":5,"kind":"closed","place":{"x":-364,"y":360,"w":360,"h":1100},"look":{"depth":180,"corner":12}},
+            {"id":9,"kind":"aquarium","fish":3,"place":{"x":20,"y":360,"w":164,"h":164}}]}]}"##;
+        let mut pages: StartPages = serde_json::from_str(old).unwrap();
+        let read = pages.clone();
+        pages.mend();
+        assert_eq!(pages, read, "nothing of it had to be put right");
+        let page = pages.page().unwrap();
+        let of = |id: u64| page.widget(id).unwrap();
+        assert_eq!((of(1).look.over(page.look).material(), of(5).look.over(page.look).material()), (Material::Tinted, Material::Tinted));
+        assert_eq!((of(2).look.over(page.look).material(), of(2).title, of(2).grows), (Material::Bare, false, true));
+        assert_eq!((of(5).place, of(5).look.depth(), of(5).look.corner()), (Place::new(-364, 360, 360, 1100), 1.8, 12.0));
+        let again = serde_json::to_string(&pages).unwrap();
+        assert!(again.contains("aquarium") && again.contains("\"fish\":3"), "{again}");
+    }
+
+    #[test]
+    fn a_line_goes_to_another_place_and_the_others_make_room() {
+        let mut kind = WidgetKind::World { cities: ["a", "b", "c", "d"].map(String::from).to_vec() };
+        let order = |kind: &WidgetKind| if let WidgetKind::World { cities } = kind { cities.concat() } else { String::new() };
+        assert!(kind.put_line(0, 2));
+        assert_eq!(order(&kind), "bcad");
+        assert!(kind.put_line(3, 0));
+        assert_eq!(order(&kind), "dbca");
+        assert!(!kind.put_line(1, 1) && !kind.put_line(1, 4) && !kind.put_line(9, 0));
+        assert_eq!(order(&kind), "dbca");
+        assert!(!WidgetKind::Search.put_line(0, 1), "one with no lines of its own");
+    }
+
+    #[test]
+    fn the_pages_sonari_1_0_7_wrote_open_whole_and_are_written_the_same() {
+        // By its own code: its 24 widgets, its 5 materials, its ready-made pages.
+        let theirs: Value = serde_json::from_str(include_str!("pages-1.0.7.json")).unwrap();
+        let mut pages: StartPages = serde_json::from_value(theirs.clone()).unwrap();
+        let read = pages.clone();
+        pages.mend();
+        assert_eq!(pages, read, "nothing of them had to be put right");
+        assert!(!pages.is_sonaris_own(), "they are the user's");
+        assert!(pages.pages.iter().all(|p| p.strange.is_empty() && p.unread.is_empty()));
+        let all = || pages.pages.iter().flat_map(|p| &p.widgets);
+        let kinds: std::collections::HashSet<Kind> = all().map(|w| w.kind.kind()).collect();
+        assert_eq!((pages.pages.len(), all().count(), kinds.len()), (8, 68, 24));
+        assert_eq!(serde_json::to_value(&pages).unwrap(), theirs);
+    }
+
+    #[test]
+    fn only_a_panel_of_glass_is_glass() {
+        let glass = Material::ALL.into_iter().filter(|m| m.is_glass()).count();
+        assert_eq!((glass, Material::Flat.is_glass(), Material::Bare.is_glass()), (4, false, false));
+        assert_eq!(serde_json::to_string(&Material::Flat).unwrap(), "\"flat\"");
+        assert!(Material::default().is_glass());
     }
 
     #[test]

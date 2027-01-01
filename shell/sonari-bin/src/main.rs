@@ -13,15 +13,26 @@ fn main() -> anyhow::Result<()> {
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use anyhow::Context;
-    use platform_windows::{enable_per_monitor_v2, run_sonari_app};
+    use platform_windows::{enable_per_monitor_v2, run_sonari_app, torrent_hands};
 
-    enable_per_monitor_v2();
     let urls: Vec<String> = std::env::args().skip(1).collect();
+    // Started by Sonari itself, for the torrents it brings: no window, and nothing of one.
+    if urls.first().is_some_and(|arg| arg == sonari_torrents::FLAG) {
+        let hands = sonari_torrents::Hands { vouch: torrent_hands::vouch, sparse: torrent_hands::make_sparse, room: torrent_hands::room };
+        return sonari_torrents::run(hands).context("bringing torrents");
+    }
+    enable_per_monitor_v2();
     run_sonari_app(urls, env!("CARGO_PKG_VERSION")).context("running Sonari")
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn what_starts_the_torrents_is_what_is_heard() {
+        assert_eq!(platform_windows::torrent_hands::TORRENTS_FLAG, sonari_torrents::FLAG);
+    }
+
     const ICO: &[u8] = include_bytes!("../assets/mako-sonari.ico");
 
     #[test]

@@ -10,12 +10,14 @@ use shell_core::sonari::settings::site_key;
 use shell_core::sonari::translate as tongues;
 use shell_ui::{GlassMenuIcon, WebIcon};
 
+use super::glass_layer::{Hung, Place};
 use super::menus::{Action, Builder};
 use super::translate_card::{self, Card, Part, Pens, Say};
 use super::translate_packs::PackState;
 use super::translate_ui::{Mark, Stage, TranslateAct};
 use super::{Command, Damage, SonariApp, command_for};
 use crate::app_window::{MakoAppWindow, WinModifiers, vk};
+use crate::mac_popover;
 
 /// How many times the card waits to be drawn for the button it hangs from. The field may be saying
 /// something in its place: then it hangs from the field's end.
@@ -64,6 +66,7 @@ impl SonariApp {
     }
 
     pub(super) fn close_translate_card(&mut self) {
+        self.close_words();
         if self.translation.card.take().is_some() {
             self.translation.card_geom = None;
             self.list_dirty = true;
@@ -73,6 +76,9 @@ impl SonariApp {
 
     /// A press while the card is open. True when it was on the card (or closed it).
     pub(super) fn translate_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
+        if self.translation.words.is_some() {
+            return self.words_press(window, x, y);
+        }
         let Some(geom) = &self.translation.card_geom else {
             return false;
         };
@@ -107,6 +113,9 @@ impl SonariApp {
 
     /// The button was let go: what it was pressed on is done, if it is still there.
     pub(super) fn translate_release(&mut self, window: &mut MakoAppWindow, x: f32, y: f32) -> bool {
+        if self.words_release(window, x, y) {
+            return true;
+        }
         let Some(part) = self.translation.card.as_mut().and_then(|card| card.pressed.take()) else {
             return false;
         };
@@ -120,9 +129,11 @@ impl SonariApp {
 
     /// The pointer is not the window's any more: nothing is held.
     pub(super) fn translate_let_go(&mut self) {
-        if let Some(card) = self.translation.card.as_mut() {
-            self.list_dirty |= card.pressed.take().is_some();
-        }
+        let held = [
+            self.translation.card.as_mut().and_then(|card| card.pressed.take()).is_some(),
+            self.translation.words.as_mut().and_then(|card| card.pressed.take()).is_some(),
+        ];
+        self.list_dirty |= held.contains(&true);
     }
 
     /// What of the card is at `(x, y)` and does something now.
@@ -132,6 +143,7 @@ impl SonariApp {
     }
 
     pub(super) fn translate_hover(&mut self, x: f32, y: f32) {
+        self.words_hover(x, y);
         if self.translation.card.is_none() {
             return;
         }
@@ -168,20 +180,23 @@ impl SonariApp {
         let Some(at) = self.translation.card_geom.as_ref().map(|geom| geom.part_in_window(part)) else {
             return;
         };
-        let (t, packs) = (self.strings(), self.web.packs());
         let from = self.translation.met.get(&id).and_then(|met| met.from);
-        let into = self.page_into(id);
-        let (now, all) = if part == Part::From {
+        let act: fn(&'static str) -> TranslateAct = if part == Part::From { TranslateAct::From } else { TranslateAct::Into };
+        self.tongues_below(at, (from, self.page_into(id)), part == Part::From, act);
+    }
+
+    /// The same of anything in `from` that is read in `into`, under `at`: the languages it may be in
+    /// if `of_from`, else those it may be read in. `act` is what choosing one does.
+    pub(super) fn tongues_below(&mut self, at: RectF, (from, into): (Option<&'static str>, &'static str), of_from: bool, act: fn(&'static str) -> TranslateAct) {
+        let (t, packs) = (self.strings(), self.web.packs());
+        let (now, all) = if of_from {
             (from, tongues::sources(into).into_iter().filter(|code| *code != into).collect::<Vec<_>>())
         } else {
             let can = |code: &&'static str| from.is_none_or(|from| tongues::route(from, code).is_some());
             (Some(into), tongues::targets().into_iter().filter(can).collect())
         };
         let ready = |code: &'static str| {
-            let route = match part {
-                Part::From => tongues::route(code, into),
-                _ => tongues::route(from.unwrap_or(tongues::HUB), code),
-            };
+            let route = if of_from { tongues::route(code, into) } else { tongues::route(from.unwrap_or(tongues::HUB), code) };
             route.is_some_and(|route| packs.has(&route))
         };
         let others = tongues::by_name(t.tongues, &all.into_iter().filter(|code| now != Some(*code)).collect::<Vec<_>>());
@@ -189,8 +204,7 @@ impl SonariApp {
         let (common, more): (Vec<_>, Vec<_>) = rest.into_iter().partition(|code| tongues::POPULAR.contains(code));
         let mut b = Builder::default();
         let line = |b: &mut Builder, code: &'static str| {
-            let act = if part == Part::From { TranslateAct::From(code) } else { TranslateAct::Into(code) };
-            b.item_with(&tongues::name_alone(t.tongues, code), GlassMenuIcon::tongue(code), None, Action::Translate(act), now == Some(code), true);
+            b.item_with(&tongues::name_alone(t.tongues, code), GlassMenuIcon::tongue(code), None, Action::Translate(act(code)), now == Some(code), true);
         };
         if let Some(now) = now {
             line(&mut b, now);
@@ -225,6 +239,9 @@ impl SonariApp {
 
     /// A key while the card is open. True when it was its.
     pub(super) fn translate_key(&mut self, window: &mut MakoAppWindow, key: u16, mods: WinModifiers) -> bool {
+        if self.words_key(window, key, mods) {
+            return true;
+        }
         let Some(say) = self.translation.card.as_ref().and_then(|card| self.translate_say(card.tab)) else {
             return false;
         };
@@ -271,6 +288,7 @@ impl SonariApp {
 
     /// What moves in the card goes on by `dt` seconds.
     pub(super) fn step_translate_card(&mut self, dt: f32) {
+        self.step_words(dt);
         if self.translation.card.as_ref().is_some_and(Card::moving) {
             let motion = MotionPreference::from_reduced(self.reduced_motion());
             if let Some(card) = self.translation.card.as_mut() {
@@ -281,6 +299,9 @@ impl SonariApp {
 
     /// Draws the card in the layer over the page. False when it is not open.
     pub(super) fn show_translate_card(&mut self) -> bool {
+        if self.show_words() {
+            return true;
+        }
         let front = self.page_in_front();
         let say = self.translation.card.as_ref().filter(|card| Some(card.tab) == front).and_then(|card| self.translate_say(card.tab));
         let Some(say) = say else {
@@ -306,8 +327,8 @@ impl SonariApp {
         let mut pens = Pens { text: &mut self.scene.text, symbols: &mut self.scene.symbols, palette: &palette, glass: self.appearance.glass };
         translate_card::draw(&mut canvas, &mut pens, t, &say, card, &geom, s);
         if let Some(layer) = self.top_layer.as_mut() {
-            let glass = super::glass::panel_glass(geom.in_window(), geom.layer, super::menu_look::radii(s).0);
-            let _ = layer.show_panel(geom.layer.x as i32, geom.layer.y as i32, w as u32, h as u32, &self.list_pixels, Some(glass));
+            let glass = super::glass::panel_glass(geom.in_window(), geom.layer, mac_popover::RADIUS * s);
+            let _ = layer.show_balloon(Hung::Translate, button, Place::of(geom.layer), &self.list_pixels, glass);
         }
         self.list = None;
         self.popover_panel = Some(geom.layer);

@@ -688,7 +688,7 @@ impl SonariApp {
     /// What tab `id` is called, where only its name is shown.
     pub(super) fn beside_name(&self, id: u64) -> String {
         let t = self.strings();
-        self.tabs.get(id).map(|tab| if is_own_page(&tab.url) && tab.title.is_empty() { t.new_tab.to_string() } else { tab.label(t.new_tab).into_owned() }).unwrap_or_default()
+        self.tabs.get(id).map(|tab| if is_own_page(&tab.url) && tab.title.is_empty() { t.page_start.to_string() } else { tab.label(t.page_start).into_owned() }).unwrap_or_default()
     }
 }
 

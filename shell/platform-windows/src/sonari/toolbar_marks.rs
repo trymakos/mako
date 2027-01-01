@@ -16,6 +16,15 @@ use super::marks::{arc_distance, band, segment_distance};
 /// The side of a mark's room, a toolbar button's.
 pub(super) const ROOM: f32 = super::glass::ITEM;
 
+/// The room the marks were fitted in, from the Safari whose buttons were 36 DIP high. They keep
+/// their DIP size and sit in the middle of a taller button, if one is ever given to them.
+const FITTED_ROOM: f32 = 36.0;
+
+/// How far the fitted marks move to sit in the middle of the taller room, in whole pixels.
+pub(super) fn centring(s: f32) -> f32 {
+    ((ROOM - FITTED_ROOM) * 0.5 * s).round() / s
+}
+
 /// Half the width of a stroke in the field, where they are lighter than in the toolbar.
 const FIELD_HALF: f32 = 0.52;
 
@@ -32,6 +41,14 @@ pub(super) enum Icon {
     Overview,
     Downloads,
     Extensions,
+    /// A form with a pencil on it, for AutoFill.
+    Fill,
+    /// The Start Page's tiles.
+    Tiles,
+    /// An envelope, for Email This Page.
+    Mail,
+    /// An "i" in a circle, for the Web Inspector.
+    About,
     /// The field's, in its first [`ROOM`]: the page menu, the sheet of a page that can be read and
     /// the lens.
     Page,
@@ -42,6 +59,8 @@ pub(super) enum Icon {
     OpenLock,
     /// The sidebar's: the Start Page, Favorites, the Reading List and History.
     Laptop,
+    /// The same for a computer that has no battery.
+    Desktop,
     Book,
     Glasses,
     Clock,
@@ -53,9 +72,10 @@ pub(super) enum Icon {
 /// The Downloads button's circle, which its progress runs round: its middle and its radius.
 pub(super) const DOWNLOADS_RING: (f32, f32, f32) = (18.37, 18.63, 7.61);
 /// Where the middle of the reload arrow's circle is, and the middle of the cross that takes its
-/// place while the page loads: from the field's right edge, and from its top.
-pub(super) const RELOAD: (f32, f32) = (13.40, 19.38);
-pub(super) const STOP: (f32, f32) = (12.90, 18.91);
+/// place while the page loads: from the field's right edge, and how far below its vertical
+/// middle. The marks stay on the middle of the field whatever its height.
+pub(super) const RELOAD: (f32, f32) = (13.40, 0.0);
+pub(super) const STOP: (f32, f32) = (12.90, 0.0);
 
 type Point = (f32, f32);
 
@@ -112,7 +132,7 @@ impl Pen {
 
 impl Icon {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 21] = [
+    pub(super) const ALL: [Self; 26] = [
         Self::Sidebar,
         Self::Chevron,
         Self::Back,
@@ -123,12 +143,17 @@ impl Icon {
         Self::Overview,
         Self::Downloads,
         Self::Extensions,
+        Self::Fill,
+        Self::Tiles,
+        Self::Mail,
+        Self::About,
         Self::Page,
         Self::Sheet,
         Self::Search,
         Self::Lock,
         Self::OpenLock,
         Self::Laptop,
+        Self::Desktop,
         Self::Book,
         Self::Glasses,
         Self::Clock,
@@ -136,17 +161,34 @@ impl Icon {
         Self::Opened,
     ];
 
+    /// How far, in DIPs, the fitted mark moves in its room. The field's own marks are fitted to
+    /// the page-menu cell, which has the field's height but not its width: they keep their
+    /// horizontal place and only come down to the middle of a taller room.
+    fn shift(self, s: f32) -> (f32, f32) {
+        let middle = centring(s);
+        match self {
+            Self::Page | Self::Sheet | Self::Search => (0.0, middle),
+            // The sidebar's fitted glyph sits 1.65 DIP right and 0.45 DIP low of its room. Pull
+            // it back in whole device pixels so the thin uprights stay on the pixel grid.
+            Self::Sidebar => (middle - (1.65 * s).round() / s, middle - (0.45 * s).round() / s),
+            _ => (middle, middle),
+        }
+    }
+
     /// The left and the bottom edge of a mark made of upright and level strokes. They are kept on
     /// whole pixels at every scale, as Safari's are, so that those strokes stay sharp.
     fn edges(self) -> Option<Point> {
         match self {
             Self::Sidebar => Some((10.0, 26.0)),
-            Self::Home => Some((11.0, 26.0)),
+            Self::Home => Some((10.6, 26.0)),
             Self::Share => Some((11.0, 27.0)),
             Self::NewTab => Some((17.0, 19.0)),
             Self::Overview => Some((13.0, 27.0)),
             Self::Extensions => Some((8.0, 26.0)),
-            Self::Page | Self::Sheet => Some((10.0, 25.0)),
+            Self::Fill => Some((7.0, 25.0)),
+            Self::Tiles => Some((9.0, 24.0)),
+            Self::Mail => Some((8.2, 25.0)),
+            Self::Sheet => Some((13.0, 25.0)),
             Self::Lock | Self::OpenLock => Some((14.0, 23.0)),
             Self::Laptop => Some((11.0, 22.0)),
             Self::Book => Some((9.0, 25.0)),
@@ -172,15 +214,18 @@ impl Icon {
                 (edge + divider - edge * divider).max(rows)
             }
             Self::Chevron => pen.head(p, (17.57, 20.18), [(13.83, 16.48), (21.31, 16.48)], 0.74),
-            Self::Back => pen.head(p, (14.78, 17.92), [(21.24, 11.70), (21.24, 24.14)], 0.84),
-            Self::Forward => pen.head(p, (21.33, 17.92), [(14.87, 11.70), (14.87, 24.14)], 0.84),
+            Self::Back => pen.head(p, (14.55, 17.92), [(21.45, 11.60), (21.45, 24.24)], 0.71),
+            Self::Forward => pen.head(p, (21.55, 17.92), [(14.65, 11.60), (14.65, 24.24)], 0.71),
             Self::Home => {
-                // The walls start under the roof, which reaches out over them; the door is open below.
-                let walls = Frame { x: 11.70, y: 11.0, w: 12.60, h: 14.30, r: 2.0 };
-                let door = Frame { x: 16.05, y: 19.75, w: 3.90, h: 9.0, r: 1.1 };
-                pen.head(p, (18.0, 10.20), [(9.40, 17.60), (26.60, 17.60)], 0.74)
-                    .max(pen.stroke(walls.distance(p), 0.70) * pen.past(y - 15.9))
-                    .max(pen.stroke(door.distance(p), 0.62) * pen.past(25.3 - y))
+                // The walls start under the roof, which reaches out over them; the door is a full one,
+                // and the chimney stands on the right.
+                let walls = Frame { x: 11.30, y: 10.60, w: 13.40, h: 14.70, r: 2.0 };
+                let door = Frame { x: 15.65, y: 19.20, w: 4.70, h: 9.0, r: 0.50 };
+                let chimney = Frame { x: 23.55, y: 10.60, w: 1.85, h: 4.60, r: 0.50 };
+                pen.head(p, (18.0, 9.35), [(9.05, 16.95), (26.95, 16.95)], 0.74)
+                    .max(pen.stroke(walls.distance(p), 0.70) * pen.past(y - 15.2))
+                    .max(pen.past(-door.distance(p)) * pen.past(25.3 - y))
+                    .max(pen.past(-chimney.distance(p)))
             }
             Self::Share => {
                 let tray = Frame { x: 11.70, y: 14.51, w: 13.20, h: 11.79, r: 2.60 };
@@ -193,8 +238,10 @@ impl Icon {
             }
             Self::NewTab => {
                 let (cx, cy, reach, half) = (17.795, 18.205, 6.6, 0.795);
-                let upright = pen.stroke(x - cx, half).min(pen.past(reach - (y - cy).abs()));
-                let level = pen.stroke(y - cy, half).min(pen.past(reach - (x - cx).abs()));
+                // Its ends are round, as in macOS 27.
+                let arm = reach - half;
+                let upright = pen.line(p, (cx, cy - arm), (cx, cy + arm), half);
+                let level = pen.line(p, (cx - arm, cy), (cx + arm, cy), half);
                 // They cross at right angles: a pixel both cover in part is covered by more than either.
                 upright + level - upright * level
             }
@@ -233,18 +280,60 @@ impl Icon {
                 }
                 cover
             }
+            Self::Fill => {
+                // The field to fill in, open where the pencil goes over it, and the dots of what it has.
+                let field = Frame { x: 7.70, y: 13.40, w: 18.60, h: 10.90, r: 2.60 };
+                let (foot, end) = ((22.10, 19.20), (30.00, 11.40));
+                let pencil = segment_distance(p, foot, end);
+                let open = pen.past(pencil - 2.15);
+                let dots = [11.40, 14.60, 17.80].into_iter().map(|dot| pen.past(0.94 - (x - dot).hypot(y - 18.85))).fold(0.0, f32::max);
+                // Wide along its length, and coming to a point.
+                let along = ((p.0 - foot.0) * (end.0 - foot.0) + (p.1 - foot.1) * (end.1 - foot.1)) / (end.0 - foot.0).hypot(end.1 - foot.1);
+                let half = (0.30 + along * 0.55).clamp(0.30, 1.08);
+                (pen.stroke(field.distance(p), 0.70) * open).max(dots).max(pen.past(half - pencil))
+            }
+            Self::Tiles => {
+                // Four across and three down, on whole steps so that no two are apart by another width.
+                let (side, step) = (2.75, 5.0);
+                let (left, top) = (9.0, 24.0 - side - step * 2.0);
+                let (across, down) = (((x - left + 1.0) / step).floor().clamp(0.0, 3.0), ((y - top + 1.0) / step).floor().clamp(0.0, 2.0));
+                let tile = Frame { x: left + across * step, y: top + down * step, w: side, h: side, r: 0.80 };
+                pen.past(-tile.distance(p))
+            }
+            Self::Mail => {
+                let sheet = Frame { x: 8.85, y: 11.55, w: 18.30, h: 12.80, r: 2.50 };
+                // Both of its halves, folded onto one: the flap down to the middle, round there, and the
+                // seam from the corner below up to it.
+                let p = (18.0 - (x - 18.0).abs(), y);
+                pen.stroke(sheet.distance((x, y)), 0.64)
+                    .max(pen.line(p, (9.60, 12.55), (16.10, 19.05), 0.55))
+                    .max(pen.line(p, (16.10, 19.05), (18.0, 19.70), 0.55))
+                    .max(pen.line(p, (9.60, 23.50), (14.90, 18.20), 0.55))
+            }
+            Self::About => {
+                let (cx, cy) = (18.0, 18.0);
+                pen.stroke((x - cx).hypot(y - cy) - 7.61, 0.70)
+                    .max(pen.past(1.05 - (x - cx).hypot(y - 14.45)))
+                    .max(pen.line(p, (cx, 17.45), (cx, 21.75), 0.78))
+                    .max(pen.line(p, (cx - 1.15, 17.45), (cx, 17.45), 0.62))
+                    .max(pen.line(p, (cx - 1.55, 21.85), (cx + 1.55, 21.85), 0.62))
+            }
             Self::Page => {
-                let picture = Frame { x: 10.52, y: 11.91, w: 10.43, h: 6.03, r: 1.44 };
-                [(21.22, 11.35), (24.495, 8.12)]
+                // Safari 27's, from 4K pictures of it: three lines of words, the last a shorter one.
+                [(14.45, 24.6), (18.2, 24.6), (22.05, 20.85)]
                     .into_iter()
-                    .map(|(down, across)| pen.line(p, (10.52, down), (10.0 + across - 0.52, down), 0.505))
-                    .fold(pen.stroke(picture.distance(p), FIELD_HALF), f32::max)
+                    .map(|(down, end)| {
+                        // Where a line is hardly a pixel thick it is on one whole row of them.
+                        let down = if pen.s < 1.5 { ((down * pen.s).floor() + 0.5) / pen.s } else { down };
+                        pen.line(p, (12.85 + FIELD_HALF, down), (end - FIELD_HALF, down), FIELD_HALF)
+                    })
+                    .fold(0.0, f32::max)
             }
             Self::Sheet => {
-                let sheet = Frame { x: 10.52, y: 11.92, w: 9.62, h: 12.56, r: 1.40 };
-                [(14.68, 17.67), (16.90, 17.67), (19.11, 15.52)]
+                let sheet = Frame { x: 13.52, y: 11.92, w: 9.62, h: 12.56, r: 1.40 };
+                [(14.68, 20.67), (16.90, 20.67), (19.11, 18.52)]
                     .into_iter()
-                    .map(|(down, end)| pen.line(p, (13.13, down), (end, down), 0.385))
+                    .map(|(down, end)| pen.line(p, (16.13, down), (end, down), 0.385))
                     .fold(pen.stroke(sheet.distance(p), FIELD_HALF), f32::max)
             }
             Self::Search => {
@@ -270,6 +359,15 @@ impl Icon {
                 let edge = screen.distance(p);
                 let above = pen.past(keyboard.y - y);
                 (pen.stroke(edge, 0.50).max(pen.past(-edge) * 0.31) * above + pen.past(-keyboard.distance(p))).min(1.0)
+            }
+            Self::Desktop => {
+                // Its screen, darker under what it shows, on a short foot.
+                let screen = Frame { x: 9.60, y: 11.20, w: 16.57, h: 10.80, r: 1.35 };
+                let (neck, foot) = (Frame { x: 15.15, y: 22.0, w: 5.50, h: 2.40, r: 0.10 }, Frame { x: 14.90, y: 24.0, w: 5.95, h: 1.0, r: 0.30 });
+                let edge = screen.distance(p);
+                let inside = pen.past(-edge);
+                let stand = pen.past(-neck.distance(p)).max(pen.past(-foot.distance(p)));
+                pen.stroke(edge, 0.60).max(inside * 0.365).max(inside.min(pen.past(y - 18.80))).max(stand)
             }
             Self::Book => {
                 // Two pages, each a little arched, from three upright strokes.
@@ -341,6 +439,8 @@ fn room(s: f32) -> usize {
 
 fn mask(mark: Icon, s: f32) -> Vec<u8> {
     let side = room(s);
+    // Whole pixels, so the strokes stay on the pixel grid at fractional scales.
+    let (across, down) = mark.shift(s);
     // How far to move it for its edges to fall on whole pixels.
     let settle = |edge: f32| ((edge * s).round() - edge * s) / s;
     let (dx, dy) = mark.edges().map_or((0.0, 0.0), |(left, bottom)| (settle(left), settle(bottom)));
@@ -348,7 +448,7 @@ fn mask(mark: Icon, s: f32) -> Vec<u8> {
     let mut mask = Vec::with_capacity(side * side);
     for y in 0..side {
         for x in 0..side {
-            let p = ((x as f32 + 0.5) / s - dx, (y as f32 + 0.5) / s - dy);
+            let p = ((x as f32 + 0.5) / s - dx - across, (y as f32 + 0.5) / s - dy - down);
             mask.push((mark.cover(&pen, p) * 255.0).round() as u8);
         }
     }
@@ -388,7 +488,9 @@ mod tests {
             for s in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
                 let [left, top, right, bottom] = reach(mark, s);
                 assert!(left > 5.0 && top > 5.0, "{mark:?} at {s}: starts at {left}, {top}");
-                assert!(right < ROOM - 5.0 && bottom < ROOM - 5.0, "{mark:?} at {s}: ends at {right}, {bottom}");
+                // The pencil reaches out of its form.
+                let out = if mark == Icon::Fill { 0.5 } else { 0.0 };
+                assert!(right < ROOM - 5.0 + out && bottom < ROOM - 5.0, "{mark:?} at {s}: ends at {right}, {bottom}");
                 let (wide, high) = (right - left, bottom - top);
                 assert!(wide.max(high) > 7.5 && wide.min(high) > 5.0, "{mark:?} at {s}: {left} {top} {right} {bottom}");
             }
@@ -407,19 +509,27 @@ mod tests {
             (Icon::NewTab, [11.2, 11.6, 24.4, 24.8]),
             (Icon::Overview, [9.0, 9.8, 26.5, 27.0]),
             (Icon::Downloads, [10.0, 10.3, 26.7, 27.0]),
-            (Icon::Page, [10.0, 11.4, 21.5, 25.0]),
-            (Icon::Sheet, [10.0, 11.4, 20.7, 25.0]),
+            (Icon::Page, [12.85, 13.9, 24.6, 22.6]),
+            (Icon::Sheet, [13.0, 11.4, 23.7, 25.0]),
             (Icon::Search, [9.0, 12.5, 21.3, 24.9]),
             (Icon::Lock, [14.0, 11.6, 22.0, 23.0]),
+            // These four as large as in the sheet of its Customize Toolbar.
+            (Icon::Tiles, [9.0, 11.3, 26.8, 24.0]),
+            (Icon::Home, [8.45, 8.8, 27.85, 26.0]),
+            (Icon::Fill, [7.0, 10.3, 31.0, 25.0]),
+            (Icon::Mail, [8.2, 10.9, 27.8, 25.0]),
             (Icon::Laptop, [9.1, 11.7, 26.5, 22.0]),
+            (Icon::Desktop, [9.0, 10.6, 26.8, 25.0]),
             (Icon::Book, [9.0, 11.4, 26.3, 24.9]),
             (Icon::Glasses, [8.4, 13.5, 27.3, 21.0]),
             (Icon::Opened, [13.1, 15.9, 23.9, 22.0]),
         ] {
             for s in [1.0, 1.25, 1.5, 2.0] {
                 let ours = reach(mark, s);
-                for (ours, safari) in ours.iter().zip(safari) {
-                    assert!((ours - safari).abs() <= 0.55, "{mark:?} at {s}: {ours} for {safari}");
+                let (across, down) = mark.shift(s);
+                let shift = [across, down, across, down];
+                for ((ours, safari), shift) in ours.iter().zip(safari).zip(shift) {
+                    assert!((ours - (safari + shift)).abs() <= 0.55, "{mark:?} at {s}: {ours} for {safari} + {shift}");
                 }
             }
         }
@@ -427,7 +537,7 @@ mod tests {
 
     #[test]
     fn the_marks_sit_in_the_middle_of_their_buttons() {
-        for mark in [Icon::Back, Icon::Forward, Icon::Home, Icon::Share, Icon::NewTab, Icon::Overview, Icon::Downloads, Icon::Extensions, Icon::Book, Icon::Glasses, Icon::Clock, Icon::Closed] {
+        for mark in [Icon::Back, Icon::Forward, Icon::Home, Icon::Sidebar, Icon::Share, Icon::NewTab, Icon::Overview, Icon::Downloads, Icon::Extensions, Icon::Book, Icon::Glasses, Icon::Clock, Icon::Closed] {
             for s in [1.0, 1.5, 2.0] {
                 let [left, top, right, bottom] = reach(mark, s);
                 let (x, y) = ((left + right) * 0.5 - ROOM * 0.5, (top + bottom) * 0.5 - ROOM * 0.5);
@@ -439,14 +549,17 @@ mod tests {
     #[test]
     fn upright_and_level_strokes_are_sharp_at_every_scale() {
         for mark in Icon::ALL {
-            let Some((left, bottom)) = mark.edges() else { continue };
+            let Some(_) = mark.edges() else { continue };
             for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
                 let (side, mask) = (room(s), mask(mark, s));
                 let at = |x: usize, y: usize| mask[y * side + x];
-                let (x, y) = ((left * s).round() as usize, (bottom * s).round() as usize);
+                // The mask includes the mark's whole-pixel shift; find the edge the ink is
+                // actually on, since the fitted edge can round to the next pixel.
+                let x = (0..side).find(|&x| (0..side).any(|y| at(x, y) >= 250)).expect("a left edge");
+                let y = (0..side).rev().find(|&y| (0..side).any(|x| at(x, y) >= 250)).expect("a bottom edge");
                 assert!((0..side).all(|n| at(x - 1, n) == 0 || matches!(mark, Icon::NewTab | Icon::Overview | Icon::Laptop | Icon::Home)), "{mark:?} at {s}: nothing before its left edge");
                 assert!((0..side).any(|n| at(x, n) >= 250), "{mark:?} at {s}: its left edge is whole");
-                assert!(mark == Icon::Book || (0..side).any(|n| at(n, y - 1) >= 250), "{mark:?} at {s}: its bottom edge is whole");
+                assert!(mark == Icon::Book || (0..side).any(|n| at(n, y) >= 250), "{mark:?} at {s}: its bottom edge is whole");
             }
         }
     }

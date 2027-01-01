@@ -304,13 +304,13 @@ impl SonariApp {
         self.save_library();
     }
 
-    /// Whether `url` is opened in another window: the settings in theirs, and all else, asked for in
-    /// theirs, in one that browses.
+    /// Whether `url` is opened elsewhere: the settings in their window, all else, asked for in theirs,
+    /// in one that browses, and a torrent, which no tab shows, on its sheet.
     pub(super) fn opens_elsewhere(&mut self, window: &MakoAppWindow, url: &str) -> bool {
         match settings_asked(url) {
             Some(place) => self.open_settings_at(window, place),
             None if self.is_settings() => self.send(Errand::Page(url.to_string())),
-            None => return false,
+            None => return self.takes_torrent(url),
         }
         true
     }

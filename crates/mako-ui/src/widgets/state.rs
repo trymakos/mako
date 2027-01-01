@@ -23,6 +23,7 @@ pub enum Key {
     PageDown,
     Backspace,
     Delete,
+    Insert,
     Enter,
     Space,
     Escape,
@@ -31,6 +32,8 @@ pub enum Key {
     C,
     V,
     X,
+    Y,
+    Z,
     Other,
 }
 

@@ -53,6 +53,12 @@ impl Store {
         self.dir.as_ref().is_some_and(|dir| Self::path(dir, site).is_file())
     }
 
+    /// Whether `site` has one kept since less than `days` ago.
+    pub(super) fn kept_for(&self, site: &str, days: u64) -> bool {
+        let made = self.dir.as_ref().and_then(|dir| std::fs::metadata(Self::path(dir, site)).ok()?.modified().ok());
+        made.is_some_and(|made| made.elapsed().is_ok_and(|age| age.as_secs() < days * 86_400))
+    }
+
     /// Sites that had none are looked for again: another window, or an import, may have kept theirs.
     pub(super) fn look_again(&mut self) {
         self.missing.clear();
@@ -114,6 +120,8 @@ mod tests {
         assert_eq!(store.load("www.example.com"), Some(icon));
         assert_eq!(store.load("nowhere.example"), None);
         assert!(store.has("www.example.com") && !store.has("nowhere.example"));
+        assert!(store.kept_for("www.example.com", 1) && !store.kept_for("nowhere.example", 1));
+        assert!(!store.kept_for("www.example.com", 0), "old by now");
         // Another window keeps one for a site this one had looked for.
         Store::new(Some(dir.clone())).save("nowhere.example", &IconBitmap::new(1, 1, vec![0xFF_010203]));
         assert_eq!(store.load("nowhere.example"), None, "not read from disk at each letter typed");

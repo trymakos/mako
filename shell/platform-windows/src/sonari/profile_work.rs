@@ -14,7 +14,10 @@ use super::prefs_lists::profile_name;
 use super::together::{Kin, Order};
 use super::{Damage, SonariApp, data_dir, extensions, file_stamp, write_atomically};
 use crate::app_window::MakoAppWindow;
-use shell_ui::WebIcon;
+use shell_ui::GlassMenuIcon;
+
+/// From how many profiles on their windows go in a submenu.
+const FEW_PROFILES: usize = 4;
 
 /// The files a profile has of its own.
 pub(super) const LIBRARY: &str = "sonari-library.json";
@@ -250,24 +253,32 @@ impl SonariApp {
         named.map(|profile| shell_core::i18n::fill(self.strings().of_profile, &[&profile_name(profile, self.strings())])).unwrap_or_default()
     }
 
-    /// A menu's rows that open a window of each profile, when there are several.
+    /// A menu's rows that open a window of each profile, when there are several: from four on, in a
+    /// submenu.
     pub(super) fn profile_rows(&self, b: &mut Builder) {
         let all = &self.prefs.settings.profiles;
         if !all.several() {
             return;
         }
         let t = self.strings();
-        for profile in all.all() {
-            let label = shell_core::i18n::fill(t.menu_profile_window, &[&profile_name(profile, t)]);
-            b.item(&label, super::profile_face::icon(profile), None, Action::ProfileWindow(profile.id.clone()));
+        let rows = |b: &mut Builder| {
+            for profile in all.all() {
+                let label = shell_core::i18n::fill(t.menu_profile_window, &[&profile_name(profile, t)]);
+                b.item(&label, GlassMenuIcon::None, None, Action::ProfileWindow(profile.id.clone()));
+            }
+        };
+        if all.all().count() < FEW_PROFILES {
+            rows(b);
+        } else {
+            b.submenu(t.pane_profiles, GlassMenuIcon::None, rows);
         }
     }
 
     /// The end of the menu of the toolbar's capsule.
     pub(super) fn profile_foot(&self, b: &mut Builder) {
         if self.profile_shown_on_bar().is_some() {
+            self.profile_turns(b.separator());
             self.profile_rows(b.separator());
-            b.separator().item(self.strings().menu_profiles_manage, WebIcon::Gear, None, Action::ManageProfiles);
         }
     }
 
@@ -308,6 +319,7 @@ mod tests {
         assert_eq!(owner_of("sonari-library.json"), None);
         assert_eq!(owner_of("sonari-library-p2.json"), Some("p2"));
         assert_eq!(owner_of("sonari-library-p12.unreadable-2000.json"), Some("p12"));
+        assert_eq!(owner_of("sonari-library-p12.spare.json"), Some("p12"));
         assert_eq!(owner_of("sonari-library-pictures.json"), None);
         assert_eq!(owner_of("sonari.json"), None);
     }

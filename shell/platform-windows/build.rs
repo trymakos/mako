@@ -10,6 +10,12 @@ type Entry = (&'static str, &'static str);
 /// Each source: the name it is compiled under at run time, its file, and its programs.
 const SHADERS: &[(&str, &str, &[Entry])] = &[
     ("menu_glass.hlsl", "src/menu_glass.hlsl", &[("menu_pixel", "ps_4_0")]),
+    ("mac_menu.hlsl", "src/mac_menu.hlsl", &[("mac_menu_pixel", "ps_4_0")]),
+    (
+        "mac_pyramid.hlsl",
+        "src/mac_pyramid.hlsl",
+        &[("pyramid_first", "ps_4_0"), ("pyramid_halve", "ps_4_0")],
+    ),
     (
         "dock_glass.hlsl",
         "src/dock_glass.hlsl",

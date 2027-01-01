@@ -132,11 +132,18 @@ impl<'a> Canvas<'a> {
         if area.is_empty() {
             return;
         }
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let span = continuous_corner_span(half, radius.clamp(0.0, half.x.min(half.y)));
         for y in area.y0..area.y1 {
-            for x in area.x0..area.x1 {
+            let row = y as usize * self.width;
+            // All of it but its very edge is cleared whole.
+            let down = (y as f32 + 0.5 - rect.center_y()).abs();
+            let (from, to) = deep_inside(rect.center_x(), half, span, down, 0.5, (area.x0, area.x1));
+            self.pixels[row + from as usize..row + to as usize].fill(0);
+            for x in (area.x0..from).chain(to..area.x1) {
                 let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
                 let kept = ((d + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
-                let px = &mut self.pixels[y as usize * self.width + x as usize];
+                let px = &mut self.pixels[row + x as usize];
                 let pair = |two: u32| (((two & 0x00FF_00FF) * kept) >> 8) & 0x00FF_00FF;
                 *px = pair(*px) | (pair(*px >> 8) << 8);
             }
@@ -860,6 +867,30 @@ mod tests {
             };
             if cover > 1e-3 {
                 *px = blend_premul_over(*px, pack_premul_argb(ink, a * cover));
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_rectangle_is_cleared_as_if_every_pixel_was_worked_out() {
+        let (w, h) = (96usize, 72usize);
+        for (rw, rh) in [(80.0, 60.0), (47.0, 47.0), (61.5, 24.0), (30.0, 58.5), (9.0, 7.0), (120.0, 90.0)] {
+            for radius in [0.0, 1.0, 6.5, 12.0, 20.0, 60.0] {
+                for (x, y) in [(6.0, 5.0), (6.4, 5.7), (-8.5, -3.0)] {
+                    let rect = RectF::new(x, y, rw, rh);
+                    let mut cleared = vec![0xC8_50A0C8u32; w * h];
+                    let mut plain = cleared.clone();
+                    Canvas::new(&mut cleared, w, h).clear_rounded_rect(rect, radius);
+                    let area = ClipRect::from_rect_f(rect).intersect(ClipRect::from_size(w, h));
+                    for (px, py) in (area.y0..area.y1).flat_map(|py| (area.x0..area.x1).map(move |px| (px, py))) {
+                        let (d, _, _) = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, rect, radius);
+                        let kept = ((d + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
+                        let pixel = &mut plain[py as usize * w + px as usize];
+                        *pixel = pixel.to_be_bytes().iter().fold(0, |all, &part| all << 8 | (u32::from(part) * kept) >> 8);
+                    }
+                    let other = cleared.iter().zip(&plain).position(|(a, b)| a != b);
+                    assert_eq!(other.map(|n| (n % w, n / w)), None, "{rect:?} {radius}");
+                }
             }
         }
     }

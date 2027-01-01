@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
 use mako_ui::tokens::ThemeTokens as Palette;
+use mako_ui::widgets::slider::SliderMotion;
 use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::sonari_strings_in;
 use shell_core::sonari::autofill::Entry as Typed;
@@ -17,6 +18,7 @@ use shell_core::{IconBitmap, Language, SonariStrings};
 use shell_ports::FontSourcePort;
 
 use super::prefs::{ExtensionRow, Key, OfferRow, Pane, PrefHit};
+use super::glass_slider::At;
 use super::prefs_form::{self, PrefsGeom, PrefsView, Shape, WIDTH};
 use super::prefs_list::{ListHit, ListState, Show};
 use super::prefs_lists::tests::Sample;
@@ -51,6 +53,7 @@ pub(super) fn at_rest<'a>(
         hovered: None,
         pressed: None,
         focus: None,
+        slider_motion: None,
         veil: 0.0,
         field: None,
         homepage: "https://noticias.example",
@@ -120,11 +123,24 @@ pub(super) struct Shot<'a> {
     pub hovered: Option<PrefHit>,
     pub pressed: Option<PrefHit>,
     pub focus: Option<PrefHit>,
+    pub slider_motion: Option<SliderMotion<At>>,
 }
 
 impl<'a> Shot<'a> {
     pub(super) fn of(sample: &'a Sample, place: Place) -> Self {
-        Self { sample, place, query: "", state: ListState::default(), scroll: 0.0, undo: false, said: None, hovered: None, pressed: None, focus: None }
+        Self {
+            sample,
+            place,
+            query: "",
+            state: ListState::default(),
+            scroll: 0.0,
+            undo: false,
+            said: None,
+            hovered: None,
+            pressed: None,
+            focus: None,
+            slider_motion: None,
+        }
     }
 
     /// The page as arranged, and where everything of it is on `area` at `s`.
@@ -156,10 +172,18 @@ impl<'a> Shot<'a> {
         let area = RectF::new(0.0, 0.0, w as f32, h as f32);
         let (page, geom) = self.placed(scene, t, area, s);
         let (icons, search) = (super::app_prefs::sample_icons(), TextField::new(self.query, 200));
-        let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+        let palette = super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
         let mut px = vec![palette.background | 0xFF00_0000; w * h];
         let rest = at_rest(self.place.pane(), &page, &geom, &self.state, &search, &icons, t);
-        let view = PrefsView { said: self.said, hovered: self.hovered, pressed: self.pressed, focus: self.focus, search_focused: !self.query.is_empty(), ..rest };
+        let view = PrefsView {
+            said: self.said,
+            hovered: self.hovered,
+            pressed: self.pressed,
+            focus: self.focus,
+            slider_motion: self.slider_motion,
+            search_focused: !self.query.is_empty(),
+            ..rest
+        };
         scene.draw_prefs(&mut Canvas::new(&mut px, w, h), area, &view, &palette, s);
         (page, px)
     }
@@ -169,7 +193,7 @@ impl<'a> Shot<'a> {
 pub(super) fn places() -> Vec<Place> {
     let mut all = vec![Place::Sites, Place::Site("loja.example".into()), Place::Site("novo.example".into()), Place::Offers, Place::Extension("ext0".into())];
     all.extend(["a1", "a2"].map(|id| Place::App(id.into())));
-    all.extend([Place::Engines, Place::Quick, Place::Data, Place::Translation, Place::Keys, Place::Profile(String::new()), Place::Profile("p2".into())]);
+    all.extend([Place::Engines, Place::Quick, Place::Data, Place::Translation, Place::Toolbar, Place::Keys, Place::Profile(String::new()), Place::Profile("p2".into())]);
     all.extend(["", "p1"].map(|id| Place::ProfileExtensions(id.into())));
     all.extend(Kept::ALL.map(Place::Kept));
     all.extend(Pane::ALL.map(Place::Pane));
@@ -210,6 +234,45 @@ fn the_page_of_a_password_is_seen_whole() {
     let (_, geom) = shot.placed(&mut scene, t, RectF::new(0.0, 0.0, w as f32, h as f32), 1.0);
     let lowest = geom.cards.iter().map(|card| card.bottom()).fold(0.0f32, f32::max);
     assert!(lowest <= h as f32, "{lowest} in {h}");
+}
+
+#[test]
+fn the_glass_sliders_take_their_whole_row_and_leave_the_knob_to_draw_the_ring() {
+    let t = sonari_strings_in(Language::PtBr);
+    let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+    let sample = Sample::default();
+    let shot = Shot::of(&sample, Place::Pane(Pane::Appearance));
+    let (w, h) = shot.window(&mut scene, t, 1.0);
+    let area = RectF::new(0.0, 0.0, w as f32, h as f32);
+    let (page, geom) = shot.placed(&mut scene, t, area, 1.0);
+    for key in [Key::GlassOpacity, Key::GlassBorder] {
+        let row = geom.rows.iter().find(|row| row.key == key).unwrap_or_else(|| panic!("{key:?}"));
+        let control = &page.groups.iter().flat_map(|group| &group.rows).find(|row| row.key == key).unwrap().control;
+        assert!(matches!(control, super::prefs::Control::Slider { .. }), "{control:?}");
+        for (x, y) in [
+            (row.rect.x + 1.0, row.rect.y + 1.0),
+            (row.rect.center_x(), row.rect.bottom() - 1.0),
+            (row.control.center_x(), row.control.center_y()),
+        ] {
+            assert_eq!(geom.hit_on(&page, false, x, y), Some(PrefHit::Control(key)), "{key:?} at ({x}, {y})");
+        }
+        assert_eq!(geom.ring(&page, PrefHit::Control(key), 1.0), None, "the knob has the ring");
+    }
+}
+
+#[test]
+fn a_search_for_the_glass_puts_its_slider_on_a_card() {
+    let t = sonari_strings_in(Language::PtBr);
+    let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+    let sample = Sample::default();
+    let shot = Shot { query: "vidro", ..Shot::of(&sample, Place::default()) };
+    let (w, h) = shot.window(&mut scene, t, 1.0);
+    let (page, geom) = shot.placed(&mut scene, t, RectF::new(0.0, 0.0, w as f32, h as f32), 1.0);
+    let row = geom.rows.iter().find(|row| row.key == Key::GlassOpacity).expect("the glass slider in the results");
+    assert!(matches!(page.groups.iter().flat_map(|group| &group.rows).find(|row| row.key == Key::GlassOpacity).unwrap().control, super::prefs::Control::Slider { .. }));
+    assert_eq!(geom.hit_on(&page, false, row.rect.center_x(), row.rect.center_y()), Some(PrefHit::Control(Key::GlassOpacity)));
+    let (_, px) = shot.draw(&mut scene, t, (w, h), 1.0, true);
+    assert!(px.iter().any(|&p| p != px[0]), "the card is drawn");
 }
 
 #[test]
@@ -308,6 +371,7 @@ fn sonari_prefs_snapshot() {
         ("translation", Shot::of(&full, Place::Translation)),
         ("translation-none", Shot::of(&none, Place::Translation)),
         ("keys", Shot::of(&full, Place::Keys)),
+        ("toolbar", Shot::of(&full, Place::Toolbar)),
         ("sites-translation", Shot::of(&full, Place::Topic(Topic::Translation))),
         ("passwords", Shot::of(&many, Place::Kept(Kept::Passwords))),
         ("passwords-none", Shot::of(&none, Place::Kept(Kept::Passwords))),
@@ -328,6 +392,16 @@ fn sonari_prefs_snapshot() {
         ("profile-many", Shot { scroll: 60.0, ..Shot::of(&many, Place::ProfileExtensions("p1".into())) }),
         ("profile-none", Shot::of(&alone, Place::ProfileExtensions("p1".into()))),
         ("links", Shot::of(&full, Place::Topic(Topic::Profile))),
+        ("appearance-slider-hover", Shot { hovered: Some(PrefHit::Control(Key::GlassOpacity)), ..Shot::of(&full, Place::Pane(Pane::Appearance)) }),
+        ("appearance-slider-focus", Shot { focus: Some(PrefHit::Control(Key::GlassBorder)), ..Shot::of(&full, Place::Pane(Pane::Appearance)) }),
+        (
+            "appearance-slider-drag",
+            Shot {
+                hovered: Some(PrefHit::Control(Key::GlassOpacity)),
+                slider_motion: Some(SliderMotion { id: At::Opacity, morph: 1.0, stretch: 0.22 }),
+                ..Shot::of(&full, Place::Pane(Pane::Appearance))
+            },
+        ),
         ("found", Shot { query: "loja", ..Shot::of(&many, Place::default()) }),
     ];
     let pt = sonari_strings_in(Language::PtBr);
@@ -398,7 +472,7 @@ fn sonari_new_profile_snapshot() {
         }
         let words = words(t, &sheet.ask);
         let geom = geometry(&mut scene.text, &words, &new, t, (w as f32, h as f32), s);
-        let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+        let palette = super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
         let mut canvas = Canvas::new(&mut px, w, h);
         canvas.fill_rect(RectF::new(0.0, 0.0, w as f32, h as f32), super::dialog::veil(&sheet));
         let radius = super::dialog::panel_radius(&sheet, s);
@@ -421,7 +495,7 @@ fn sonari_new_profile_snapshot() {
         let (_, geom) = shot.placed(&mut scene, t, area, s);
         let (_, mut px) = shot.draw(&mut scene, t, (w, h), s, dark);
         let (from, chosen) = if of == Of::Symbols { (geom.more_marks(Key::ProfileSymbol, s).unwrap(), 0) } else { (geom.control(Key::ProfileTint).unwrap(), 4) };
-        let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+        let palette = super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
         draw_over(&mut scene, &mut Canvas::new(&mut px, w, h), (w as f32, h as f32), of, from, chosen, &palette, s);
         let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
         std::fs::write(dir.join(format!("picks-{name}.png")), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();

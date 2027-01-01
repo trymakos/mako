@@ -139,7 +139,7 @@ impl SonariApp {
         self.reader.met.get(&id).is_some_and(|m| m.can)
     }
 
-    fn reading_now(&self) -> Option<u64> {
+    pub(super) fn reading_now(&self) -> Option<u64> {
         self.page_in_front().filter(|&id| self.reader.is_open(id))
     }
 
@@ -297,6 +297,7 @@ impl SonariApp {
             None => set.zoom = 100,
         }
         self.read_with(window, set);
+        self.tell_zoom(window);
         true
     }
 
@@ -338,13 +339,15 @@ impl SonariApp {
     pub(super) fn zoom_to(&mut self, window: &mut MakoAppWindow, percent: u16) {
         if self.reading_now().is_some() {
             let set = ReaderSettings { zoom: percent, ..self.settings().reader };
-            return self.read_with(window, set);
+            self.read_with(window, set);
+            return self.tell_zoom(window);
         }
         if let Some((id, url)) = self.page_in_front().and_then(|id| Some((id, self.tabs.get(id)?.url.clone()))) {
             let zoom = f64::from(percent) / 100.0;
             self.store_zoom(&url, zoom);
             self.web.set_zoom(id, zoom);
             self.persist(window);
+            self.tell_zoom(window);
         }
     }
 
@@ -398,11 +401,11 @@ impl SonariApp {
         if let Some(menu) = self.app_menu(&now, film) {
             return match self.web_app.as_mut().and_then(|here| here.menu_at.take()) {
                 Some(at) => self.pending_menu = Some(menu.pending(at, shell_ui::AnchorPlacement::Cursor)),
-                None => self.menu_below(self.layout.page_menu, menu),
+                None => self.balloon_from(self.layout.page_menu, menu),
             };
         }
         let button = if now.page == Page::Open { segment(self.layout.address) } else { self.layout.page_menu };
-        self.menu_below(button, menus::page_menu(self.strings(), &now, film, &self.apps_here()));
+        self.balloon_from(button, menus::page_menu(self.strings(), &now, film, &self.apps_here()));
     }
 
     fn page_now(&self) -> PageNow {

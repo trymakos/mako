@@ -13,13 +13,15 @@ use mako_ui::text::FontFace;
 use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use mako_ui::widgets::card::draw_card;
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
+use mako_ui::widgets::slider::SliderMotion;
 use mako_ui::widgets::text_field::{SearchFieldLook, TextField, TextInputLook, draw_search_field, draw_text_input};
-use shell_core::SonariStrings;
+use shell_core::{GlassProfile, SonariStrings};
 use shell_core::sonari::profiles::{Symbol, Tint};
 use shell_core::sonari::site_list::Topic;
 use shell_ui::WebIcon;
 
 use super::prefs::{AppKey, Control, Key, Pane, PrefHit, Row, control_text, index_of};
+use super::glass_slider;
 use super::prefs_list::{List, ListGeom, ListHit, ListState, ListView, Mark, button_ink};
 use super::prefs_lists::{Page, Side, SideMark, Style};
 use super::prefs_place::{GLYPH_ROOM, is_of_profiles, open_caption, side_measures};
@@ -195,6 +197,12 @@ impl PrefsGeom {
             if at.open.is_some_and(|open| open.contains(x, y)) {
                 return Some(PrefHit::Page(n));
             }
+            if matches!(row.control, Control::Slider { .. }) {
+                if at.rect.contains(x, y) && !row.off && row.key != Key::Info {
+                    return Some(PrefHit::Control(row.key));
+                }
+                continue;
+            }
             if let Some(cell) = cells(&row.control, at.control, s).iter().position(|cell| RectF::new(cell.x - 4.0 * s, cell.y - 4.0 * s, cell.width + 8.0 * s, cell.height + if matches!(row.control, Control::Pictures(..)) { 28.0 * s } else { 8.0 * s }).contains(x, y)) {
                 return (!row.off).then(|| cell_hit(row.key, &row.control, cell));
             }
@@ -315,6 +323,7 @@ impl PrefsGeom {
                     Some(Control::Symbols(_)) => pill(self.more_marks(key, s)?),
                     Some(Control::Button(_)) if page.style == Style::Explore && key == Key::ExtStore => pill(r),
                     Some(Control::Toggle(_)) => (r, (4.5 * s).round()),
+                    Some(Control::Slider { .. }) => return None,
                     _ => low(r),
                 }
             }
@@ -361,6 +370,8 @@ pub(super) struct PrefsView<'a> {
     pub pressed: Option<PrefHit>,
     /// What the keyboard is on, once it was used to get there.
     pub focus: Option<PrefHit>,
+    /// The dark glass slider knob's spring, while one is held or settling.
+    pub slider_motion: Option<SliderMotion<glass_slider::At>>,
     /// How much of a page coming in is still covered.
     pub veil: f32,
     /// The field typed in, and what the others say.
@@ -385,9 +396,9 @@ impl PrefsView<'_> {
 fn own_palette(palette: &Palette) -> Palette {
     let mut own = *palette;
     if palette.dark {
-        (own.background, own.card) = (super::night::dusk(0xFF_2B2B2D), super::night::dusk(0xFF_353538));
+        (own.background, own.card) = (palette.background, palette.card);
         (own.card_rim, own.card_rim_low) = (0x14_FFFFFF, 0x0A_FFFFFF);
-        own.separator = super::night::dusk(0xFF_404043);
+        own.separator = palette.separator;
         (own.search_top, own.search) = (0x12_FFFFFF, 0x12_FFFFFF);
         (own.search_rim, own.search_rim_low) = (0x12_FFFFFF, 0x12_FFFFFF);
     } else {
@@ -410,12 +421,12 @@ pub(super) fn written_palette(palette: &Palette) -> Palette {
 
 /// What a panel that is a little apart from the window is filled with.
 fn panel_fill(palette: &Palette) -> u32 {
-    if palette.dark { super::night::dusk(0xFF_333336) } else { 0xFF_F5F5F6 }
+    if palette.dark { super::night::dusk(super::material::CARD) } else { 0xFF_F5F5F6 }
 }
 
 /// A panel that is only outlined.
 fn draw_frame(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, palette: &Palette) {
-    let rim = if palette.dark { super::night::dusk(0xFF_505053) } else { 0xFF_D2D2D5 };
+    let rim = if palette.dark { super::night::dusk(super::material::FRAME) } else { 0xFF_D2D2D5 };
     canvas.stroke_rounded_rect_specular(rect, radius, rim, rim);
 }
 
@@ -538,7 +549,7 @@ impl Scene {
             if pane == view.was && !searching {
                 if palette.dark {
                     canvas.fill_rounded_rect(rect, radius, 0x05_FFFFFF);
-                    canvas.stroke_rounded_rect_specular(rect, radius, 0xFF_414850, 0xFF_414850);
+                    canvas.stroke_rounded_rect_specular(rect, radius, super::night::dusk(super::material::CONTROL), super::night::dusk(super::material::CONTROL));
                 } else {
                     canvas.drop_shadow(rect, radius, 7.0 * s, 1.0 * s, 0x1C_000000);
                     canvas.fill_rounded_rect(rect, radius, 0xFF_FFFFFF);
@@ -559,7 +570,7 @@ impl Scene {
         }
         let line = s.round().max(1.0);
         // Hardly seen, as Safari's.
-        let faint = if palette.dark { super::night::dusk(0xFF_252527) } else { 0xFF_E7E7E9 };
+        let faint = if palette.dark { super::night::dusk(super::material::SIDEBAR) } else { 0xFF_E7E7E9 };
         canvas.fill_rect(RectF::new(area.x, (area.y + CHROME * s).round() - line, area.width, line), faint);
         let search = view.geom.search;
         if searching || view.search_focused {
@@ -818,6 +829,23 @@ impl Scene {
         if matches!(row.control, Control::Update { .. }) {
             return self.draw_update(canvas, row, at.rect, at.control, view.app_icon, view.over(hit), palette, s);
         }
+        if let Control::Slider { at: slider, fraction, value } = &row.control {
+            let place = glass_slider::Place::again(*slider, at.rect, at.label, s);
+            let (morph, stretch) = view.slider_motion.filter(|motion| motion.id == *slider).map_or((0.0, 0.0), |motion| (motion.morph, motion.stretch));
+            let look = glass_slider::Look {
+                palette,
+                glass: GlassProfile::default(),
+                s,
+                hovered: view.over(hit),
+                focused: view.focus == Some(hit),
+                dimmed: row.off,
+                morph,
+                stretch,
+                divider: false,
+            };
+            glass_slider::draw(canvas, &mut self.text, &place, *fraction, value, view.strings, &look);
+            return;
+        }
         let page = PrefHit::Page(n);
         let mut label = at.label;
         if let Some(open) = at.open {
@@ -879,6 +907,7 @@ impl Scene {
                 let look = TextInputLook { focused: field.is_some(), radius_dip: 6.0, ..TextInputLook::default() };
                 draw_text_input(canvas, &mut self.text, at.control, field.unwrap_or(&shown), "", look, &written_palette(palette), s);
             }
+            Control::Slider { .. } => {}
             Control::Update { .. } => {}
         }
     }
@@ -960,7 +989,7 @@ impl Scene {
             let lit = if view.held(hit) { 0.18 } else if view.over(hit) { 0.10 } else { 0.0 };
             let paper = [0xFF_4C86F0, 0xFF_35BDB9].map(|argb| mix(argb, palette.primary, lit));
             canvas.fill_rounded_gradient(cell, radius, paper[0], paper[1]);
-            let (window, page, piece) = if palette.dark { (0xFF_47474B, 0xFF_333336, 0xFF_78787E) } else { (0xFF_ECECEF, 0xFF_FFFFFF, 0xFF_BFBFC5) };
+            let (window, page, piece) = if palette.dark { (palette.control, palette.card, palette.secondary) } else { (0xFF_ECECEF, 0xFF_FFFFFF, 0xFF_BFBFC5) };
             let (left, top) = (cell.x + px(8.0), cell.y + px(9.0));
             canvas.fill_rounded_rect(RectF::new(left, top, cell.right() - left, cell.bottom() - top), radius, window);
             // It goes on past the picture: only the picture is round there.
@@ -1108,6 +1137,30 @@ mod tests {
                 assert_eq!(geom.hit_on(&page, false, rect.center_x(), rect.center_y()), Some(PrefHit::Pane(pane)));
             }
             assert_eq!(geom.hit_on(&page, false, geom.search.center_x(), geom.search.center_y()), Some(PrefHit::Search));
+        }
+    }
+
+    /// The two sliders of the glass took the whole width from the edge, and all of the form went to the
+    /// left with them.
+    #[test]
+    fn the_appearance_is_in_the_middle_and_its_sliders_start_where_the_rest_does() {
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        let full = sample(3, 3);
+        for (lang, s) in Language::ALL.into_iter().flat_map(|lang| [1.0, 1.5, 2.0].map(|s| (lang, s))) {
+            let t = sonari_strings_in(lang);
+            let shot = Shot::of(&full, Place::of(Pane::Appearance));
+            let (w, h) = shot.window(&mut scene, t, s);
+            let (_, geom) = shot.placed(&mut scene, t, RectF::new(0.0, 0.0, w as f32, h as f32), s);
+            let popup = geom.rows.iter().find(|row| row.key == Key::Theme).unwrap().rect;
+            let sliders: Vec<RectF> = geom.rows.iter().filter(|row| matches!(row.key, Key::GlassOpacity | Key::GlassBorder)).map(|row| row.rect).collect();
+            assert_eq!(sliders.len(), 2);
+            for slider in &sliders {
+                assert_eq!(slider.x, popup.x, "{lang:?} at {s}");
+                assert!((slider.right() - popup.right()).abs() <= 1.0, "{lang:?} at {s}: {slider:?} and {popup:?}");
+            }
+            let left = geom.words.iter().map(|(_, rect, _)| rect.x).chain(geom.rows.iter().map(|row| row.rect.x)).fold(f32::MAX, f32::min);
+            let right = geom.words.iter().map(|(_, rect, _)| rect.right()).chain(geom.rows.iter().map(|row| row.rect.right())).fold(0.0, f32::max);
+            assert!((left - (w as f32 - right)).abs() <= 6.0 * s, "{lang:?} at {s}: {left} before it and {} after", w as f32 - right);
         }
     }
 

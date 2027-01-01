@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -102,17 +102,26 @@ impl Gpu {
         Self::make(adapter, false)
     }
 
+    /// One that nobody else draws with, whose work the processor does: slower to draw with, it is
+    /// ready at once, and there where the display's own cannot be had.
+    pub(crate) fn soft() -> Option<Self> {
+        Self::make_of(D3D_DRIVER_TYPE_WARP, None, false)
+    }
+
     fn make(adapter: Option<&IDXGIAdapter>, by_many: bool) -> Option<Self> {
+        let kind = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        Self::make_of(kind, adapter, by_many)
+    }
+
+    fn make_of(kind: D3D_DRIVER_TYPE, adapter: Option<&IDXGIAdapter>, by_many: bool) -> Option<Self> {
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
             D3D_FEATURE_LEVEL_10_1,
             D3D_FEATURE_LEVEL_10_0,
         ];
-        let kind =
-            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
         let (mut device, mut context) = (None, None);
-        // SAFETY: Creates a hardware BGRA-capable D3D11 device owned by this struct.
+        // SAFETY: Creates a BGRA-capable D3D11 device owned by this struct.
         unsafe {
             D3D11CreateDevice(
                 adapter,

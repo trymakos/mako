@@ -6,8 +6,11 @@ use mako_ui::widgets::slider::SliderMotion;
 use mako_ui::widgets::switch::SwitchMotion;
 use mako_ui::widgets::text_field::TextField;
 use shell_core::sonari::start::layout::Align;
+use shell_core::sonari::start::presets::Preset;
 use shell_core::sonari::start::templates::Template;
 use shell_core::sonari::start::{Kind, Size, WidgetId};
+
+use super::gallery;
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,12 +23,20 @@ pub(in crate::sonari) enum Tab {
     Page,
 }
 
-impl Tab {
-    pub(super) const ALL: [Self; 3] = [Self::Widgets, Self::Selected, Self::Page];
+/// A part of the panel that is folded until it is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::sonari) enum Section {
+    /// All a look is made of, under those that are ready made.
+    Fine(Whose),
+    Ready,
+    Layout,
+    Pages,
+    Window,
+    File,
 }
 
 /// Whose looks a control sets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::sonari) enum Whose {
     /// The widgets chosen.
     Widgets,
@@ -38,6 +49,7 @@ pub(in crate::sonari) enum Whose {
 pub(in crate::sonari) enum Field {
     Search,
     Group,
+    /// How large the gallery's widgets are: each as suits it, or all the same.
     CardSize,
     Size,
     Material(Whose),
@@ -59,6 +71,29 @@ pub(in crate::sonari) enum Field {
     Folder,
     Address,
     Unit,
+    /// Of a focus timer: how long its rest is, in minutes.
+    Rest,
+    /// Of a converter: what is measured, and the units or the moneys told.
+    Measure,
+    From,
+    To,
+    /// What a QR code says.
+    Words,
+    /// Of what it shows: the words over it, its icons and their names, and how many.
+    Heading,
+    Icons,
+    Listed,
+    Names,
+    Most,
+    /// Of a clock and of a calendar.
+    Hours,
+    Weekday,
+    /// Of a note, of what there is to do, and of photos.
+    Letters,
+    Middle,
+    Undone,
+    Whole,
+    Shuffled,
     PageName,
     Background,
     Blur,
@@ -81,6 +116,8 @@ pub(in crate::sonari) enum Command {
     Edit(WidgetId),
     /// Does this to that widget, arranging the page or not.
     With(WidgetId, Box<Command>),
+    /// Changes what that widget has on it, the page not being arranged for it.
+    On(WidgetId, Box<Command>),
     Done,
     Undo,
     Redo,
@@ -100,13 +137,25 @@ pub(in crate::sonari) enum Command {
     Title(bool),
     /// Follows the page's looks again.
     PlainLook,
+    /// Gives them, or the page, looks that are ready made.
+    Dress(Whose, Preset),
+    /// Gives every page the looks of the one in front.
+    LookEverywhere,
     MoveToPage(usize),
+    /// Opens or folds a part of the panel.
+    Fold(Section),
+    /// Leaves the page arranged as it is, and writes on the widget chosen.
+    Write,
     /// A choice from the menu of a control.
     Pick(Field, usize),
     Folder(u64),
+    /// The unit or the money an amount is told in, by its sign: the first, or the other.
+    Told(bool, &'static str),
     AddCity(usize),
     RemoveCity(usize),
     FindCity,
+    /// Takes away the lines that are done.
+    ClearDone,
     ChoosePhoto,
     ChoosePictures,
     GoTo(usize),
@@ -128,13 +177,23 @@ pub(in crate::sonari) enum Sign {
     Distribute(bool),
 }
 
-/// One of the gallery's: a widget as it would be, small.
+/// What a card has a picture of, as it would be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::sonari) enum Shown {
+    Widget(Kind, Size),
+    Look(Whose, Preset),
+    Page(Template),
+}
+
+/// Something ready made, chosen by its picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::sonari) struct Card {
-    pub kind: Kind,
-    pub size: Size,
+    pub shown: Shown,
+    pub name: &'static str,
     /// The page has the only one it can have.
     pub there: bool,
+    /// It is the one there is now.
+    pub on: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +208,8 @@ pub(in crate::sonari) struct Push {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::sonari) enum Row {
     Heading(String),
+    /// The name of a part that opens, over what is in it.
+    Fold { section: Section, name: String, open: bool },
     /// Words, already in lines.
     Words(Vec<String>),
     Search,
@@ -165,6 +226,8 @@ pub(in crate::sonari) enum Row {
     /// A line that is pressed, with a cross to take it away; ticked when it is the one.
     Line { name: String, detail: String, command: Option<Command>, remove: Option<Command>, on: bool },
     Cards(Vec<Card>),
+    /// One of the gallery's groups, down its side.
+    Group { glyph: char, name: String, command: Command, on: bool },
 }
 
 /// The colours offered.
@@ -176,17 +239,16 @@ pub(in crate::sonari) const MARGIN: f32 = 14.0;
 /// Of its corners.
 pub(in crate::sonari) const RADIUS: f32 = 26.0;
 const PAD: f32 = 16.0;
-const TOP: f32 = 58.0;
+/// Of what is over the rows: what the panel is about, and its cross.
+const TOP: f32 = 52.0;
 pub(super) const BAR: f32 = 44.0;
-const CARD_H: f32 = 118.0;
-/// The part of a card its preview has.
-const PREVIEW_H: f32 = 92.0;
+/// Between the options and what they are about.
+const APART: f32 = 12.0;
 const LINE: f32 = 17.0;
 
 /// Something of the panel that is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::sonari) enum PanelHit {
-    Tab(Tab),
     Close,
     Part { row: usize, part: usize },
     /// The panel itself.
@@ -197,10 +259,12 @@ pub(in crate::sonari) enum PanelHit {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::sonari) struct PanelGeom {
     pub rect: RectF,
-    pub tabs: [RectF; 3],
+    /// What it is about is written there.
+    pub title: RectF,
     pub close: RectF,
-    /// Where the rows are seen.
+    /// Where the rows are seen, but the first so many, which are always seen.
     pub list: RectF,
+    pub aside: usize,
     pub rows: Vec<RectF>,
     /// How tall all the rows are.
     pub height: f32,
@@ -222,9 +286,10 @@ impl Row {
     }
 
     /// In DIPs.
-    fn height(&self) -> f32 {
+    pub(super) fn height(&self) -> f32 {
         match self {
             Self::Heading(_) => 32.0,
+            Self::Fold { .. } => 36.0,
             Self::Words(lines) => lines.len() as f32 * LINE + 8.0,
             Self::Search => 38.0,
             Self::Segments { name, .. } => if name.is_empty() { 38.0 } else { 58.0 },
@@ -235,7 +300,8 @@ impl Row {
             Self::Buttons(_) => 40.0,
             Self::Signs(_) => 40.0,
             Self::Line { detail, .. } => if detail.is_empty() { 34.0 } else { 42.0 },
-            Self::Cards(_) => CARD_H,
+            Self::Cards(cards) => gallery::line_height(cards),
+            Self::Group { .. } => 30.0,
         }
     }
 
@@ -256,7 +322,7 @@ impl Row {
                 (0..names.len()).map(|n| RectF::new(track.x + wide * n as f32, track.y, wide, track.height)).collect()
             }
             Self::Slider { .. } | Self::Text { .. } => vec![self.well(rect, s)],
-            Self::Switch { .. } | Self::Choice { .. } => vec![rect],
+            Self::Switch { .. } | Self::Choice { .. } | Self::Group { .. } | Self::Fold { .. } => vec![rect],
             Self::Colors { .. } => {
                 let count = COLORS.len() + 2;
                 let (side, step) = (22.0 * s, (rect.width - 22.0 * s) / (count - 1) as f32);
@@ -272,10 +338,7 @@ impl Row {
                 }
                 parts
             }
-            Self::Cards(cards) => {
-                let two = across(2, 2.0, CARD_H - 6.0, 10.0);
-                two.into_iter().take(cards.len()).collect()
-            }
+            Self::Cards(cards) => gallery::places(cards, rect, s),
         }
     }
 
@@ -303,20 +366,17 @@ impl Row {
     fn stops(&self) -> Vec<usize> {
         match self {
             Self::Heading(_) | Self::Words(_) => Vec::new(),
-            Self::Search | Self::Slider { .. } | Self::Switch { .. } | Self::Choice { .. } | Self::Text { .. } => vec![0],
+            Self::Search | Self::Slider { .. } | Self::Switch { .. } | Self::Choice { .. } | Self::Text { .. } | Self::Fold { .. } => vec![0],
+            // One of a list: the arrows go to the others.
+            Self::Group { on, .. } => if *on { vec![0] } else { Vec::new() },
             Self::Segments { at, .. } => vec![at.unwrap_or(0)],
             Self::Colors { value, .. } => vec![color_at(*value)],
             Self::Buttons(buttons) => (0..buttons.len()).filter(|&n| buttons[n].enabled).collect(),
             Self::Signs(signs) => (0..signs.len()).filter(|&n| signs[n].1).collect(),
             Self::Line { command, remove, .. } => (0..2).filter(|&n| if n == 0 { command.is_some() } else { remove.is_some() }).collect(),
-            Self::Cards(cards) => (0..cards.len()).filter(|&n| !cards[n].there).collect(),
+            Self::Cards(cards) => cards.iter().position(|c| c.on && !c.there).or_else(|| cards.iter().position(|c| !c.there)).into_iter().collect(),
         }
     }
-}
-
-/// Where a preview goes on its card.
-pub(super) fn preview(card: RectF, s: f32) -> RectF {
-    RectF::new(card.x, card.y, card.width, (PREVIEW_H * s).round().min(card.height))
 }
 
 /// Which of the colours offered `value` is: none, one of them, or another.
@@ -345,12 +405,42 @@ pub(in crate::sonari) fn written_color(rgb: u32) -> String {
 }
 
 /// Where the panel is on `page` when it is open, as tall as its rows ask and the page lets it.
-pub(in crate::sonari) fn panel_rect(page: RectF, rows: &[Row], left: bool, s: f32) -> RectF {
+pub(in crate::sonari) fn panel_rect(page: RectF, rows: &[Row], s: f32) -> RectF {
     let (wide, by) = ((WIDTH * s).round(), (MARGIN * s).round());
     let all: f32 = rows.iter().map(Row::height).sum::<f32>() + TOP + PAD;
     let tall = (all * s).round().min(page.height - by * 2.0).max(120.0 * s);
-    let x = if left { page.x + by } else { page.right() - by - wide };
+    let x = page.right() - by - wide;
     RectF::new(x.round(), (page.y + by).round(), wide.min(page.width - by * 2.0), tall.round())
+}
+
+/// How much of `a` is over `b`, in pixels.
+fn covers(a: RectF, b: RectF) -> f32 {
+    super::meet(a, b).map_or(0.0, |r| r.width * r.height)
+}
+
+/// Where a panel as large as `size` stands on `page` for what is at `of`: beside that, or by a side of
+/// the page, wherever it is over the least of it and of `others`.
+pub(super) fn beside(page: RectF, of: RectF, others: &[RectF], size: (f32, f32), s: f32) -> RectF {
+    let (by, gap) = ((MARGIN * s).round(), (APART * s).round());
+    let (first, last) = (page.x + by, (page.right() - by - size.0).max(page.x + by));
+    let y = within(page, of.y, size.1, s);
+    let cost = |x: f32| {
+        let at = RectF::new(x, y, size.0, size.1);
+        let far = (of.x - at.right()).max(at.x - of.right()).max(gap) - gap;
+        // Never over what it is about if there is room, and by that: what else it hides is seen again
+        // once it is closed.
+        covers(at, of) * 1000.0 + others.iter().map(|&o| covers(at, o)).sum::<f32>() + far * 1200.0 * s
+    };
+    // To its left first: a widget that is made larger grows to its right.
+    let these = [of.x - gap - size.0, of.right() + gap, last, first];
+    let x = these.into_iter().filter(|x| (first..=last).contains(x)).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(last);
+    RectF::new(x.round(), y, size.0, size.1)
+}
+
+/// The top of a panel so tall that is to be at `y`, all of it on `page`.
+pub(super) fn within(page: RectF, y: f32, tall: f32, s: f32) -> f32 {
+    let by = (MARGIN * s).round();
+    y.min(page.bottom() - by - tall).max(page.y + by).round()
 }
 
 /// The panel of `rows` at `rect`, scrolled by so many pixels.
@@ -358,8 +448,6 @@ pub(in crate::sonari) fn panel_geometry(rect: RectF, rows: &[Row], scroll: f32, 
     let pad = (PAD * s).round();
     let side = (28.0 * s).round();
     let close = RectF::new(rect.right() - pad - side + 4.0 * s, rect.y + (14.0 * s).round(), side, side);
-    let track = RectF::new(rect.x + pad, close.y, close.x - 8.0 * s - rect.x - pad, side);
-    let wide = track.width / 3.0;
     let list = RectF::new(rect.x, rect.y + (TOP - 6.0) * s, rect.width, rect.height - (TOP - 6.0) * s);
     let mut y = rect.y + TOP * s - scroll;
     let mut heights = 0.0;
@@ -375,19 +463,22 @@ pub(in crate::sonari) fn panel_geometry(rect: RectF, rows: &[Row], scroll: f32, 
         .collect();
     PanelGeom {
         rect,
-        tabs: std::array::from_fn(|n| RectF::new(track.x + wide * n as f32, track.y, wide, track.height)),
+        title: RectF::new(rect.x + pad, close.y, close.x - 8.0 * s - rect.x - pad, side),
         close,
         list,
+        aside: 0,
         rows,
         height: heights + PAD * s + 6.0 * s,
     }
 }
 
 impl PanelGeom {
-    /// The track the three names are on.
-    pub(super) fn track(&self) -> RectF {
-        let [first, .., last] = self.tabs;
-        RectF::new(first.x, first.y, last.right() - first.x, first.height)
+    /// All of it so much further on the page.
+    pub(super) fn moved(mut self, dx: f32, dy: f32) -> Self {
+        for rect in [&mut self.rect, &mut self.title, &mut self.close, &mut self.list].into_iter().chain(&mut self.rows) {
+            (rect.x, rect.y) = (rect.x + dx, rect.y + dy);
+        }
+        self
     }
 
     pub(in crate::sonari) fn hit(&self, rows: &[Row], x: f32, y: f32, s: f32) -> Option<PanelHit> {
@@ -397,18 +488,13 @@ impl PanelGeom {
         if self.close.contains(x, y) {
             return Some(PanelHit::Close);
         }
-        if let Some(n) = self.tabs.iter().position(|t| t.contains(x, y)) {
-            return Some(PanelHit::Tab(Tab::ALL[n]));
-        }
-        if self.list.contains(x, y) {
-            for (n, (row, rect)) in rows.iter().zip(&self.rows).enumerate() {
-                if rect.y > y || rect.bottom() < y {
-                    continue;
-                }
-                // The last is over the others: a line's cross on the line.
-                if let Some(part) = row.parts(*rect, s).iter().rposition(|p| p.contains(x, y)) {
-                    return Some(PanelHit::Part { row: n, part });
-                }
+        for (n, (row, rect)) in rows.iter().zip(&self.rows).enumerate() {
+            if rect.y > y || rect.bottom() < y || n >= self.aside && !self.list.contains(x, y) {
+                continue;
+            }
+            // The last is over the others: a line's cross on the line.
+            if let Some(part) = row.parts(*rect, s).iter().rposition(|p| p.contains(x, y)) {
+                return Some(PanelHit::Part { row: n, part });
             }
         }
         Some(PanelHit::Body)
@@ -420,13 +506,11 @@ impl PanelGeom {
     }
 }
 
-/// What the keyboard goes to after `from` (before it, `back`): the tabs, each control, the cross.
-pub(in crate::sonari) fn next_stop(rows: &[Row], tab: Tab, from: Option<PanelHit>, back: bool) -> PanelHit {
-    let mut stops = vec![PanelHit::Tab(tab)];
-    stops.extend(rows.iter().enumerate().flat_map(|(row, r)| r.stops().into_iter().map(move |part| PanelHit::Part { row, part })));
+/// What the keyboard goes to after `from` (before it, `back`): each control, and the cross.
+pub(in crate::sonari) fn next_stop(rows: &[Row], from: Option<PanelHit>, back: bool) -> PanelHit {
+    let mut stops: Vec<PanelHit> = rows.iter().enumerate().flat_map(|(row, r)| r.stops().into_iter().map(move |part| PanelHit::Part { row, part })).collect();
     stops.push(PanelHit::Close);
     let same = |a: PanelHit, b: PanelHit| match (a, b) {
-        (PanelHit::Tab(_), PanelHit::Tab(_)) => true,
         // Another part of a control that is one stop.
         (PanelHit::Part { row: r, part: p }, PanelHit::Part { row: q, part: o }) => r == q && (p == o || rows.get(r).is_some_and(|row| row.stops().len() == 1)),
         _ => a == b,
@@ -447,6 +531,8 @@ pub(in crate::sonari) struct PanelView {
     pub geom: PanelGeom,
     pub rows: Vec<Row>,
     pub tab: Tab,
+    /// What it is about: the widget, how many of them, or the page.
+    pub title: String,
     pub scroll: f32,
     pub hover: Option<PanelHit>,
     pub pressed: Option<PanelHit>,
@@ -524,7 +610,7 @@ mod tests {
                 Push { label: "B".into(), command: Command::Redo, enabled: true, strong: false },
             ]),
             Row::Line { name: "Tokyo".into(), detail: String::new(), command: None, remove: Some(Command::RemoveCity(0)), on: false },
-            Row::Cards(vec![Card { kind: Kind::Clock, size: Size::S, there: false }]),
+            Row::Cards([Preset::Glass, Preset::Ink].map(|one| Card { shown: Shown::Look(Whose::Page, one), name: "", there: false, on: false }).to_vec()),
         ]
     }
 
@@ -533,7 +619,7 @@ mod tests {
         for s in [1.0f32, 1.5, 2.0] {
             let rows = rows();
             let page = RectF::new(0.0, 80.0 * s, 1200.0 * s, 900.0 * s);
-            let rect = panel_rect(page, &rows, false, s);
+            let rect = panel_rect(page, &rows, s);
             assert!(rect.right() <= page.right() && rect.bottom() <= page.bottom());
             let geom = panel_geometry(rect, &rows, 0.0, s);
             for (n, (row, at)) in rows.iter().zip(&geom.rows).enumerate() {
@@ -543,17 +629,53 @@ mod tests {
                     assert_eq!(hit, Some(PanelHit::Part { row: n, part: k }));
                 }
             }
-            assert_eq!(geom.hit(&rows, geom.tabs[2].center_x(), geom.tabs[2].center_y(), s), Some(PanelHit::Tab(Tab::Page)));
+            assert_eq!(geom.hit(&rows, geom.title.center_x(), geom.title.center_y(), s), Some(PanelHit::Body));
+            assert!(geom.title.right() < geom.close.x && geom.title.bottom() <= geom.rows[0].y);
+            let away = geom.clone().moved(30.0, -7.0);
+            assert_eq!(away.hit(&rows, geom.close.center_x() + 30.0, geom.close.center_y() - 7.0, s), Some(PanelHit::Close), "all of it moves together");
+            assert_eq!((away.rows[6].x, away.rows[6].y), (geom.rows[6].x + 30.0, geom.rows[6].y - 7.0));
             assert_eq!(geom.hit(&rows, geom.close.center_x(), geom.close.center_y(), s), Some(PanelHit::Close));
             assert_eq!(geom.hit(&rows, rect.x - 1.0, rect.y + 5.0, s), None);
         }
     }
 
     #[test]
+    fn the_options_stand_where_they_hide_the_least() {
+        for s in [1.0f32, 1.5, 2.0] {
+            let at = |x: f32, y: f32, w: f32, h: f32| RectF::new(x * s, y * s, w * s, h * s);
+            let (page, size) = (at(240.0, 80.0, 1400.0, 800.0), ((WIDTH * s).round(), (420.0 * s).round()));
+            let stands = |of: RectF, others: &[RectF]| beside(page, of, others, size, s);
+            let one = at(900.0, 200.0, 164.0, 164.0);
+            let left = stands(one, &[]);
+            assert_eq!((left.right() + (APART * s).round(), left.y), (one.x, one.y), "beside it, from its top");
+            // Another is where it would be: on the other side.
+            assert_eq!(stands(one, &[at(720.0, 200.0, 164.0, 164.0)]).x, one.right() + (APART * s).round());
+            // And by it, however much is there.
+            let full = [at(560.0, 90.0, 330.0, 700.0), at(1080.0, 90.0, 330.0, 700.0)];
+            let x = stands(one, &full).x;
+            assert!(x == left.x || x == one.right() + (APART * s).round(), "{x}");
+            // There is not all the room it asks for to its left: not over it for that.
+            let near = at(240.0 + 278.0, 200.0, 164.0, 164.0);
+            assert_eq!(stands(near, &[at(700.0, 90.0, 344.0, 700.0)]).x, near.right() + (APART * s).round());
+            // By the page's edge there is room on one side only.
+            assert!(stands(at(250.0, 200.0, 164.0, 164.0), &[]).x > 250.0 * s);
+            assert!(stands(at(1460.0, 200.0, 164.0, 164.0), &[]).right() < 1460.0 * s);
+            // As wide as the page: over it, but all on the page; and so for one near its foot.
+            for of in [at(260.0, 90.0, 1360.0, 300.0), at(900.0, 860.0, 164.0, 164.0), at(900.0, -400.0, 164.0, 164.0)] {
+                let on = stands(of, &[one]);
+                assert!(on.x >= page.x && on.right() <= page.right() && on.y >= page.y && on.bottom() <= page.bottom(), "{on:?}");
+            }
+        }
+        // Narrower than the panel, the page has it at its edge.
+        let narrow = RectF::new(0.0, 0.0, 300.0, 400.0);
+        assert_eq!(beside(narrow, RectF::new(20.0, 20.0, 200.0, 100.0), &[], (316.0, 300.0), 1.0).x, MARGIN);
+    }
+
+    #[test]
     fn rows_scrolled_out_of_sight_are_not_pressed() {
         let rows = rows();
         let geom = panel_geometry(RectF::new(0.0, 0.0, 316.0, 160.0), &rows, 60.0, 1.0);
-        assert_eq!(geom.hit(&rows, 40.0, 30.0, 1.0), Some(PanelHit::Tab(Tab::Widgets)), "the tabs stay over them");
+        assert_eq!(geom.hit(&rows, 40.0, 30.0, 1.0), Some(PanelHit::Body), "what it is about stays over them");
         assert!(geom.height > 160.0);
     }
 
@@ -561,17 +683,18 @@ mod tests {
     fn the_keyboard_goes_round_what_can_be_pressed() {
         let rows = rows();
         let (mut at, mut seen) = (None, Vec::new());
-        for _ in 0..7 {
-            let next = next_stop(&rows, Tab::Page, at, false);
+        for _ in 0..6 {
+            let next = next_stop(&rows, at, false);
             seen.push(next);
             at = Some(next);
         }
         let part = |row, part| PanelHit::Part { row, part };
         // Not the button that does nothing now.
-        assert_eq!(seen, [PanelHit::Tab(Tab::Page), part(1, 1), part(2, 0), part(3, COLORS.len() + 1), part(4, 1), part(5, 1), part(6, 0)]);
-        assert_eq!(next_stop(&rows, Tab::Page, at, false), PanelHit::Close);
-        assert_eq!(next_stop(&rows, Tab::Page, Some(PanelHit::Tab(Tab::Page)), true), PanelHit::Close);
-        assert_eq!(next_stop(&rows, Tab::Page, Some(part(1, 0)), false), part(2, 0));
+        assert_eq!(seen, [part(1, 1), part(2, 0), part(3, COLORS.len() + 1), part(4, 1), part(5, 1), part(6, 0)]);
+        assert_eq!(next_stop(&rows, at, false), PanelHit::Close);
+        assert_eq!(next_stop(&rows, Some(part(6, 1)), false), PanelHit::Close, "a line of cards is one stop");
+        assert_eq!(next_stop(&rows, Some(part(1, 1)), true), PanelHit::Close);
+        assert_eq!(next_stop(&rows, Some(part(1, 0)), false), part(2, 0));
     }
 
     #[test]

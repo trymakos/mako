@@ -6,7 +6,10 @@
 //!
 //! - `layout.rs`: the chrome's geometry, in pixels.
 //! - `scene.rs`: the chrome drawn on the CPU canvas.
-//! - `pages.rs`: the Start Page, the tab overview and the sidebar.
+//! - `pages.rs`: the Start Page and the sidebar.
+//! - `overview.rs`: the tab overview, how the page goes into it and comes out; `overview_layout.rs`
+//!   has where its tiles are, `overview_motion.rs` the curve, `overview_tiles.rs` what is drawn and the
+//!   pages' pictures, and `overview_draw.rs` the drawing.
 //! - `private_page.rs` and `private_face.rs`: what a private window has in place of the Start
 //!   Page, and the face on it.
 //! - `start_buttons.rs`: the sidebar's button and the Tab Groups' beside it.
@@ -17,9 +20,11 @@
 //! - `language.rs`: the language Sonari speaks.
 //! - `menus.rs`: the glass menus and what they do.
 //! - `input.rs`: mouse, keyboard and the window's events.
+//! - `devices.rs`: which microphone and which camera the pages get.
 //! - `picture.rs`: a picture looked up with Google Lens, or put on the desktop.
 //! - `web.rs` and `image.rs`: the pages, on the WebView2 runtime Windows keeps up to date.
 
+mod address_edit;
 mod adder;
 mod aloft;
 mod app_bar;
@@ -29,12 +34,21 @@ mod app_keys;
 mod app_notices;
 mod app_prefs;
 mod app_sheet;
+mod autostart;
 mod autofill;
+mod bar_buttons;
+mod bar_place;
+mod vault;
+mod vault_link;
+mod breaks;
 mod block_lists;
 mod carry;
+mod choosing;
 mod cloak;
+mod customize_sheet;
 mod cursor;
 mod desk;
+mod devices;
 pub(crate) mod dialog;
 mod dialogs;
 mod engine_wait;
@@ -48,10 +62,13 @@ mod find_ui;
 mod extensions_ui;
 mod fade;
 mod favicons;
+mod field_signs;
+mod field_slide;
 mod favorites;
 mod favorites_menu;
 mod favorites_page;
 mod glass;
+mod glass_slider;
 mod glide;
 pub(crate) mod glass_layer;
 mod group_marks;
@@ -60,12 +77,14 @@ mod guard;
 mod halves;
 mod hide_items;
 mod hide_ui;
+mod icon_ground;
 mod listen_bar;
 mod listen_ui;
 mod history_page;
 mod mako_look;
 mod marks;
 mod may_download;
+mod material;
 mod media;
 mod media_menu;
 mod menu_look;
@@ -94,6 +113,11 @@ mod moving;
 mod news;
 mod night;
 mod opener;
+mod overview;
+mod overview_draw;
+mod overview_layout;
+mod overview_motion;
+mod overview_tiles;
 mod page_looks;
 mod page_rules;
 mod page_style;
@@ -105,6 +129,7 @@ mod prefs;
 mod prefs_form;
 mod prefs_list;
 mod prefs_lists;
+mod prefs_login;
 #[cfg(test)]
 mod prefs_page_tests;
 mod prefs_place;
@@ -119,8 +144,15 @@ pub(crate) mod profile_marks;
 mod profile_picks;
 mod profile_sheet;
 mod profile_work;
+mod print_choice;
+mod print_preview;
+mod print_printers;
+mod print_sheet;
+mod print_ui;
+mod print_windows;
 mod privacy_panel;
 mod private_face;
+mod password_work;
 mod private_lock;
 mod private_page;
 mod privacy_sheet;
@@ -129,17 +161,26 @@ mod put_away;
 pub(crate) mod reader_marks;
 mod reader_ui;
 mod voice;
+mod warnings;
 mod responsive;
 mod scene;
+mod settle;
 mod sheets;
 mod shortcuts;
+mod side_glass;
+mod side_panel;
 mod site_data;
 mod signin;
 mod space;
+mod spare;
+mod spelling;
 mod start_backdrop;
 mod start_buttons;
+mod start_card;
+mod start_edit;
 #[cfg(test)]
 pub(crate) use image::decode_away as decode_picture;
+mod start_signs;
 mod start_slide;
 mod soft_edges;
 mod start_work;
@@ -155,13 +196,22 @@ mod tab_groups;
 mod tab_weight;
 mod taskbar_tasks;
 mod tells;
+mod tile_drag;
 mod together;
+mod toolbar_edit;
 mod toolbar_marks;
 #[cfg(test)]
 mod toolbar_tests;
+mod tongue_hints;
 mod tooltip;
+pub mod torrent_hands;
+mod torrent_sheet;
+mod torrent_work;
+mod touch_icons;
 mod transitions;
+mod side_glow;
 mod under_bar;
+mod under_glass;
 mod under_ui;
 mod translate_card;
 mod translate_card_ui;
@@ -178,6 +228,9 @@ mod whole_page;
 mod widgets;
 mod win_buttons;
 mod work;
+mod words_card;
+mod words_card_ui;
+mod zoom_bar;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -195,12 +248,13 @@ use mako_ui::widgets::text_field::TextField;
 use shell_core::i18n::sonari_strings_in;
 use shell_core::sonari::library::Library;
 use shell_core::sonari::settings::{
-    NewPage, OpensWith, PermissionKind, SonariSettings, TabLayout, site_key, zoom_step,
+    NewPage, OpensWith, PermissionKind, SIDEBAR_WIDTHS, SonariSettings, TabLayout, site_key, zoom_step,
 };
-use shell_core::sonari::suggest::{SuggestionKind, completion, suggest};
+use shell_core::sonari::suggest::{EngineLine, SuggestionKind, completion, suggest, typed_part};
+use shell_core::sonari::torrents::is_magnet;
 use shell_core::sonari::{
     BLANK_URL, DOWNLOADS_URL, HISTORY_URL, OwnPage, START_URL, SETTINGS_URL, SonariPreferences, Tabs,
-    display_address, editable_address, own_page,
+    editable_address, own_page,
     encode_query, is_own_page, is_typed_address,
 };
 use shell_core::{
@@ -216,19 +270,18 @@ use crate::app_window::{
 };
 use crate::dpi::{all_monitors_metrics, pointer_monitor_metrics};
 use crate::finder_fonts::Win32FontSource;
+use crate::mac_popover;
 use crate::pointer_rest::PointerRest;
 use crate::settings::dock_config_path;
 use crate::system_ui_language;
 
+use self::breaks::Return;
 use self::layout::{Hit, Layout, LayoutInput};
 use self::menus::{Action, PendingMenu};
 use self::pages::{
-    Entry, OverviewGeom, PageHit, SideLine, SideRow, SidebarGeom, SidebarList, Sign, StartLayer, overview_geometry,
-    sidebar_geometry,
+    PageHit, SideLine, SideRow, SidebarGeom, SidebarList, StartLayer, sidebar_geometry,
 };
-use self::toolbar_marks::Icon;
 use self::widgets::{StartData, StartGeom};
-use mako_ui::cupertino as cup;
 use shell_core::i18n::{counted, fill};
 use shell_core::sonari::is_dark_color;
 use shell_core::sonari::profiles::FIRST;
@@ -238,7 +291,7 @@ use self::profile_work::own_file;
 use self::scene::{Scene, View};
 use self::shortcuts::command_for;
 use self::downloads_view::DownloadHit;
-use self::glass_layer::{GlassLayer, Rank};
+use self::glass_layer::{GlassLayer, Hung, Manner, Place, Rank};
 use self::suggestions::{Fetcher, Line, ListGeom};
 use self::guard::Blocked;
 use shell_core::sonari::downloads::DownloadState;
@@ -249,6 +302,9 @@ const MIN_SIZE: (i32, i32) = (560, 380);
 /// The least of an app's: a player or a chat is well in a corner.
 const APP_MIN: (i32, i32) = (360, 260);
 const PRESENT_ATTEMPTS: u8 = 3;
+/// How often another window is asked for in place of one that was lost, and how long between.
+const WINDOW_ATTEMPTS: u8 = 10;
+const WINDOW_AGAIN: Duration = Duration::from_millis(200);
 /// Characters the address field takes.
 const ADDRESS_MOST: usize = 8192;
 /// The argument that makes a window private.
@@ -268,6 +324,10 @@ pub fn default_sonari_prefs_path() -> PathBuf {
 /// How many times a file another program holds is tried again, and how long apart.
 const READ_AGAIN: u32 = 10;
 const READ_APART: Duration = Duration::from_millis(50);
+/// How long after light became dark the toolbar takes a page's new colour whole (see `turning`).
+const TURNING: Duration = Duration::from_millis(600);
+/// How long a glass slider has to be still for what it is at to be written and told.
+const GLASS_KEPT_AFTER: Duration = Duration::from_millis(200);
 
 thread_local! {
     /// Files that are there but were neither read nor copied: the next save moves them aside first.
@@ -298,7 +358,8 @@ fn forget_kept(path: &Path, since: Option<i64>) {
 }
 
 /// What `parse` makes of the file at `path`. One that is there and says nothing to it is kept beside
-/// it under another name: what is saved next would take its place, and the favorites with it.
+/// it under another name: what is saved next would take its place, and the favorites with it. Its
+/// [`spare`] copy is read then.
 fn read_or_keep<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
     let mut again = 0;
     let raw = loop {
@@ -312,15 +373,38 @@ fn read_or_keep<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> 
             }
             Err(_) => {
                 UNREAD.with_borrow_mut(|unread| unread.insert(path.to_path_buf()));
-                return None;
+                return spare::read(path, parse).map(|(read, _)| read);
             }
         }
     };
-    let read = std::str::from_utf8(&raw).ok().and_then(parse);
-    if read.is_none() && !raw.is_empty() && std::fs::write(kept_name(path), &raw).is_err() {
+    let text = std::str::from_utf8(&raw).ok();
+    if let Some((read, text)) = text.and_then(|text| Some((parse(text)?, text))) {
+        spare::catch_up(path, text);
+        return Some(read);
+    }
+    // A power cut leaves it blank: there is nothing in it to keep.
+    if raw.iter().any(|byte| *byte != 0) && std::fs::write(kept_name(path), &raw).is_err() {
         UNREAD.with_borrow_mut(|unread| unread.insert(path.to_path_buf()));
     }
-    read
+    put_back(path, parse)
+}
+
+/// [`read_or_keep`] for what is not worth a copy of when it cannot be read.
+fn read_whole<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let raw = std::fs::read(path).ok()?;
+    let text = std::str::from_utf8(&raw).ok();
+    if let Some((read, text)) = text.and_then(|text| Some((parse(text)?, text))) {
+        spare::catch_up(path, text);
+        return Some(read);
+    }
+    put_back(path, parse)
+}
+
+/// The file at `path` says nothing: its copy takes its place, and is what `parse` reads.
+fn put_back<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let (read, text) = spare::read(path, parse)?;
+    write_atomically(path, &text);
+    Some(read)
 }
 
 /// `%APPDATA%\MakoShell\sonari-library.json`: Favorites, the Reading List and History of the first
@@ -366,8 +450,8 @@ fn write_atomically(path: &Path, text: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        spare::keep(path, text);
     }
 }
 
@@ -396,7 +480,11 @@ fn tokens(appearance: &Appearance, dark: bool) -> ThemeTokens {
     } else {
         shell_core::InterfaceTheme::Light
     };
-    night::dressed(ThemeTokens::from_appearance(&look, dark))
+    night::dressed(if dark {
+        material::dress(ThemeTokens::from_appearance(&look, dark))
+    } else {
+        ThemeTokens::from_appearance(&look, dark)
+    })
 }
 
 /// Blurs opaque `pixels` with a box of `radius` across, then down (twice of it is close to a
@@ -806,6 +894,8 @@ enum Damage {
     Chrome,
     /// Only what the Start Page's widgets show changed, or the face of a private window's page.
     Widgets,
+    /// Only the Start Page, which was scrolled: what it shows is the same, laid out as it was.
+    Page,
     /// The whole window, whose parts moved as a bar slides; what they show is the same.
     Slide,
     /// The whole window, with Sonari's own surfaces as they were laid out (a hover changed).
@@ -823,8 +913,9 @@ impl Damage {
             (Self::Slide, _) | (_, Self::Slide) => Self::Slide,
             (Self::Redraw, _) | (_, Self::Redraw) => Self::Redraw,
             // Two places apart: the whole window.
-            (Self::Chrome, Self::Widgets) | (Self::Widgets, Self::Chrome) => Self::Redraw,
+            (Self::Chrome, Self::Widgets | Self::Page) | (Self::Widgets | Self::Page, Self::Chrome) => Self::Redraw,
             (Self::Chrome, _) | (_, Self::Chrome) => Self::Chrome,
+            (Self::Page, _) | (_, Self::Page) => Self::Page,
             (Self::Widgets, _) | (_, Self::Widgets) => Self::Widgets,
             _ => Self::Clean,
         };
@@ -870,7 +961,7 @@ struct Surfaces {
     favorites: Option<favorites_page::PageGeom>,
     start: Option<(StartData, StartGeom)>,
     private: Option<private_page::Geom>,
-    overview: Option<OverviewGeom>,
+
     sidebar: Option<(SidebarGeom, Vec<SideLine>)>,
     prefs: Option<(Rc<prefs_lists::Page>, PrefsGeom)>,
     error: Option<errors::ErrorGeom>,
@@ -931,13 +1022,6 @@ const MOST_IN_BAR: usize = 150;
 /// How long the reload arrow takes to turn once, in seconds.
 const RELOAD_TURN: f32 = 0.55;
 
-/// The popovers that have a pill under the pointer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PillOwner {
-    Downloads,
-    Favorites,
-}
-
 struct SonariApp {
     /// What it has together with the other windows of this Sonari.
     shared: Rc<together::Shared>,
@@ -989,11 +1073,17 @@ struct SonariApp {
     /// The sites whose kept icons were looked for on disk.
     icons_sought: std::collections::HashSet<String>,
     appearance: Appearance,
+    /// What Windows asks of glass.
+    access: crate::mac_menu::Access,
     lang: Language,
     os_dark: bool,
     host_dark: bool,
     /// Whether it was the darker look, as last put on.
     host_deeper: bool,
+    /// The glass material this window's kept chrome was drawn with.
+    tune_applied: material::Tune,
+    /// Whether the Windows startup entry is as the settings want it, as last applied.
+    startup_entry: bool,
     active: bool,
     minimized: bool,
     maximized: bool,
@@ -1016,11 +1106,15 @@ struct SonariApp {
     private: bool,
     field: TextField,
     field_focused: bool,
+    /// Its address, on its way between the middle of the field and where it is typed.
+    slide: field_slide::Slide,
     completion: Option<String>,
     hovered: Option<Hit>,
     pressed: Option<Hit>,
     page_hover: Option<PageHit>,
     page_pressed: Option<PageHit>,
+    /// The Start Page, pressed until it is arranged.
+    held: widgets::held::Held,
     pref_hover: Option<PrefHit>,
     chrome_state: WindowChromeState,
     chrome_anim: ChromeAnimation,
@@ -1036,14 +1130,27 @@ struct SonariApp {
     previews: HashMap<u64, IconBitmap>,
     overview: bool,
     overview_scroll: f32,
+    tiles: overview::Tiles,
     /// The saved list open in the sidebar.
     sidebar_list: Option<SidebarList>,
     sidebar_scroll: f32,
+    side_panel: side_panel::SidePanel,
+    touch_icons: touch_icons::TouchIcons,
     /// Each tab's page colour, for the toolbar.
     tints: HashMap<u64, u32>,
     /// The toolbar's colour on its way to the page's.
     fade: fade::Fade,
+    /// Until when the toolbar takes a colour whole and not by its spring: light became dark, or dark
+    /// light, and the pages say their new colour a moment later.
+    turning: Option<Instant>,
     start_scroll: f32,
+    /// On Safari's Start Page: the words that come with the pointer, the sections on their way, and the
+    /// Edit button's popover.
+    start_links: widgets::sections::Links,
+    start_reach: widgets::reach::Reach,
+    start_moves: Option<widgets::sections::Moves>,
+    line_drag: Option<widgets::line_drag::LineDrag>,
+    start_edit: Option<start_edit::StartEdit>,
     /// The Start Page being arranged, the widgets copied from it, and the one a file is asked for.
     editing: Option<widgets::editing::Editing>,
     copied_widgets: Vec<shell_core::sonari::start::Widget>,
@@ -1060,6 +1167,18 @@ struct SonariApp {
     prefs_nav: prefs_work::PrefsNav,
     /// The setting being written, and its field.
     pref_field: Option<(prefs::Key, TextField)>,
+    /// The glass slider held in Settings: which it is, its rail in window pixels, and the spring of
+    /// its knob.
+    pref_drag: Option<(glass_slider::At, RectF)>,
+    pref_knob: mako_ui::widgets::slider::KnobPhysics<glass_slider::At>,
+    pref_knob_motion: Option<mako_ui::widgets::slider::SliderMotion<glass_slider::At>>,
+    /// The glass is tuned to something not shown yet: the next frame has it (`wear_glass`).
+    glass_due: bool,
+    /// When a glass slider last moved, until what it is at is kept (`keep_glass`).
+    glass_moved: Option<Instant>,
+    /// The glass the other windows were last told of, and whether one of them told of its own.
+    glass_told: material::Tune,
+    glass_seen: bool,
     drag: Option<TabDrag>,
     /// The other window the held tab is over, and the place it would take there.
     over: Option<(HWND, Option<usize>)>,
@@ -1067,17 +1186,29 @@ struct SonariApp {
     aloft: Option<aloft::Aloft>,
     pending_menu: Option<PendingMenu>,
     chosen: Rc<Cell<Option<Option<Action>>>>,
+    /// The microphones and cameras found while a menu was open, whose lines may be of those there
+    /// were before: they wait for it.
+    devices_late: Option<devices::Devices>,
     /// Whether the window is left, or gave the front to its menu.
     front: put_away::Front,
     notice: Option<(&'static str, Instant)>,
     favorite_widths: Vec<f32>,
     /// The suggestions under the Smart Search field, and what draws them above the page.
     fetcher: Fetcher,
-    engine_lines: Vec<String>,
+    engine_lines: Vec<EngineLine>,
+    /// The list there is of what was typed before, until the engine answers.
+    kept: Option<suggestions::Held>,
+    /// What the list there is of.
+    listed: String,
+    /// The Top Hit `completion` is the rest of.
+    completes: Option<Line>,
     lines: Vec<Line>,
     selected: Option<usize>,
     /// The mouse chose the line that is.
     pointed: bool,
+    /// The line whose words are in the field: the one the keys chose, or the one under the mouse
+    /// while it is there.
+    said_line: Option<usize>,
     /// Whether the mouse has a say in the lists the keyboard chooses from too.
     pointer_rest: PointerRest,
     top_layer: Option<GlassLayer>,
@@ -1085,9 +1216,14 @@ struct SonariApp {
     picks: profile_picks::Picks,
     /// AutoFill's list under a page's field, and the question after a password was sent.
     forms: autofill::Forms,
+    /// The companion vault: filling from and saving to Mako Passwords.
+    vault: vault::Work,
     /// Sign-in with an account a site's identity provider knows (FedCM), drawn by Sonari.
     identity: signin::Identity,
     list: Option<ListGeom>,
+    /// What the field opens with nothing typed, and where it is once shown.
+    start_card: Option<start_card::StartCard>,
+    start_card_geom: Option<start_card::Geom>,
     list_dirty: bool,
     list_pixels: Vec<u32>,
     over_list: bool,
@@ -1107,6 +1243,8 @@ struct SonariApp {
     /// The tab that was in front when one last came there, and when old ones were last looked for.
     looked_at: Option<u64>,
     lock: private_lock::Lock,
+    /// What Windows said about saved passwords, in the settings.
+    secrets: password_work::Secrets,
     /// The Top Hit that rests, to be loaded before it is chosen, and since when.
     top_rests: Option<(String, Instant)>,
     old_looked: Option<Instant>,
@@ -1162,6 +1300,11 @@ struct SonariApp {
     picked: dialogs::Reply<Picked>,
     /// The extensions' buttons in the toolbar, and their icons in the settings.
     ext_buttons: extension_buttons::ExtButtons,
+    /// The toolbar being customized, and what of it is held.
+    bar_edit: toolbar_edit::BarEdit,
+    print: print_ui::Press,
+    /// The windows each tab's page wanted to open and was kept from, by their addresses.
+    kept_popups: HashMap<u64, Vec<String>>,
     ext_icons: HashMap<String, IconBitmap>,
     /// An extension was changed here: once the engine tells them, the other windows ask too.
     extensions_changed: bool,
@@ -1178,6 +1321,9 @@ struct SonariApp {
     asked: HashMap<u64, Vec<shell_core::sonari::settings::PermissionKind>>,
     /// What each page was told this time, when it is not remembered (a private window).
     told: HashMap<u64, Vec<(shell_core::sonari::settings::PermissionKind, shell_core::sonari::settings::Permission)>>,
+    /// What a page of a private window was told of a camera or a microphone, by the place that asked:
+    /// it is not asked again until the page changes.
+    given: HashMap<u64, Vec<(String, shell_core::sonari::settings::PermissionKind, dialog::Answer)>>,
     /// Find on Page: its search, where its parts are, and the layer it is drawn in.
     find: Option<find::FindBar>,
     find_geom: Option<find::Geom>,
@@ -1191,6 +1337,10 @@ struct SonariApp {
     /// What is seen of the page under the toolbar.
     under: under_ui::Under,
     listen_geom: Option<listen_bar::Geom>,
+    /// The page's zoom as it is said, where the bar's parts are, and the layer it is drawn in.
+    zoom_told: Option<zoom_bar::Told>,
+    zoom_geom: Option<zoom_bar::Geom>,
+    zoom_layer: Option<GlassLayer>,
     /// The page being saved whole, and the picture that is over it meanwhile.
     taking: Option<whole_page::Taking>,
     /// Whether the last one taken is on the clipboard, once it is known.
@@ -1198,15 +1348,15 @@ struct SonariApp {
     cover: whole_page::Cover,
     /// The keyboard is in the search field.
     find_focused: bool,
+    /// The button is down on what is written in a field.
+    hand: choosing::Hand,
     responsive: responsive::Responsive,
     /// When the reload arrow began its turn.
     reload_spun: Option<Instant>,
     /// When the tabs' loading arcs began turning.
     spin_epoch: Instant,
-    /// The accent pill under the pointer in the open popover, as in Mako's menus.
+    /// The row that is lit under the pointer in the open popover, as in Mako's menus.
     pill: menu_look::Pill,
-    /// Which popover the pill is in.
-    pill_in: Option<PillOwner>,
     /// The icons of the files' types, for files the Downloads popover has no icon of its own for.
     type_icons: crate::finder_fs::Win32FileIconProvider,
     /// The tabs whose next page comes from the address typed: its visit counts as typed.
@@ -1224,6 +1374,8 @@ struct SonariApp {
     ahead: Option<crate::glass_menu::ThreadPriorityGuard>,
     /// The tabs whose page failed to load, and why, until another page comes there.
     errors: HashMap<u64, errors::Failed>,
+    /// The tabs whose page broke of late.
+    page_breaks: HashMap<u64, breaks::Breaks>,
     /// The tabs that show a copy of an article in the place of its page.
     copies_shown: HashMap<u64, offline::Shown>,
     /// The Reading List or what is kept of it changed: the copies follow.
@@ -1257,6 +1409,10 @@ struct SonariApp {
     backdrops: start_backdrop::Maker,
     /// The one asked for and not there yet.
     start_wanted: Option<start_backdrop::BackdropKey>,
+    /// The last one made, for a page of about the size, while it stands in for that one.
+    start_near: Option<(start_backdrop::BackdropKey, start_backdrop::Backdrop)>,
+    /// The glass of what is over the page while it is arranged.
+    start_panes: widgets::lens::Panes,
     /// What the widgets show besides the page's own data, and whether some of it changed.
     live: widgets::live::Live,
     widgets_due: bool,
@@ -1333,12 +1489,16 @@ struct SonariApp {
     private_downloads: HashSet<String>,
     /// The site whose files were refused last, and when.
     refused: Option<(String, Instant)>,
+    /// The torrents asked about, or about to be.
+    torrents: torrent_work::Torrents,
     /// Sonari's own program, for its icon on what it asks.
     own_icon: Option<String>,
     /// Up to where this window knows of newer versions ([`update::Updater::look`]).
     update_seen: u64,
     download_keys: HashMap<u64, u64>,
     download_hover: Option<DownloadHit>,
+    /// How the Downloads popover is scrolled, and who chose its line.
+    download_list: downloads_view::Listed,
     /// The popover shown above the page (the suggestions or Downloads), for the mouse.
     popover_panel: Option<RectF>,
     tips: tooltip::Tooltips,
@@ -1425,6 +1585,8 @@ impl SonariApp {
                 self.set_failed(id, Some(errors::Failed::of(&url, Some(why))));
                 self.web.clear_failed(id);
             }
+            // Its page says it (`Note::Stands`); what stands there meanwhile stays.
+            errors::Ended::Unsaid => self.web.clear_failed(id),
             errors::Ended::AsItWas => {}
         }
     }
@@ -1467,10 +1629,7 @@ impl SonariApp {
         let shown: Vec<(String, bool)> = self.library.favorites.iter().take(MOST_IN_BAR).map(|b| (b.label(), b.is_folder())).collect();
         self.favorite_widths = shown
             .iter()
-            .map(|(title, folder)| {
-                let mark = if *folder { 24.0 } else { 18.0 };
-                self.scene.text.measure_width(title, FontFace::Regular, size) + mark * self.scale
-            })
+            .map(|(title, folder)| self.scene.text.measure_width(title, FontFace::Regular, size) + layout::favorite_room(*folder) * self.scale)
             .collect();
         let animate = std::mem::take(&mut self.animate_next) && !self.reduced_motion() && self.layout.scale > 0.0;
         let before = self.layout.whole();
@@ -1485,7 +1644,7 @@ impl SonariApp {
                 h.max(before.height as i32).max(end.height as i32),
             )
         });
-        if self.hold.is_some() {
+        if self.hold.is_some() || self.bar.gliding() {
             self.ahead.get_or_insert_with(crate::glass_menu::ThreadPriorityGuard::boost_above_normal);
         }
         self.place_page();
@@ -1509,13 +1668,14 @@ impl SonariApp {
             active: self.tabs.active_index(),
             favorites: bar.then_some(self.favorite_widths.as_slice()),
             sidebar: settings.sidebar && !app,
+            sidebar_width: f32::from(settings.sidebar_width.clamp(SIDEBAR_WIDTHS.0, SIDEBAR_WIDTHS.1)),
             full_screen: self.full_screen.is_some() || self.is_bare(),
             close_right: settings.close_at_end,
-            downloads: !self.library.downloads.is_empty(),
-            extensions: self.ext_buttons.count(),
-            home: settings.show_home_button,
-            favorites_button: settings.favorites_button,
-            privacy_button: settings.privacy_button,
+            downloads: self.downloads_on_bar(),
+            extensions: self.ext_buttons.ids(),
+            trackers: self.privacy.count_width(),
+            bar: self.bar_edit.shown(|| self.toolbar_now()),
+            glide: self.bar_edit.glide(),
             buttons: settings.window_buttons,
             slide,
             drops: if settings.tab_layout == TabLayout::Drops { &self.drop_list } else { &[] },
@@ -1526,6 +1686,12 @@ impl SonariApp {
     /// front. Elsewhere they are in their row: they are never out of sight.
     fn tabs_aside(&self) -> bool {
         self.prefs.settings.tab_layout == TabLayout::Vertical && self.prefs.settings.sidebar && self.groups.open.contains(&self.tabs.group())
+    }
+
+    /// Safari's toolbar has Downloads while there is any file in its list, coming or in: Clear takes
+    /// the button away with the last of them.
+    fn downloads_on_bar(&self) -> bool {
+        !self.library.downloads.is_empty()
     }
 
     /// Where everything is, for this kind of window.
@@ -1582,6 +1748,9 @@ impl SonariApp {
             // Where they always are.
             layout.lights = Layout::compute_with(LayoutInput { full_screen: false, ..self.layout_input(None) }, self.beside()).lights;
         }
+        if self.overview {
+            overview::strip_gives_way(&mut layout);
+        }
         self.layout = layout;
     }
 
@@ -1628,7 +1797,9 @@ impl SonariApp {
     fn sync_front(&mut self) {
         let front = (self.surface() == Surface::Web)
             .then(|| self.tabs.active_id())
-            .flatten();
+            .flatten()
+            // On its way into its tile, under the overview's toolbar.
+            .or_else(|| self.tiles.held().filter(|&id| self.overview && self.tabs.get(id).is_some()));
         let beside = self.beside_page();
         for id in [front, beside].into_iter().flatten() {
             self.wake_tab(id);
@@ -1656,7 +1827,7 @@ impl SonariApp {
 
     /// A page wants to open an app with the link `uri`: Sonari asks in its own sheet (the app's
     /// icon and name as Windows has them), or opens it at once for a site let do so.
-    fn open_app_asked(&mut self, window: &mut MakoAppWindow, tab: u64, uri: String, origin: String) {
+    fn open_app_asked(&mut self, window: &mut MakoAppWindow, tab: u64, uri: String, origin: String, clicked: bool) {
         let Some(scheme) = apps::scheme_of(&uri) else {
             return;
         };
@@ -1665,6 +1836,9 @@ impl SonariApp {
         } else {
             origin
         };
+        if is_magnet(&uri) {
+            return self.magnet_opened(window, tab, uri, &site, clicked);
+        }
         if !self.private && self.settings().opens_app(&site, &scheme) {
             opener::open(&uri);
             return;
@@ -1706,16 +1880,56 @@ impl SonariApp {
     }
 
     /// The engine's own process ended: a new one starts, the tab in front loads in it, and the
-    /// others when they are looked at.
+    /// others when they are looked at. One that ends again and again takes no page with it any more:
+    /// the one in front says so, until it is asked for.
     fn engine_lost(&mut self) {
+        let web = self.surface() == Surface::Web;
         self.reader.engine_lost();
         self.translation.engine_lost();
+        self.close_words();
         self.tips.lose_engine();
-        self.web.engine_lost();
+        let comes = self.web.engine_lost();
         self.files_lost();
         self.all_asleep();
+        match comes {
+            Return::Same if web => self.say(self.strings().page_crashed),
+            Return::Plain => {
+                crate::trouble::left_the_card();
+                if web {
+                    self.say(self.strings().pages_plain);
+                }
+            }
+            Return::Empty => {
+                crate::trouble::left_alone(true);
+                for id in [self.tabs.active_id(), self.beside_tab()].into_iter().flatten() {
+                    self.leave_broken(id);
+                }
+            }
+            Return::Same => {}
+        }
         self.sync_front();
         self.damage.mark(Damage::Full);
+    }
+
+    /// The page of tab `id` ended by itself: it is loaded again, once.
+    fn page_broke(&mut self, id: u64) {
+        let now = Instant::now();
+        self.page_breaks.retain(|_, breaks| breaks.is_recent(now));
+        if self.page_breaks.entry(id).or_default().count(now) > 1 {
+            crate::trouble::left_alone(false);
+            return self.leave_broken(id);
+        }
+        self.reload_tab(id);
+        if self.tabs.active_id() == Some(id) {
+            self.say(self.strings().page_crashed);
+        }
+    }
+
+    /// The page of tab `id`, which breaks each time it comes, does not come by itself any more.
+    fn leave_broken(&mut self, id: u64) {
+        if let Some(url) = self.engine_url(id) {
+            self.set_failed(id, Some(errors::Failed::of(&url, Some(errors::PageError::Broke))));
+        }
     }
 
     /// The swell of the drops follows the pointer while it is over the island (`None`: it left).
@@ -1859,7 +2073,7 @@ impl SonariApp {
             dark,
             self.scale,
         );
-        let glass = glass::panel_glass(geom.panel, geom.canvas, menu_look::radii(self.scale).0);
+        let glass = glass::panel_glass(geom.panel, geom.canvas, menu_look::popover_radii(self.scale).0);
         if let Some(layer) = self.card_layer.as_mut() {
             let _ = layer.show_panel(geom.canvas.x as i32, geom.canvas.y as i32, w as u32, h as u32, &self.card_pixels, Some(glass));
         }
@@ -1930,6 +2144,7 @@ impl SonariApp {
         menus::Around {
             others: !others.is_empty(),
             right: !right.is_empty(),
+            below: self.groups.menu_line.is_some(),
             stacked: self.stacked(id),
             can_leave: grouped || self.is_behind(id) || self.tabs.len() > 1,
             can_merge: self.shared.several(&self.kin()),
@@ -2014,6 +2229,14 @@ impl SonariApp {
 
     /// What the Start Page's widgets show may have changed.
     fn mark_widgets(&mut self) {
+        if let Some(editing) = &mut self.editing {
+            editing.views_due = true;
+        }
+        self.mark_moved();
+    }
+
+    /// The Start Page's widgets, or what is over them, are elsewhere, and show what they did.
+    fn mark_moved(&mut self) {
         self.widgets_due = true;
         self.damage.mark(Damage::Widgets);
     }
@@ -2030,7 +2253,7 @@ impl SonariApp {
             return self.persist_app(window);
         }
         if self.private {
-            return;
+            return self.persist_private_bar(window);
         }
         if self.moved_out && self.tabs.is_empty() {
             self.save_library();
@@ -2509,6 +2732,10 @@ impl SonariApp {
 
     /// A blank tab comes forward with its address field ready; any other with its page.
     fn after_switch(&mut self, window: &mut MakoAppWindow) {
+        // Closing one in the overview leaves it there, its search with the keyboard.
+        if self.overview {
+            return self.slide.settle();
+        }
         let blank = self.tabs.active().is_some_and(|tab| {
             editable_address(&tab.url).is_empty() && !tab.url.eq_ignore_ascii_case(SETTINGS_URL)
         });
@@ -2517,6 +2744,14 @@ impl SonariApp {
         } else {
             self.focus_page(window);
         }
+        // Another tab's address is there already: it goes nowhere.
+        self.slide.settle();
+    }
+
+    /// The field begins to be typed in, or is left: its address goes to its start, or back.
+    fn slide_address(&mut self) {
+        let goes = !self.reduced_motion() && self.layout.has_chrome() && !self.compact() && self.web_app.is_none();
+        self.slide.turn(self.field_focused, goes, Instant::now());
     }
 
     fn focus_address(&mut self, window: &mut MakoAppWindow) {
@@ -2533,6 +2768,7 @@ impl SonariApp {
         self.field = TextField::new(&text, ADDRESS_MOST);
         self.select_address();
         self.field_focused = true;
+        self.slide_address();
         self.completion = None;
         if self.overview {
             self.overview = false;
@@ -2542,20 +2778,6 @@ impl SonariApp {
         self.take_keyboard(window);
         self.mark_chrome();
         self.offer_start();
-    }
-
-    /// With the page's own address still in the field, or nothing, the list has what the Start Page
-    /// would: Favorites, and what is visited the most. On the Start Page they are there already.
-    fn offer_start(&mut self) {
-        if !self.settings().show_favorites_in_search || !self.field_focused || self.surface() != Surface::Web {
-            return;
-        }
-        let shown = self.library.favorites_in(self.start_folder()).unwrap_or_default();
-        self.lines = suggestions::at_rest(shown, &self.library, !self.private);
-        self.seek_line_icons();
-        self.selected = None;
-        self.rest_pointer();
-        self.list_dirty = true;
     }
 
     /// The keyboard comes to the window: now, or when what replaces the page in front is there.
@@ -2570,6 +2792,7 @@ impl SonariApp {
     fn blur_address(&mut self) {
         if self.field_focused {
             self.field_focused = false;
+            self.slide_address();
             self.completion = None;
             self.top_rests = None;
             self.web.drop_early(None);
@@ -2579,6 +2802,9 @@ impl SonariApp {
     }
 
     fn close_suggestions(&mut self) {
+        self.kept = None;
+        self.say_line(None);
+        self.close_start_card();
         if !self.lines.is_empty() || self.list.is_some() {
             self.lines.clear();
             self.selected = None;
@@ -2590,35 +2816,68 @@ impl SonariApp {
 
     /// What was typed changed: the Top Hit, the engine's suggestions and the list follow.
     fn typed(&mut self) {
+        self.slide.settle();
+        let completed = self.completion.is_some();
         self.update_completion();
         self.follow_top();
         let words = self.field.text().to_string();
         // An engine of the user's own has no suggestions to ask.
-        if self.settings().engine_suggestions && !self.searches_with_own() && !is_typed_address(&words) {
-            self.fetcher.ask(self.engine_here(), &words);
+        let asks = self.settings().engine_suggestions && !self.searches_with_own() && !is_typed_address(&words);
+        if asks && !words.trim().is_empty() {
+            self.fetcher.ask(self.engine_here(), &words, self.lang.code());
+            self.keep_list(completed);
         } else {
             self.fetcher.forget();
             self.engine_lines.clear();
+            self.refresh_suggestions();
         }
-        self.refresh_suggestions();
+    }
+
+    /// The list, or the card there, stays as it is until the engine answers, or for no more than
+    /// [`suggestions::ANSWERS_WITHIN`]. `completed`: the field was, with the Top Hit of that list.
+    fn keep_list(&mut self, completed: bool) {
+        if self.kept.is_none() {
+            let first = suggestions::first(&self.lines, completed, is_typed_address(&self.listed));
+            self.kept = Some(suggestions::Held::new(Instant::now(), &self.listed, first));
+            tab_groups::wake_in(suggestions::ANSWERS_WITHIN, self.web.wakes());
+        }
+        // A line of it was chosen for the words before.
+        self.list_dirty |= self.selected.take().is_some();
+        self.say_line(None);
+        self.rest_pointer();
+    }
+
+    /// The list is of what is typed now: the engine did not answer in time, or the keys go into it.
+    fn list_catches_up(&mut self) {
+        if self.kept.is_some() {
+            self.refresh_suggestions();
+        }
     }
 
     fn refresh_suggestions(&mut self) {
         let typed = self.field.text().to_string();
+        self.kept = None;
+        self.listed.clone_from(&typed);
         self.lines = if self.field_focused {
-            suggestions::lines(
-                &typed,
-                &self.library,
-                is_typed_address(&typed),
-                self.settings().sonari_suggestions,
-                &self.engine_lines,
-            )
+            let known = suggestions::Known {
+                library: &self.library,
+                engine: self.engine_here(),
+                strings: self.strings(),
+                now: now_secs(),
+                ours: self.settings().sonari_suggestions,
+                visited: self.settings().history_suggestions,
+            };
+            suggestions::lines(&typed, is_typed_address(&typed), &self.engine_lines, &known)
         } else {
             Vec::new()
         };
+        self.close_start_card();
         self.offer_quick(&typed);
+        suggestions::fit(&mut self.lines, self.layout.address, (self.layout.width, self.height as f32), self.scale);
         self.seek_line_icons();
+        self.fetcher.seek_pictures(&self.lines);
         self.selected = None;
+        self.say_line(None);
         self.rest_pointer();
         self.list_dirty = true;
         if typed.trim().is_empty() {
@@ -2641,15 +2900,40 @@ impl SonariApp {
         if self.private { self.settings().private_search_url(words) } else { self.settings().search_url(words) }
     }
 
-    /// `wikipedia sun`: the list offers to look for the sun there, under the search it is else.
+    /// The engine answered: its lines come into the list, and the one the person had chosen stays so.
+    fn engine_answered(&mut self, heard: suggestions::Heard) {
+        match heard {
+            suggestions::Heard::Lines(lines) => self.engine_lines = lines,
+            // It is not coming: of the ones before, only those that go on as typed are true.
+            suggestions::Heard::Nothing => {
+                let typed = self.field.text().trim();
+                self.engine_lines.retain(|line| typed_part(typed, &line.words) > 0);
+            }
+        }
+        // To fewer letters: it is what there is if the answer to these is late.
+        let waits = self.kept.is_some() && self.fetcher.awaits();
+        if waits || !self.field_focused {
+            return;
+        }
+        let was = self.selected.and_then(|n| self.lines.get(n)).map(|line| (line.kind, line.target.clone()));
+        let (pointed, said) = (self.pointed, self.said_line.is_some());
+        self.refresh_suggestions();
+        let there = was.and_then(|was| self.lines.iter().position(|line| line.kind == was.0 && line.target == was.1));
+        if there.is_some() {
+            (self.selected, self.pointed) = (there, pointed);
+            self.say_line(there.filter(|_| said));
+        }
+    }
+
+    /// `wikipedia sun`: the list offers to look for the sun there, over the search it is else.
     fn offer_quick(&mut self, typed: &str) {
         let Some(url) = self.settings().quick_url(typed).filter(|_| !self.lines.is_empty()) else {
             return;
         };
         let (site, words) = (site_key(&url).unwrap_or_default(), typed.trim().split_once(char::is_whitespace).map_or("", |(_, words)| words.trim()));
         let title = fill(self.strings().quick_line, &[&site, &words]);
-        let at = self.lines.iter().rposition(|line| line.group == suggestions::Group::Typed).map_or(0, |n| n + 1);
-        self.lines.insert(at, suggestions::Line { group: suggestions::Group::Typed, kind: SuggestionKind::Address, title, target: url });
+        let at = usize::from(self.lines.first().is_some_and(|line| line.group == suggestions::Group::TopHit));
+        self.lines.insert(at, Line::new(suggestions::Group::Site, SuggestionKind::Address, &title, &url));
     }
 
     /// A page's own search was used: that site is searched from the address field from now on.
@@ -2695,6 +2979,7 @@ impl SonariApp {
 
     /// Opens line `n` of the list: its page, or its search.
     fn open_line(&mut self, window: &mut MakoAppWindow, n: usize, new_tab: bool) {
+        self.say_line(None);
         let (Some(line), Some(url)) = (self.lines.get(n).cloned(), self.line_url(n)) else {
             return;
         };
@@ -2740,7 +3025,9 @@ impl SonariApp {
             return;
         }
         self.list_dirty = false;
+        self.start_card_geom = None;
         self.show_find();
+        self.show_zoom();
         let welcome = self.show_welcome();
         if self.show_privacy() || self.show_sheet() {
             return;
@@ -2749,7 +3036,10 @@ impl SonariApp {
             self.under_welcome();
             return;
         }
-        if self.show_site_panel() || self.show_translate_card() || self.show_favorites_menu() {
+        if self.show_bar_sheet() || self.show_print_sheet() {
+            return;
+        }
+        if self.show_site_panel() || self.show_translate_card() || self.show_favorites_menu() || self.show_start_edit() {
             return;
         }
         if self.top_layer.is_none() {
@@ -2757,9 +3047,11 @@ impl SonariApp {
         }
         if self.downloads_open
             && let Some(button) = self.layout.downloads.filter(|_| self.layout.has_chrome())
+            && let Some(geom) = self.downloads_geom()
         {
+            self.download_list.scroll = self.download_list.scroll.clamp(0.0, geom.most_scroll);
+            self.ask_folder_icon();
             let items = &self.library.downloads.items;
-            let geom = downloads_view::geometry(button, self.layout.width, self.scale, items);
             let (w, h) = (geom.canvas.width.max(1.0) as usize, geom.canvas.height.max(1.0) as usize);
             self.list_pixels.resize(w * h, 0);
             let palette = self.tokens_on(self.top_layer.as_ref());
@@ -2767,24 +3059,28 @@ impl SonariApp {
             let side = (32.0 * self.scale).round() as u32;
             let icons: Vec<Option<shell_core::IconBitmap>> = items
                 .iter()
-                .take(downloads_view::MOST_ROWS)
-                .map(|d| {
+                .zip(&geom.rows)
+                .map(|(d, (_, row, _))| {
                     use shell_ports::FileIconPort;
+                    if row.bottom() < geom.list.y || row.y > geom.list.bottom() {
+                        return None;
+                    }
                     match self.file_icons.get(&d.path) {
                         Some(own) => Some(own.clone()),
+                        None if downloads_view::is_folder(d) => self.file_icons.get(opener::FOLDER).cloned(),
                         None => self.type_icons.get_extension_icon(downloads_view::extension(&d.name), side),
                     }
                 })
                 .collect();
             self.download_hover = self.download_hover.and_then(|hit| geom.still(hit));
-            let hover = match self.download_hover {
+            // The line the keys chose is lit, or the one that is held down.
+            let lit = self.carry.download.or(self.download_hover.filter(|_| self.download_list.by_keys));
+            let lit = match lit {
                 Some(DownloadHit::Item(id, _)) => geom.rows.iter().find(|(n, ..)| *n == id).map(|(_, row, _)| *row),
-                Some(DownloadHit::ShowAll) => Some(geom.foot),
                 _ => None,
             }
             .map(|r| RectF::new(r.x - geom.canvas.x, r.y - geom.canvas.y, r.width, r.height));
-            self.pill_owner(PillOwner::Downloads);
-            self.pill.aim(hover, !self.reduced_motion());
+            self.pill.aim(lit);
             self.scene.draw_downloads(
                 &mut self.list_pixels,
                 &geom,
@@ -2797,54 +3093,51 @@ impl SonariApp {
                 dark,
                 self.scale,
             );
-            let glass = glass::panel_glass(geom.panel, geom.canvas, menu_look::radii(self.scale).0);
+            let glass = glass::panel_glass(geom.panel, geom.canvas, mac_popover::RADIUS * self.scale);
             let Some(layer) = self.top_layer.as_mut() else {
                 return;
             };
-            let _ = layer.show_panel(geom.canvas.x as i32, geom.canvas.y as i32, w as u32, h as u32, &self.list_pixels, Some(glass));
+            let _ = layer.show_balloon(Hung::Downloads, button, Place::of(geom.canvas), &self.list_pixels, glass);
             self.list = None;
             self.popover_panel = Some(geom.panel);
             return;
         }
         self.downloads_open = false;
+        if self.show_start_card() {
+            return;
+        }
         if !self.field_focused || self.lines.is_empty() || !self.layout.has_chrome() {
             self.list = None;
             self.popover_panel = None;
-            self.pill.reset();
+            self.pill.aim(None);
             self.show_status();
             return;
         }
+        // The window may be lower than when the lines were found.
+        suggestions::fit(&mut self.lines, self.layout.address, (self.layout.width, self.height as f32), self.scale);
+        self.selected = self.selected.filter(|&n| n < self.lines.len());
         let geom = suggestions::geometry(self.layout.address, self.layout.width, self.scale, &self.lines);
         let (w, h) = (geom.canvas.width.max(1.0) as usize, geom.canvas.height.max(1.0) as usize);
         self.list_pixels.resize(w * h, 0);
         let palette = self.tokens_on(self.top_layer.as_ref());
-        let strings = sonari_strings_in(self.lang);
-        let set = &self.prefs.settings;
-        let own = set.chosen_custom().filter(|_| self.searches_with_own());
-        let engine_name = own.map_or_else(|| self.engine_here().name().to_string(), |c| c.name.clone());
-        self.scene.draw_suggestions(
-            &mut self.list_pixels,
-            &geom,
-            &self.lines,
-            self.selected.or_else(|| suggestions::first(&self.lines, self.completion.is_some())),
-            &engine_name,
-            strings,
-            &self.site_icons,
-            &palette,
-            self.scale,
-        );
-        let glass = glass::panel_glass(geom.panel, geom.canvas, menu_look::radii(self.scale).0);
+        let engine = self.engine_name();
+        let look = suggestions::Look {
+            typed: self.kept.as_ref().map_or_else(|| self.field.text(), |kept| kept.typed.as_str()),
+            lit: self.lit_line(),
+            engine: &engine,
+            strings: sonari_strings_in(self.lang),
+            icons: &self.site_icons,
+            pictures: self.fetcher.pictures(),
+            palette: &palette,
+            scale: self.scale,
+        };
+        self.scene.draw_suggestions(&mut self.list_pixels, &geom, &self.lines, &look);
+        let glass = glass::panel_glass(geom.panel, geom.canvas, start_card::RADIUS * self.scale);
         let Some(layer) = self.top_layer.as_mut() else {
             return;
         };
-        let _ = layer.show_panel(
-            geom.canvas.x as i32,
-            geom.canvas.y as i32,
-            w as u32,
-            h as u32,
-            &self.list_pixels,
-            Some(glass),
-        );
+        let place = Place { x: geom.canvas.x as i32, y: geom.canvas.y as i32, width: w as u32, height: h as u32 };
+        let _ = layer.show_as(Manner::AtOnce, place, &self.list_pixels, glass);
         self.popover_panel = Some(geom.panel);
         self.list = Some(geom);
     }
@@ -2870,7 +3163,7 @@ impl SonariApp {
 
     /// The Top Hit's completion of what was typed, when Sonari Suggestions are on.
     fn update_completion(&mut self) {
-        self.completion = None;
+        (self.completion, self.completes) = (None, None);
         if !self.settings().sonari_suggestions
             || self.field.selection().is_some()
             || self.field.cursor() != self.field.len()
@@ -2878,10 +3171,66 @@ impl SonariApp {
             return;
         }
         let typed = self.field.text();
-        let list = suggest(typed, &self.library, is_typed_address(typed));
+        let list = suggest(typed, &self.library, is_typed_address(typed), self.settings().history_suggestions);
         if let Some(top) = list.first().filter(|s| s.kind == SuggestionKind::TopHit) {
             self.completion = completion(typed, &top.target);
+            self.completes = Some(Line::new(suggestions::Group::TopHit, top.kind, &top.title, &top.target));
         }
+    }
+
+    /// The field shows the words of line `n` of the list; the typed text is kept, so none gives it
+    /// back untouched.
+    fn say_line(&mut self, n: Option<usize>) {
+        if self.said_line != n {
+            self.said_line = n;
+            self.mark_chrome();
+        }
+    }
+
+    /// The pointer left the list: the field has the typed words again, unless the keys chose, and
+    /// Enter opens what it says.
+    fn unsay_pointed(&mut self) {
+        if self.pointed && !self.lines.is_empty() {
+            self.pointed = false;
+            self.selected = None;
+            self.list_dirty = true;
+            self.say_line(None);
+        }
+    }
+
+    /// The line Enter opens.
+    fn lit_line(&self) -> Option<usize> {
+        self.selected.or_else(|| match &self.kept {
+            Some(kept) => kept.first,
+            None => suggestions::first(&self.lines, self.completion.is_some(), is_typed_address(self.field.text())),
+        })
+    }
+
+    /// The Top Hit is not completed any more: neither the field nor the list says that Enter opens it.
+    fn refuse_completion(&mut self) {
+        if self.completion.take().is_some() {
+            self.list_dirty = true;
+            self.follow_top();
+        }
+        self.mark_chrome();
+    }
+
+    /// The name of what this window searches with.
+    fn engine_name(&self) -> String {
+        let own = self.prefs.settings.chosen_custom().filter(|_| self.searches_with_own());
+        own.map_or_else(|| self.engine_here().name().to_string(), |own| own.name.clone())
+    }
+
+    /// What the field says past what is typed in it, while the list is open.
+    fn said(&self) -> Option<suggestions::Said> {
+        if !self.field_focused || (self.lines.is_empty() && self.kept.is_none()) || self.field.selection().is_some() {
+            return None;
+        }
+        let typed = self.field.text();
+        let chosen = self.said_line.and_then(|n| self.lines.get(n));
+        let top = self.completes.as_ref().zip(self.completion.as_deref());
+        let with = fill(self.strings().suggest_engine, &[&self.engine_name()]);
+        Some(suggestions::said(typed, chosen, top, is_typed_address(typed), &with))
     }
 
     /// The Top Hit that Enter would open is loaded once nothing was typed for a moment, in a tab
@@ -2912,12 +3261,14 @@ impl SonariApp {
     }
 
     fn commit_address(&mut self, window: &mut MakoAppWindow, new_tab: bool) {
+        self.say_line(None);
         let mut typed = self.field.text().to_string();
         let completed = self.completion.take().inspect(|rest| typed.push_str(rest)).is_some();
         let Some(url) = shell_core::sonari::resolve_typed_by(&typed, |words| self.search_for(words)) else {
             return;
         };
         if self.opens_elsewhere(window, &url) {
+            self.torrents_by_hand();
             return self.focus_page(window);
         }
         let id = match self.tabs.active_id() {
@@ -3042,14 +3393,29 @@ impl SonariApp {
         let set = self.settings();
         let engine = set.chosen_custom().map_or_else(|| set.search_engine.name().to_string(), |c| c.name.clone());
         let history = self.tabs.get(tab).map_or((false, false), |t| (t.can_back, t.can_forward));
-        let target = &web::MenuTarget { translate: self.translate_state(), hides: self.hides(), capture: self.settings().captures.keys, halves: !self.is_app(), ..target.clone() };
-        let builder = menus::page_context_menu(self.strings(), target, items, &engine, set.show_develop, history);
+        let target = &web::MenuTarget {
+            translate: self.translate_state(),
+            hides: self.hides(),
+            capture: self.settings().captures.keys,
+            halves: !self.is_app(),
+            loading: self.tabs.get(tab).is_some_and(|t| t.loading),
+            places: if self.is_app() { Default::default() } else { self.open_places() },
+            ..target.clone()
+        };
+        let mut builder = menus::page_context_menu(self.strings(), target, items, &engine, set.show_develop, history);
+        if target.kind == web::TargetKind::Image && set.mako_passwords && !self.private
+            && let Some(host) = self.vault_host(tab)
+        {
+            builder.separator().item(self.strings().vault_setup, shell_ui::WebIcon::Shield, None, Action::VaultSetup(host));
+        }
         if builder.entries.is_empty() {
             return self.web.answer(request, dialog::Answer::Cancel);
         }
         window.release_pointer();
         self.savable = may_download::savable(items, target);
         self.page_menu = Some(request);
+        self.translation.clicked = at;
+        self.hint_words(window, target.selection.as_deref().unwrap_or_default());
         self.pending_menu = Some(builder.pending(at, AnchorPlacement::Cursor));
     }
 
@@ -3068,6 +3434,7 @@ impl SonariApp {
             self.top_layer.as_mut(),
             self.picks.layer.as_mut(),
             self.find_layer.as_mut(),
+            self.zoom_layer.as_mut(),
             self.card_layer.as_mut(),
             self.ghost_layer.as_mut(),
             self.popup_layer.as_mut(),
@@ -3150,8 +3517,12 @@ impl SonariApp {
         if dark != self.host_dark {
             self.host_dark = dark;
             window.set_dark_mode(dark);
+            self.turning = Some(Instant::now() + TURNING);
+            self.under_turned();
+            self.web.ask_tints();
         }
         self.host_deeper = self.prefs.settings.deeper_dark;
+        self.access = crate::mac_menu::Access::of_system();
         window.set_glass(self.appearance.glass, dark);
         self.sync_backdrop();
         self.sync_motion();
@@ -3181,6 +3552,134 @@ impl SonariApp {
         self.persist(window);
     }
 
+    /// A dark-glass slider moved in Settings or on the update page: the setting is the same one
+    /// wherever it was moved. The mouse says so far more often than the screen shows a frame, and
+    /// to take up all the settings each time, write them and tell the other windows held each one
+    /// back: only the glass follows, once a frame, and the rest once it is still (`keep_glass`).
+    fn apply_glass_slider(&mut self, at: glass_slider::At, fraction: f32) {
+        let before = (self.prefs.settings.glass_opacity, self.prefs.settings.glass_border);
+        at.set_in(&mut self.prefs.settings, fraction);
+        if (self.prefs.settings.glass_opacity, self.prefs.settings.glass_border) == before {
+            return;
+        }
+        self.glass_due = true;
+        self.glass_moved = Some(Instant::now());
+    }
+
+    /// The pointer moves with a glass slider held, in Settings or on the update page. True when one
+    /// was held.
+    fn drag_glass_slider(&mut self, x: f32) -> bool {
+        if let Some((at, track)) = self.pref_drag {
+            let fraction = if track.width > 0.0 { ((x - track.x) / track.width).clamp(0.0, 1.0) } else { 0.0 };
+            self.pref_knob.track_pointer(Instant::now(), x);
+            self.apply_glass_slider(at, fraction);
+            return true;
+        }
+        if let Some((at, track)) = self.welcome.active_slider() {
+            let fraction = if track.width > 0.0 { ((x - track.x) / track.width).clamp(0.0, 1.0) } else { 0.0 };
+            self.welcome.track_slider(x);
+            self.apply_glass_slider(at, fraction);
+            return true;
+        }
+        false
+    }
+
+    /// What is drawn with the glass has it as the settings tune it now. What no one looks at while
+    /// a slider moves (the Start Page, under the update page or behind Settings) waits for
+    /// `keep_glass`. False when it had it.
+    fn wear_glass(&mut self) -> bool {
+        let tune = material::Tune::from_settings(self.prefs.settings.glass_opacity, self.prefs.settings.glass_border);
+        material::set_tune(tune);
+        if self.tune_applied == tune {
+            return false;
+        }
+        self.tune_applied = tune;
+        self.scene.forget_glass();
+        self.welcome.turn_glass();
+        // It is drawn with the lists.
+        self.list_dirty = true;
+        true
+    }
+
+    /// One frame of a glass slider that moves, here or in another window.
+    fn step_glass(&mut self) {
+        if !self.wear_glass() {
+            return;
+        }
+        self.prefs_changed();
+        if self.is_settings() {
+            self.damage.mark(Damage::Full);
+        } else if self.layout.sidebar.is_some() || self.overview {
+            // Those are of the same glass, past the bars.
+            self.damage.mark(Damage::Redraw);
+        } else {
+            self.mark_chrome();
+        }
+    }
+
+    /// After a frame of a glass slider that moves: the other windows are told of it, and what it is
+    /// at is kept once it is still.
+    fn tell_glass(&mut self, window: &mut MakoAppWindow) {
+        if self.glass_moved.is_none() {
+            return;
+        }
+        if self.glass_told != self.tune_applied {
+            self.glass_told = self.tune_applied;
+            let set = &self.prefs.settings;
+            self.shared.order(together::Order::Glass { from: window.hwnd(), glass: (set.glass_opacity, set.glass_border) });
+        }
+        let held = self.pref_drag.is_some() || self.pref_knob_motion.is_some() || self.pref_knob.is_moving() || self.welcome.slides();
+        if self.glass_moved.is_some_and(|moved| !held && moved.elapsed() >= GLASS_KEPT_AFTER) {
+            self.keep_glass(window);
+        }
+    }
+
+    /// The glass is left as it is: it is written, and everything there is has it.
+    fn keep_glass(&mut self, window: &mut MakoAppWindow) {
+        if self.glass_moved.take().is_none() {
+            return;
+        }
+        self.glass_due = false;
+        self.wear_glass();
+        // The Start Page is a whole picture: too much to draw again at each step of the slider.
+        self.start_shot = None;
+        self.settings_changed(window);
+        self.prefs_changed();
+        self.damage.mark(Damage::Full);
+    }
+
+    /// A glass slider moves in another window.
+    fn see_glass(&mut self, window: &mut MakoAppWindow, (opacity, border): (f32, f32)) {
+        for set in [&mut self.prefs.settings, &mut self.settings_known] {
+            (set.glass_opacity, set.glass_border) = (opacity, border);
+        }
+        self.glass_seen = true;
+        self.step_glass();
+        self.paint(window);
+    }
+
+    /// One frame of the Settings slider knob's spring, while it is held or settling.
+    fn step_pref_knob(&mut self, now: Instant) {
+        let drag = self.pref_drag.map(|(at, _)| at);
+        let moved = self.pref_knob.step(now, drag, self.scale);
+        let motion = self.pref_knob.motion();
+        if moved || motion != self.pref_knob_motion {
+            self.pref_knob_motion = motion;
+            self.damage.mark(Damage::Full);
+        }
+    }
+
+    /// The Settings glass slider was let go: it stays where it is and its knob settles.
+    fn release_pref_slider(&mut self, window: &mut MakoAppWindow, x: f32) -> bool {
+        if self.pref_drag.take().is_none() {
+            return false;
+        }
+        self.pref_knob.track_pointer(Instant::now(), x);
+        window.release_pointer();
+        self.damage.mark(Damage::Full);
+        true
+    }
+
     /// They changed in another window: they do here too, but for the sidebar, which each window
     /// opens and closes for itself.
     fn follow(&mut self, window: &mut MakoAppWindow, settings: &SonariSettings, pins: &together::Pins) {
@@ -3206,8 +3705,14 @@ impl SonariApp {
             // It says the profile's name, which may be another by now.
             self.sync_title(window);
         }
+        // A glass slider let go there moved here already, but for what waited for it to be still.
+        let glass = std::mem::take(&mut self.glass_seen);
+        if glass {
+            self.start_shot = None;
+            self.damage.mark(Damage::Full);
+        }
         // The other window has just written them.
-        if self.sync_pages() || changed {
+        if self.sync_pages() || changed || glass {
             self.paint(window);
         }
     }
@@ -3215,6 +3720,13 @@ impl SonariApp {
     fn take_up_settings(&mut self) {
         self.animate_next = true;
         night::set(self.prefs.settings.deeper_dark);
+        if self.wear_glass() {
+            self.start_shot = None;
+            self.damage.mark(Damage::Full);
+        }
+        if self.startup_entry != self.prefs.settings.start_with_windows {
+            self.startup_entry = autostart::choose(self.prefs.settings.start_with_windows);
+        }
         shortcuts::set(&self.prefs.settings.keys);
         if self.editing.is_some() {
             // Its panel tells two of them.
@@ -3530,7 +4042,7 @@ impl SonariApp {
         self.ghost_pixels.resize(cw * ch, 0);
         let palette = self.tokens_on(self.ghost_layer.as_ref().filter(|_| inside && lifted.is_none()));
         let icon = self.icons.get(&tab.id).cloned();
-        let label = tab.label(self.strings().new_tab);
+        let label = tab.label(self.strings().page_start);
         if let Some(look) = lifted {
             let page = self.previews.get(&tab.id);
             self.scene.draw_lifted(&mut self.ghost_pixels, cw, ch, RectF::new(pad, pad, w, h), look, &label, icon.as_ref(), page, &palette, s);
@@ -3605,6 +4117,7 @@ impl SonariApp {
         self.store_zoom(&url, next);
         self.web.set_zoom(id, next);
         self.persist(window);
+        self.tell_zoom(window);
     }
 
     fn store_zoom(&mut self, url: &str, zoom: f64) {
@@ -3619,8 +4132,9 @@ impl SonariApp {
 
     fn add_to_reading_list(&mut self) {
         if let Some(tab) = self.tabs.active() {
-            let (url, title) = (tab.url.clone(), tab.title.clone());
+            let (id, url, title) = (tab.id, tab.url.clone(), tab.title.clone());
             self.read_later(&url, &title);
+            self.web.get_summary(id, url);
         }
     }
 
@@ -3639,7 +4153,7 @@ impl SonariApp {
         match list {
             Some(list) if !open || self.sidebar_list != Some(list) => {
                 self.prefs.settings.sidebar = true;
-                self.sidebar_list = Some(list);
+                self.show_side_list(Some(list));
             }
             _ => self.prefs.settings.sidebar = !open,
         }
@@ -3647,28 +4161,6 @@ impl SonariApp {
         self.relayout();
     }
 
-    fn toggle_overview(&mut self, window: &mut MakoAppWindow) {
-        self.overview = !self.overview;
-        self.overview_scroll = 0.0;
-        if self.overview {
-            self.end_naming(true);
-            self.side_leaves_keyboard();
-            self.blur_address();
-            window.take_keyboard_focus();
-            self.picture_overview();
-        }
-        self.sync_front();
-        self.damage.mark(Damage::Full);
-    }
-
-    /// Asks for a picture of each page the overview shows.
-    fn picture_overview(&mut self) {
-        for tab in self.tabs.all() {
-            if !is_own_page(&tab.url) {
-                self.web.capture(tab.id);
-            }
-        }
-    }
 
     fn copy_link(&self, id: u64) {
         let tab = if id == 0 {
@@ -3730,6 +4222,9 @@ impl SonariApp {
             return;
         }
         if self.is_locked() && !matches!(command, Command::NewWindow | Command::NewPrivateWindow | Command::Settings) {
+            return;
+        }
+        if self.overview && matches!(command, Command::Back | Command::Forward) {
             return;
         }
         let active = self.tabs.active_id();
@@ -3837,11 +4332,7 @@ impl SonariApp {
             },
             Command::FindNext => self.find_step(true),
             Command::FindPrevious => self.find_step(false),
-            Command::Print => {
-                if let Some(id) = active {
-                    self.web.print(id);
-                }
-            }
+            Command::Print => self.print_page(window),
             Command::SaveAs => {
                 if let Some(id) = active {
                     self.saving = self.tabs.get(id).map(|tab| may_download::Saving::new(id, tab.url.clone()));
@@ -3906,10 +4397,10 @@ impl SonariApp {
         }
         match action {
             Action::NewTab => self.new_tab(window),
+            Action::Edit(edit) => self.edit_address(window, edit),
             Action::NewWindow => self.open_window(self.private),
             Action::NewPrivateWindow => self.open_window(true),
             Action::SwitchProfile(profile) => self.switch_profile(window, profile),
-            Action::ManageProfiles => self.open_settings(window, Pane::Profiles),
             Action::ProfileWindow(profile) => {
                 self.shared.order(together::Order::Open(together::Opening { profile, ..Default::default() }));
             }
@@ -3920,6 +4411,7 @@ impl SonariApp {
             Action::Halves(asked) => self.halve(window, asked),
             Action::MergeWindows => self.shared.order(together::Order::Merge { window: window.hwnd() }),
             Action::ReopenTab => self.run(window, Command::ReopenTab),
+            Action::ReopenNth(n) => self.reopen_nth(window, n),
             Action::Reload(id) => self.reload_tab(id),
             Action::Duplicate(id) => {
                 if let Some(url) = self.tabs.get(id).map(|t| t.url.clone()) {
@@ -3976,12 +4468,14 @@ impl SonariApp {
             Action::Run(command) => self.run(window, command),
             Action::ReadOn(theme) => self.read_on(window, theme),
             Action::ReadIn(font) => self.read_in(window, font),
-            Action::SiteSettings => self.toggle_site_panel(window),
+            Action::SiteSettings => self.toggle_site_panel(window, site_panel::Door::PageMenu),
             Action::PrivacyReport => self.open_report(window),
             Action::SitePermission(kind, value) => self.permit_site(window, kind, value),
+            Action::Device(kind, n) => self.take_device(window, kind, n),
             Action::Settings => self.open_settings_at(window, None),
             Action::Extension(action) => self.extension_act(window, action),
             Action::ToggleSidebar => self.turn_sidebar(window, None),
+            Action::SideView(view) => self.set_side_view(window, view),
             Action::Groups(action) => self.group_act(window, action),
             Action::ToggleFavoritesBar => self.run(window, Command::ToggleFavoritesBar),
             Action::ToggleStatusBar => self.run(window, Command::ToggleStatusBar),
@@ -3990,6 +4484,7 @@ impl SonariApp {
             Action::Listen(act) => self.listen_act(window, act),
             Action::ShowHidden => self.show_hidden(window),
             Action::Translate(act) => self.translate_act(window, act),
+            Action::TranslateWords { text, editable } => self.translate_words(window, text, editable),
             Action::ClearHistory => {
                 self.library.clear_history();
                 self.history_selected.clear();
@@ -4002,6 +4497,19 @@ impl SonariApp {
                 self.forget_form_entries(None);
             }
             Action::Widgets(command) => self.widget_command(window, command),
+            Action::Start(act) => self.start_act(window, act),
+            Action::CustomizeBar => self.open_bar_sheet(window),
+            Action::Press(hit) => self.click_bar(window, hit),
+            Action::CountTrackers(on) => {
+                self.prefs.settings.tracker_count = Some(on);
+                self.settings_changed(window);
+            }
+            Action::MuteOthers(on) => self.mute_others(window, on),
+            Action::BringTab(id) => {
+                if let Some(index) = self.tabs.index_of(id) {
+                    self.select_tab(window, index);
+                }
+            }
             Action::ClearHistorySince(since) => {
                 self.library.remove_since(since);
                 self.history_selected.clear();
@@ -4024,6 +4532,8 @@ impl SonariApp {
             Action::Pref(key, n) => self.pick_pref(window, key, n),
             Action::SheetFolder(n) => self.pick_sheet_folder(n),
             Action::SheetLogin(n) => self.pick_sheet_login(n),
+            Action::TorrentFolder(n) => self.pick_torrent_folder(n),
+            Action::Printing(pick) => self.print_picked(window, pick),
             Action::ShowFavorites => self.run(window, Command::ShowFavorites),
             // Answered where the menu closes.
             Action::PageCommand(_) | Action::PickOption(_) => {}
@@ -4037,6 +4547,11 @@ impl SonariApp {
             Action::CopyText(text) => {
                 use mako_ui::widgets::text_field::Clipboard;
                 crate::app_kit::clipboard::SystemClipboard.set_text(&text);
+            }
+            Action::Respell(word) => {
+                if let Some(id) = self.tabs.active_id() {
+                    self.web.write_over(id, &word);
+                }
             }
             Action::SearchFor(words) => {
                 let url = self.search_for(&words);
@@ -4059,12 +4574,18 @@ impl SonariApp {
                 self.run(window, Command::Reload);
             }
             Action::PageBack => self.run(window, Command::Back),
+            Action::GoTo(tab, entry) => self.web.go_to_entry(tab, entry),
             Action::PageForward => self.run(window, Command::Forward),
             Action::PageReload => self.run(window, Command::Reload),
             Action::RestartToUpdate => self.ask_restart(window),
             Action::AddToReadingList => self.add_to_reading_list(),
             Action::EmailLink => self.email_link(),
             Action::EmailAddress(url) => opener::open(&format!("mailto:?body={}", encode_query(&url).replace('+', "%20"))),
+            Action::VaultSetup(host) => {
+                if self.settings().mako_passwords && self.tabs.active_id().and_then(|id| self.vault_host(id)).as_ref() == Some(&host) {
+                    vault::open("setup", &host);
+                }
+            }
             Action::UsePicture(source, want) => self.use_picture(&source, want),
             Action::Open { url, new_tab } => self.open_entry(window, &url, new_tab),
             Action::RemoveReading(n) => {
@@ -4072,9 +4593,9 @@ impl SonariApp {
                     self.change_reading_list(|library| library.remove_from_reading_list(&url));
                 }
             }
-            Action::MarkRead(n) => {
+            Action::MarkRead(n, read) => {
                 if let Some(url) = self.library.reading_list.get(n).map(|r| r.url.clone()) {
-                    self.change_reading_list(|library| library.mark_read(&url));
+                    self.change_reading_list(|library| library.set_read(&url, read));
                 }
             }
             Action::RemoveVisit(url) => {
@@ -4092,9 +4613,12 @@ impl SonariApp {
         self.sleep_idle_tabs();
         self.close_old_tabs(window);
         self.lock_answered(window);
+        self.secret_answered(window);
+        self.vault_arrived(window);
         self.preload_top();
         self.keep_articles();
         self.waited_enough(window);
+        self.waited_for_words(window);
         if let Some(appearance) = self.look.changed() {
             self.mako_changed(window, appearance);
         }
@@ -4125,12 +4649,16 @@ impl SonariApp {
             }
         }
         self.identity_arrived(window);
-        if let Some(list) = self.fetcher.take() {
-            self.engine_lines = list;
-            if self.field_focused {
-                self.refresh_suggestions();
-            }
+        while let Some(heard) = self.fetcher.take() {
+            self.engine_answered(heard);
         }
+        if self.kept.as_ref().is_some_and(|kept| kept.is_over(Instant::now())) {
+            self.list_catches_up();
+        }
+        if self.fetcher.take_pictures() && !self.lines.is_empty() {
+            self.list_dirty = true;
+        }
+        self.take_touch_icons();
         for note in self.web.take_notes() {
             let front = self.tabs.active_id();
             self.start_due = true;
@@ -4149,16 +4677,28 @@ impl SonariApp {
                         self.mark_chrome();
                     }
                 }
+                Note::Awaits { id } => {
+                    if let Some(tab) = self.tabs.get_mut(id) {
+                        tab.loading = true;
+                    }
+                    if Some(id) == front {
+                        self.progress.start();
+                        self.mark_chrome();
+                    }
+                }
                 Note::Starting { id } => {
                     self.drop_sheets(id);
+                    self.print_page_gone(window, id);
                     self.forms_page_changed(id);
                     self.identity_tab_closed(id);
                     self.asked.remove(&id);
+                    self.kept_popups.remove(&id);
                     self.told.remove(&id);
+                    self.given.remove(&id);
                     if self.site_panel.as_ref().is_some_and(|p| p.tab == id) {
                         self.close_site_panel();
                     }
-                    if self.translation.card.as_ref().is_some_and(|card| card.tab == id) {
+                    if self.translation.card.as_ref().is_some_and(|card| card.tab == id) || self.translation.words.as_ref().is_some_and(|card| card.tab == id) {
                         self.close_translate_card();
                     }
                     if self.find.as_ref().is_some_and(|b| b.tab == id) {
@@ -4202,6 +4742,7 @@ impl SonariApp {
                     if ok {
                         self.article_came(id);
                         self.page_done(id);
+                        self.seek_touch_icon(id);
                     }
                     if !ok && offline::did_not_come(status) && self.show_copy(id) {
                         continue;
@@ -4247,6 +4788,7 @@ impl SonariApp {
                     self.mark_chrome();
                 }
                 Note::Title { id, title } => {
+                    let title = self.title_said(id, title);
                     if Some(id) == front {
                         self.title_counts(window, &title);
                     }
@@ -4280,6 +4822,12 @@ impl SonariApp {
                         self.mark_chrome();
                     }
                 }
+                // No tab has anything of it to show.
+                Note::Popup(popup) if is_magnet(&popup.url) => {
+                    let (tab, uri, clicked) = (popup.tab, popup.url.clone(), popup.user);
+                    popup.refuse();
+                    self.open_app_asked(window, tab, uri, String::new(), clicked);
+                }
                 Note::Popup(popup) => {
                     let mods = crate::app_window::current_modifiers();
                     let asked = popups::Asked { user: popup.user, middle: popup.middle, size: popup.size };
@@ -4307,7 +4855,12 @@ impl SonariApp {
                         self.blur_address();
                     }
                 }
-                Note::CloseAsked { id } => self.close_tab(window, id),
+                Note::CloseAsked { id } => {
+                    if !self.print_holds(id) {
+                        self.close_tab(window, id);
+                    }
+                }
+                Note::PrintAsked { id } => self.print_asked(window, id),
                 Note::Leaves { url } => self.show_in_sonari(&url),
                 Note::ToApp { app, url } => self.open_web_app(&app, Some(url)),
                 Note::Notice(notice) => self.notice_came(*notice),
@@ -4386,6 +4939,9 @@ impl SonariApp {
                     {
                         self.store_zoom(&url, zoom);
                         self.persist(window);
+                        if self.tabs.active_id() == Some(id) {
+                            self.tell_zoom(window);
+                        }
                     }
                 }
                 Note::Weighed(weights) => self.tabs_weighed(weights),
@@ -4393,14 +4949,12 @@ impl SonariApp {
                     // The tab may have closed or left while it was decoded.
                     if let Some(image) = image.filter(|_| self.tabs.get(id).is_some()) {
                         self.previews.insert(id, image);
+                        self.picture_came(id);
                     }
                     if self.card.is_some_and(|c| c.open) {
                         self.card_dirty = true;
                     }
                     self.bar.picture_came(id);
-                    if self.overview {
-                        self.damage.mark(Damage::Full);
-                    }
                 }
                 Note::Status { id, text } => {
                     self.status = (!text.is_empty()).then_some((id, text));
@@ -4425,11 +4979,18 @@ impl SonariApp {
                 Note::Ask(ask) if self.retries.contains_key(&ask.tab) => self.web.answer(ask.request, dialog::Answer::Cancel),
                 Note::Ask(ask) => self.ask(window, ask),
                 Note::Extensions(list) => self.extensions_listed(list),
-                Note::Warns { id } => self.set_failed(id, None),
+                Note::Devices(there) => self.devices_found(there),
+                Note::Stands { id, what } => {
+                    let before = self.surface();
+                    self.failure_told(id, what);
+                    self.keyboard_after(window, before);
+                }
                 Note::Began { id, failed } => {
                     let url = self.engine_url(id).filter(|_| failed);
                     let failed = url.map(|url| errors::Failed::coming(&url, self.errors.get(&id)));
+                    let before = self.surface();
                     self.set_failed(id, failed);
+                    self.keyboard_after(window, before);
                     self.privacy_page_began(id);
                     self.reader_page_began(id);
                     self.translation_page_began(id);
@@ -4443,6 +5004,7 @@ impl SonariApp {
                 }
                 Note::Reader { id, can, open } => self.reader_said(id, can, open),
                 Note::Translation { id, told } => self.translation_said(id, told),
+                Note::Words { id, said } => self.words_said(window, id, said),
                 Note::Hiding { id, what } => self.hiding_said(window, id, what),
                 Note::Consent { id, closed } => self.notice_closed(id, closed),
                 Note::Aloud { id, what } => self.aloud_said(id, what),
@@ -4467,13 +5029,18 @@ impl SonariApp {
                 Note::AppEmptied { id, site } => self.app_emptied(&id, site),
                 Note::Offer { id, head, manifest } => self.offer_came(id, &head, &manifest),
                 Note::OfferIcon { id, url, bytes } => self.offer_icon_came(id, &url, bytes),
+                Note::TouchIcon { site, bytes } => self.touch_icon_came(site, bytes),
+                Note::Summary { url, said } => self.change_reading_list(|library| {
+                    library.summarize_reading(&url, &said);
+                }),
                 Note::Picture { source, want, picture, .. } => self.picture_read(window, &source, want, picture),
-                Note::OpenApp { id, uri, origin } => self.open_app_asked(window, id, uri, origin),
+                Note::OpenApp { id, uri, origin, clicked } => self.open_app_asked(window, id, uri, origin, clicked),
+                Note::Torrent(news) => self.torrent_news(window, news),
                 Note::Beside { url, front } => self.open_beside(window, &url, front),
-                Note::PopupBlocked => {
-                    self.say(self.strings().popup_blocked);
-                }
+                Note::Trail { id, forward, pages } => self.trail_came(id, forward, &pages),
+                Note::PopupBlocked { id, url } => self.popup_kept(id, url),
                 Note::Crashed { id, engine } => {
+                    self.print_page_gone(window, id);
                     if engine {
                         // Every page went with the engine (each says so): the first word restarts
                         // it, and every tab loads again when it is looked at. The others' words
@@ -4484,10 +5051,9 @@ impl SonariApp {
                     } else if self.retries.contains_key(&id) {
                         self.retry_failed(window, id, shell_core::sonari::downloads::Stopped::Unknown);
                     } else {
-                        self.reload_tab(id);
-                    }
-                    if Some(id) == front {
-                        self.say(self.strings().page_crashed);
+                        let before = self.surface();
+                        self.page_broke(id);
+                        self.keyboard_after(window, before);
                     }
                 }
                 Note::DownloadStarted { key, page, url, path, total } => self.download_started(window, key, page, &url, &path, total),
@@ -4501,10 +5067,14 @@ impl SonariApp {
                 }
                 Note::Coming { id, request, page, url } => self.may_download(window, may_download::Coming { request, tab: id, page, file: url }),
                 Note::Tint { id, color } => {
-                    match color {
+                    let before = match color {
                         Some(color) => self.tints.insert(id, color),
                         None => self.tints.remove(&id),
                     };
+                    if before != color && self.turning.is_some_and(|until| Instant::now() < until) {
+                        // What was seen of it is in the colours it had.
+                        self.under_repainted(id);
+                    }
                     if Some(id) == front {
                         self.mark_chrome();
                         self.list_dirty = true;
@@ -4521,16 +5091,13 @@ impl SonariApp {
                     }
                 }
                 note @ (Note::Scrolled { .. } | Note::Shot { .. }) => self.heard_scroll(note),
-                Note::EnvironmentMade(_) | Note::PageMade { .. } | Note::CursorSaid { .. } => {}
+                Note::Fingers { id, by } => {
+                    if self.tabs.active_id() == Some(id) && self.web.felt_fingers() {
+                        self.pinch_overview(window, by, (0.0, 0.0));
+                    }
+                }
+                Note::EnvironmentMade(_) | Note::PageMade { .. } | Note::CursorChanged { .. } | Note::CursorSaid { .. } => {}
             }
-        }
-    }
-
-    /// The pill starts afresh in a popover other than the one it was in.
-    fn pill_owner(&mut self, owner: PillOwner) {
-        if self.pill_in != Some(owner) {
-            self.pill.reset();
-            self.pill_in = Some(owner);
         }
     }
 
@@ -4554,13 +5121,13 @@ impl SonariApp {
     }
 
     fn needs_animation(&self) -> bool {
-        self.pill.moving()
+        self.slide.moves()
             || self.glide.moving()
-            || self.forms.moving()
-            || self.identity.moving()
+            || self.tiles.pinched()
             || self.reload_spun.is_some()
             || self.star_at.is_some()
             || self.drag_scroll().is_some()
+            || self.hand.pulls()
             || self.spinning()
             || self.chrome_anim.is_animating()
             || self.progress.shown
@@ -4569,14 +5136,27 @@ impl SonariApp {
             || self.adder.moving()
             || self.site_panel.as_ref().is_some_and(|p| p.flip.is_moving())
             || self.translation.card.as_ref().is_some_and(translate_card::Card::moving)
+            || self.translation.words.as_ref().is_some_and(words_card::Card::moving)
+            || self.zoom_told.is_some_and(|told| told.rolls())
             || self.buttons.is_moving()
             || self.transitions.moving()
             || self.halves.waits()
+            || self.side_panel.moving()
+            || self.sections_moving()
+            || self.line_drag.as_ref().is_some_and(widgets::line_drag::LineDrag::moving)
             || self.web.tells_later()
             || self.bar.moving()
             || self.ext_buttons.moving()
+            || self.bar_edit.moving()
+            || self.print.moving()
+            || self.held.waits()
+            || self.privacy.count_waits()
             || self.prefs_turning()
             || self.prefs_nav.moving()
+            || self.pref_drag.is_some()
+            || self.glass_moved.is_some()
+            || self.pref_knob_motion.is_some()
+            || self.pref_knob.is_moving()
             || self.fade.moving()
             || self.drop_lens.value != self.drop_lens.target
             || self.drop_lens.velocity != 0.0
@@ -4584,6 +5164,8 @@ impl SonariApp {
             || self.privacy.moving()
             || self.welcome.moving()
             || self.private_page.moving()
+            || self.failure_moving()
+            || self.torrent_turns()
             || self.editing.as_ref().is_some_and(widgets::editing::Editing::moving)
     }
 
@@ -4591,9 +5173,26 @@ impl SonariApp {
         let dt = self
             .last_tick
             .map_or(1.0 / 120.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+        if let Some(last) = self.last_tick {
+            crate::trouble::moved(now.duration_since(last));
+        }
         self.last_tick = Some(now);
+        if self.slide.step(now) {
+            self.mark_chrome();
+        }
+        if self.side_panel.step(now) {
+            self.damage.mark(Damage::Redraw);
+        }
+        self.step_sections(now, dt);
+        self.step_line(dt);
         if self.prefs_nav.moving() {
             self.step_prefs(dt);
+        }
+        if self.pref_drag.is_some() || self.pref_knob_motion.is_some() || self.pref_knob.is_moving() {
+            self.step_pref_knob(now);
+        }
+        if std::mem::take(&mut self.glass_due) {
+            self.step_glass();
         }
         if self.transitions.moving() {
             let motion = mako_ui::motion::MotionPreference::from_reduced(self.reduced_motion());
@@ -4606,7 +5205,7 @@ impl SonariApp {
             if sliding || released {
                 self.place_page();
                 // What hangs from the page's top goes with it.
-                self.list_dirty |= self.find_geom.is_some() || self.hide_geom.is_some() || self.listen_geom.is_some();
+                self.list_dirty |= self.find_geom.is_some() || self.hide_geom.is_some() || self.listen_geom.is_some() || self.zoom_geom.is_some();
                 // Until all is still (the tabs settle a little after the bar) things only move.
                 let moving = self.transitions.moving();
                 self.damage.mark(if moving { Damage::Slide } else { Damage::Full });
@@ -4615,9 +5214,14 @@ impl SonariApp {
             }
         }
         self.step_half();
+        self.step_choosing(dt);
         self.step_glide(dt);
+        self.step_overview(dt, now);
+        self.step_torrent(now);
         self.step_bar(dt);
         self.step_extension_buttons(dt);
+        self.step_bar_edit(dt);
+        self.step_print(dt);
         if self.privacy.step(dt) {
             self.list_dirty = true;
         }
@@ -4628,10 +5232,7 @@ impl SonariApp {
             self.private_page.step(dt);
             self.damage.mark(Damage::Widgets);
         }
-        if self.pill.moving() {
-            self.pill.step(dt);
-            self.list_dirty = true;
-        }
+        self.step_failure(dt);
         if let Some(card) = self.card.as_mut()
             && !card.open
             && card.since.elapsed() >= drops_view::CARD_DWELL
@@ -4645,12 +5246,6 @@ impl SonariApp {
             // Viscous, as the Dock's glass: up quickly, back without a bounce.
             self.drop_lens.step(dt, tidal_glass::math::SpringParams { stiffness: 420.0, damping: 38.0 });
             self.mark_chrome();
-        }
-        if self.forms.moving() {
-            self.forms.step(dt);
-        }
-        if self.identity.moving() {
-            self.identity.step(dt);
         }
         if let Some(at) = self.star_at {
             if at.elapsed() >= favorites::STAR_POP {
@@ -4697,95 +5292,24 @@ impl SonariApp {
             self.list_dirty |= panel.step(now);
         }
         self.step_translate_card(dt);
+        if let Some(told) = self.zoom_told.as_mut().filter(|told| told.rolls()) {
+            told.step(dt);
+            self.list_dirty = true;
+        }
         if !self.needs_animation() {
             self.last_tick = None;
         }
     }
 
-    /// The tab overview is beside the sidebar, whose Tab Groups can be gone through in it.
-    fn overview_area(&self) -> RectF {
-        let page = self.layout.whole();
-        RectF::new(page.x, page.y, self.layout.width - page.x, page.height)
-    }
 
-    fn overview_geom(&self) -> OverviewGeom {
-        overview_geometry(self.overview_area(), self.scale, self.tabs.len(), self.overview_scroll)
-    }
-
-    /// The sidebar's lines: the window's tabs, the Tab Groups, then the saved lists, the one
-    /// open with its items under it (History grouped by day).
+    /// The sidebar's lines: the window's tabs, the Tab Groups and the saved lists, or the list that
+    /// is open in the place of all of them.
     fn sidebar_lines(&self) -> Vec<SideLine> {
-        let t = self.strings();
-        let line = |row, entry: Entry, glyph: Option<Sign>| SideLine {
-            row,
-            entry,
-            glyph,
-            selected: false,
-            expanded: false,
-            depth: 0,
-        };
-        let header = |title: &str| line(SideRow::Header, Entry::new(title, ""), None);
-        let mut lines = self.group_lines();
-        lines.push(header(t.sidebar_saved));
-        for (list, title, mark) in [
-            (SidebarList::Bookmarks, t.sidebar_bookmarks, Icon::Book),
-            (SidebarList::ReadingList, t.sidebar_reading_list, Icon::Glasses),
-            (SidebarList::History, t.sidebar_history, Icon::Clock),
-        ] {
-            let open = self.sidebar_list == Some(list);
-            let mut l = line(SideRow::Saved(list), Entry::new(title, ""), Some(Sign::Mark(mark)));
-            l.expanded = open;
-            lines.push(l);
-            if !open {
-                continue;
-            }
-            let empty = match list {
-                SidebarList::Bookmarks => self.library.favorites.is_empty(),
-                SidebarList::ReadingList => self.library.reading_list.is_empty(),
-                SidebarList::History => self.library.history.is_empty(),
-            };
-            if empty {
-                lines.push(line(SideRow::Nothing, Entry::new(t.sidebar_empty, ""), None));
-            }
-            match list {
-                SidebarList::Bookmarks => {
-                    self.favorite_lines(&self.library.favorites, 0, &mut lines);
-                    lines.push(line(SideRow::AllFavorites, Entry::new(t.fav_show_all, ""), Some(Sign::Mark(Icon::Book))));
-                }
-                SidebarList::ReadingList => {
-                    for (n, r) in self.library.reading_list.iter().enumerate() {
-                        let mut e = Entry::new(&r.title, &r.url);
-                        e.detail = display_address(&r.url);
-                        e.dimmed = r.read;
-                        lines.push(line(SideRow::Item(list, n), e, None));
-                    }
-                }
-                SidebarList::History => {
-                    let day = 24 * 60 * 60;
-                    let now = now_secs();
-                    let today = now - now.rem_euclid(day);
-                    let mut last = "";
-                    for (n, visit) in self.library.history.iter().take(200).enumerate() {
-                        let heading = if visit.last >= today {
-                            t.history_today
-                        } else if visit.last >= today - day {
-                            t.history_yesterday
-                        } else {
-                            t.history_earlier
-                        };
-                        if heading != last {
-                            lines.push(header(heading));
-                            last = heading;
-                        }
-                        lines.push(line(SideRow::Item(list, n), Entry::new(&visit.title, &visit.url), None));
-                    }
-                    lines.push(line(SideRow::AllHistory, Entry::new(t.history_show_all, ""), Some(Sign::Mark(Icon::Clock))));
-                    if !self.library.history.is_empty() {
-                        lines.push(line(SideRow::ClearHistory, Entry::new(t.clear_history, ""), Some(Sign::Letter(cup::TRASH))));
-                    }
-                }
-            }
+        if let Some(list) = self.sidebar_list {
+            return self.panel_lines(list);
         }
+        let mut lines = self.group_lines();
+        self.saved_lines(&mut lines);
         lines
     }
 
@@ -4799,13 +5323,16 @@ impl SonariApp {
         }
     }
 
-    fn sidebar_geom(&self) -> Option<(SidebarGeom, Vec<SideLine>)> {
+    fn sidebar_geom(&mut self) -> Option<(SidebarGeom, Vec<SideLine>)> {
         let area = self.layout.sidebar?;
-        let lines = self.sidebar_lines();
-        Some((
-            sidebar_geometry(area, self.layout.toolbar.height, self.scale, &lines, self.sidebar_scroll),
-            lines,
-        ))
+        self.groups.sees(self.tabs.active().map(|t| (t.id, t.url.as_str())));
+        let mut lines = self.sidebar_lines();
+        side_panel::measure(&mut self.scene.text, &mut lines, area.width, self.scale);
+        let mut geom = sidebar_geometry(area, self.layout.toolbar.height, self.scale, &lines, self.sidebar_scroll);
+        if let Some(n) = lines.iter().position(|line| line.row == SideRow::Which) {
+            geom.split = side_panel::split_at(&mut self.scene.text, &lines[n], geom.rows[n], self.scale);
+        }
+        Some((geom, lines))
     }
 
     /// The History page's list, built again only when the history, the words, the period or the
@@ -4943,6 +5470,7 @@ impl SonariApp {
     /// The Downloads page laid out, with the files' own icons asked for once each.
     fn downloads_page_geom(&mut self) -> downloads_page::PageGeom {
         let side = (52.0 * self.scale).round() as u32;
+        self.ask_folder_icon();
         let there = |d: &&shell_core::sonari::downloads::Download| d.state == DownloadState::Completed && !d.missing;
         self.file_icons.ask(self.library.downloads.items.iter().filter(there).map(|d| d.path.clone()), side);
         let strings = self.strings();
@@ -5033,18 +5561,24 @@ impl SonariApp {
             } else if due && moved {
                 self.refresh_views(&mut data);
             }
-            let geom = self.start_geom(&data);
+            let mut geom = self.start_geom(&data);
+            if self.back_to_start_end(geom.height) {
+                geom = self.start_geom(&data);
+            }
             (data, geom)
         });
         let private = (surface == Surface::Private).then(|| {
             let t = self.strings();
             private_page::geometry(&mut self.scene.text, t, self.layout.page, self.scale, self.lock.locked())
         });
-        let overview = (surface == Surface::Overview).then(|| self.overview_geom());
+
         let sidebar = self.sidebar_geom();
         if let Some((geom, lines)) = &sidebar {
             for (line, rect) in lines.iter().zip(&geom.rows) {
                 if line.glyph.is_none() && rect.bottom() > geom.list.y && rect.y < geom.list.bottom() {
+                    if line.large.is_some() {
+                        self.seek_start_icon(&line.entry.url);
+                    }
                     self.seek_icon(&line.entry.url);
                 }
             }
@@ -5062,8 +5596,7 @@ impl SonariApp {
         let favorites = (surface == Surface::Favorites).then(|| self.favorites_page_geom());
         let error = self.front_error().cloned().map(|failed| {
             let t = self.strings();
-            // While why is not known there is nothing to say.
-            failed.why.map(|why| errors::geometry(&mut self.scene.text, t, why, &failed.what, self.layout.page, self.scale)).unwrap_or_default()
+            errors::geometry(&mut self.scene.text, t, &failed, self.layout.page, self.scale)
         });
         Surfaces {
             error,
@@ -5072,7 +5605,6 @@ impl SonariApp {
             favorites,
             start,
             private,
-            overview,
             sidebar,
             prefs,
             ready: true,
@@ -5084,6 +5616,7 @@ impl SonariApp {
         let mut anew = false;
         let reload_turn = self.reload_turn();
         let drop_drag = self.drop_drag();
+        let said = self.said();
         // The held tab: how far it is drawn from its place in the row.
         let held_drag = match (self.drag.filter(|d| d.moved), self.held_x()) {
             (Some(d), Some(x)) if self.layout.mode != TabLayout::Drops => {
@@ -5094,9 +5627,7 @@ impl SonariApp {
         };
         let drag_torn = self.torn_off();
         let len = self.width.max(1) as usize * self.height.max(1) as usize;
-        if self.frame.len() != len {
-            self.frame.resize(len, 0);
-        }
+        resize_picture(&mut self.frame, len);
         let palette = self.palette();
         let dark = self.dark();
         let s = self.scale;
@@ -5123,34 +5654,32 @@ impl SonariApp {
             }
         }
         let credit = surfaces.start.as_ref().and_then(|_| self.space_credit());
-        let (start, overview, sidebar, prefs) =
-            (&surfaces.start, &surfaces.overview, &surfaces.sidebar, &surfaces.prefs);
+        let (start, sidebar, prefs) = (&surfaces.start, &surfaces.sidebar, &surfaces.prefs);
         let favorites = self.favorites(self.layout.favorites.len());
+        let taking = self.tile_taking();
         let held = self.fav_held.filter(|h| h.moved);
         let fav_over = held.and_then(|h| h.over).or(self.carry.over_favorites());
         let page_words = (surface == Surface::Favorites).then(|| self.favorites_view_words());
         let history = self.can_step();
         let start_name = self.start_name();
-        let overview_at = self.overview_area();
+
         // The star: lit when the page is a favorite, there when it can be one.
-        let star = self.tabs.active().and_then(|t| {
+        let one = !self.overview;
+        let star = self.tabs.active().filter(|_| one).and_then(|t| {
             let known = self.library.is_favorite(&t.url);
             (known || self.page_to_add().is_some()).then_some(known)
         });
         let star_pop = self.star_pop();
-        let overview_tabs: Vec<Entry> = self
-            .tabs
-            .all()
-            .iter()
-            .map(|t| Entry::new(&t.label(strings.new_tab), &t.url))
-            .collect();
 
-        let permits = self.permits_here();
+        let permits = if one { self.permits_here() } else { Vec::new() };
         let shield = (self.privacy.panel_open(), self.shield_lit());
         let in_front = self.tabs.active().map_or("", |tab| tab.url.as_str());
-        let extensions = self.ext_buttons.shown(in_front, !self.chrome_state.focused);
-        let reader_mark = self.reader_mark();
-        let translate_mark = self.translate_mark();
+        let extensions = self.ext_buttons.shown(&self.layout.extensions, in_front, !self.chrome_state.focused);
+        let bar_off = self.bar_off();
+        let (others, popups) = (self.others_sound(), self.popups_here());
+        let editing_bar = self.bar_edit.editing().then(|| self.bar_edit.shown(|| self.toolbar_now()));
+        // In the overview the toolbar says nothing of the page that was in front.
+        let (reader_mark, translate_mark) = if one { (self.reader_mark(), self.translate_mark()) } else { Default::default() };
         let adder_shown = self.adder_shown();
         let reading = self.reader_back();
         let prefs_was = self.prefs_was();
@@ -5159,8 +5688,23 @@ impl SonariApp {
             self.scene.text.measure_width(credit, FontFace::Regular, credit_size) + 8.0 * s
         });
         let (face, tone, side_tone) = (self.face(dark), self.page_tone(dark), self.side_tone(dark));
+        // Over a Start Page of one colour, that is the toolbar's in the dark as well.
+        let flat = surface == Surface::Start && tone.is_none() && self.background_now().is_one_colour();
         let app_title = self.app_title();
+        let doubted = self.tabs.active().is_some_and(|tab| self.is_doubted(&tab.url));
+        let failure = {
+            let press = |hit: Option<PageHit>| hit.and_then(|hit| if let PageHit::Failure(press) = hit { Some(press) } else { None });
+            let front = self.front_error();
+            errors::Look {
+                hovered: press(self.page_hover),
+                pressed: press(self.page_pressed),
+                ring: front.and_then(|failed| failed.ring),
+                more: front.map_or(0.0, |failed| failed.more.value),
+            }
+        };
         let beside = self.beside_tab().map(|id| (id, self.surface_of(id) == Surface::Web, self.beside_name(id)));
+        let reached = self.reached();
+        let under_tiles = self.overview_ground();
         let mut root = Canvas::new(&mut self.frame, self.width as usize, self.height as usize);
         let mut canvas = root.with_clip(ClipRect {
             x0: dirty.x,
@@ -5172,7 +5716,7 @@ impl SonariApp {
             return anew;
         }
         let page = self.layout.page;
-        let floor = if self.private { night::dusk(0xFF_1E1E22) } else { palette.background | 0xFF00_0000 };
+    let floor = if self.private { night::dusk(material::PRIVATE_BOTTOM) } else { palette.background | 0xFF00_0000 };
         if let (Some(cut), Some((id, engines, name))) = (&self.layout.cut, &beside) {
             self.halves.draw_floor(&mut canvas, cut, floor, &palette, s);
             if *engines {
@@ -5213,19 +5757,24 @@ impl SonariApp {
                             pictures: self.live.pictures(),
                             cover: self.live.cover(),
                             credit: credit.as_deref(),
-                            glassy: self.start_backdrop.as_ref().is_some_and(|b| b.1.glassy),
                             inks: Some(&self.start_inks),
+                            pressed: self.page_pressed.filter(|hit| self.page_hover == Some(*hit)).or(taking),
+                            links: self.start_links.shown(),
                         },
                         credit: credit_w,
                     };
-                    let over_at = kept.as_ref().map_or((page.x, page.y), |k| k.by);
                     match (kept, &self.start_shot) {
-                        (Some(kept), Some(shot)) => painter.show(&mut canvas, page, geom, shot, kept.by, self.page_hover),
+                        (Some(kept), Some(shot)) => painter.show(&mut canvas, page, geom, shot, kept.by, self.start_scroll, self.page_hover),
                         _ => painter.paint(&mut canvas, page, (page.x, page.y), geom, data, self.page_hover, StartLayer::Whole),
                     }
+                    if let Some((rect, radius)) = reached.and_then(|hit| widgets::reach::ring(geom, hit, s)) {
+                        canvas.with_clip(ClipRect::from_rect_f(page)).focus_ring(rect, radius, mako_ui::color::with_alpha(palette.blue, 0.75), s);
+                    }
                     if let Some(editing) = &self.editing {
-                        let (picture, look) = (painter.picture, painter.look);
-                        painter.scene.draw_over(&mut canvas, page, (data, geom), picture, over_at, &look, &editing.shown, &editing.previews, self.appearance.glass);
+                        let look = painter.look;
+                        let plate = crate::glass_plate::PlateLook { scale: s, dark, access: self.access };
+                        self.start_panes.carried.is_of(self.start_shot.as_ref().map(|shot| &shot.key));
+                        painter.scene.draw_over(&mut canvas, page, (data, geom), (&mut self.start_panes, &plate), &look, &editing.shown, &editing.previews, self.appearance.glass);
                     }
                 }
                 (Surface::Private, _, _) if surfaces.private.is_some() => {
@@ -5242,10 +5791,10 @@ impl SonariApp {
                     errors::draw(
                         &mut canvas,
                         &mut self.scene.text,
-                        strings,
+                        &mut self.scene.large,
                         geom,
                         page,
-                        self.page_hover == Some(PageHit::Retry),
+                        failure,
                         &palette,
                         self.appearance.glass,
                         s,
@@ -5353,6 +5902,7 @@ impl SonariApp {
                             said: self.prefs_nav.said(),
                             pressed: self.prefs_nav.pressed,
                             focus: self.prefs_nav.focus(),
+                            slider_motion: self.pref_knob_motion,
                             veil: self.prefs_nav.veil(),
                             geom,
                             hovered: self.pref_hover,
@@ -5376,33 +5926,15 @@ impl SonariApp {
             let engines = (surface == Surface::Web, beside.as_ref().is_some_and(|(_, engines, _)| *engines));
             halves::Halves::draw_edges(&mut canvas, cut, engines, floor, &palette, s);
         }
-        if let Some(geom) = overview {
-            let previews: Vec<Option<&IconBitmap>> = self
-                .tabs
-                .all()
-                .iter()
-                .map(|t| self.previews.get(&t.id))
-                .collect();
-            self.scene.draw_overview(
-                &mut canvas,
-                overview_at,
-                geom,
-                &overview_tabs,
-                self.tabs.active_index(),
-                &previews,
-                strings.overview_title,
-                &self.site_icons,
-                self.page_hover,
-                self.prefs.settings.close_at_end,
-                &palette,
-                dark,
-                s,
-            );
+        if surface == Surface::Overview {
+            self.tiles.draw_flat(&mut canvas, self.overview_scroll, under_tiles);
         }
         if let (Some((geom, lines)), Some(area)) = (sidebar, self.layout.sidebar) {
             let mut look = group_side::SideLook::of(&self.groups, self.carry.over_side(), self.chrome_state.focused);
             look.beside = beside.as_ref().map(|(id, ..)| *id);
             look.tone = side_tone;
+            look.find = Some((&self.side_panel.find, self.side_panel.finds));
+            look.shift = self.side_panel.shifted(Instant::now());
             self.scene.draw_sidebar(
                 &mut canvas,
                 area,
@@ -5427,19 +5959,43 @@ impl SonariApp {
             .and_then(|id| self.tints.get(&id).copied())
             // Until its page says one, the app's own.
             .or_else(|| self.web_app.as_ref()?.app.color);
-        // From one colour to the next, never a jump.
-        let base = palette.background | 0xFF00_0000;
+        // From one colour to the next, never a jump. A dark web page that gives no usable colour
+        // (a light page, a gradient, a photo) uses Safari's measured neutral band 29; the Sonari
+        // pages and private windows keep the window's own ground.
+        let dark_web = matches!(surface, Surface::Web | Surface::Overview) && !self.private && self.web_app.is_none() && dark;
+        let base = match (dark_web, flat && dark) {
+            (true, _) => fade::NEUTRAL_BAND,
+            (_, true) => start_slide::page_ground(true),
+            _ => palette.background | 0xFF00_0000,
+        };
         // The Reader's back goes on into the toolbar, whatever the page's own colour.
         let back = reading.filter(|_| !self.private);
         let own = tone.map(|(colour, _)| colour);
         self.fade.aim(own.or(back).or(tint.map(|t| night::under(fade::toolbar_tint(base, t, dark), dark))).unwrap_or(base));
+        if self.turning.is_some_and(|until| Instant::now() < until) {
+            self.fade.settle();
+        }
         let shown = self.fade.now();
-        let tint = (!self.private && shown != base).then_some(shown);
+        let tint = (!self.private && (dark_web || (flat && dark) || shown != base)).then_some(shown);
+        // Safari changes the band and the track at once, while the capsule/tab glass springs
+        // after them (overshooting a little); the scene gets both colours.
+        let material = self.fade.material();
+        let chrome_tint = tint.map(|_| material);
         let (chrome_palette, chrome_dark) = match tint {
             // A profile's colour says by itself what is read on it.
             Some(_) if tone.is_some_and(|(_, deep)| deep != dark) => (tokens(&self.appearance, !dark), !dark),
             _ if tone.is_some() => (palette, dark),
-            Some(tint) => (tokens(&self.appearance, is_dark_color(tint)), is_dark_color(tint)),
+            // Safari tints a page only when its colour sits on this appearance's side of the
+            // dark cut (see `fade::toolbar_tint`), so a page tint never flips the chrome palette:
+            // an emerald page in dark keeps dark ink and glass even though its relative luminance
+            // would read as a light colour. A web app keeps its own declared colour's appearance.
+            Some(tint) if self.web_app.is_some() => (tokens(&self.appearance, is_dark_color(tint)), is_dark_color(tint)),
+            // In light appearance Safari chooses the material by the page's colour, not by the
+            // system's: a dark page keeps the dark chrome (band, dark capsules, dark active tab,
+            // light ink), while a bright page gets the light material with dark ink. The cut is
+            // the one dark uses (`fade::page_is_dark`).
+            Some(tint) if !dark && tone.is_none() && fade::page_is_dark(tint) => (tokens(&self.appearance, true), true),
+            Some(_) => (palette, dark),
             None => (palette, dark),
         };
         let view = View {
@@ -5451,9 +6007,10 @@ impl SonariApp {
             tabs: &self.tabs,
             field: &self.field,
             field_focused: self.field_focused,
-            completion: self.completion.as_deref(),
+            slide: self.slide.shown(Instant::now()),
+            said: said.as_ref(),
             hovered: self.hovered,
-            progress: self.progress.shown(),
+            progress: self.progress.shown().filter(|_| one),
             spin: self.spin_epoch.elapsed().as_secs_f32() * 1.25 % 1.0,
             reload_turn,
             private: self.private,
@@ -5461,8 +6018,9 @@ impl SonariApp {
             show_icons: self.prefs.settings.website_icons_in_tabs,
             always_titles: self.prefs.settings.always_show_titles,
             full_address: self.prefs.settings.show_full_address,
+            doubted,
             add_extension,
-            site_panel_open: self.site_panel.is_some(),
+            site_door: self.site_panel.as_ref().map(|p| p.door),
             permits,
             star,
             star_pop,
@@ -5481,12 +6039,14 @@ impl SonariApp {
             translate_open: self.translation.card.is_some(),
             adder: adder_shown,
             overview: self.overview,
-            downloads: (!self.library.downloads.is_empty()).then(|| {
+            // Wherever there is a place for the button there is the button.
+            downloads: self.layout.downloads.map(|_| {
                 let got = self.library.downloads.items.iter().filter(|d| d.is_active()).map(|d| d.received).sum();
                 (self.library.downloads.any_active(), self.library.downloads.overall(), got)
             }),
             app: app_title.as_deref(),
             tint,
+            chrome_tint,
             buttons: &self.buttons,
             glass: self.appearance.glass,
             asleep: &self.asleep,
@@ -5494,7 +6054,15 @@ impl SonariApp {
             lens: (self.drop_lens.value > 0.001).then_some((self.drop_lens_x, self.drop_lens.value)),
             drop_drag,
             drag_torn,
-            sliding: self.transitions.sidebar_sliding(),
+            sliding: self.transitions.sidebar_sliding() || self.bar_edit.glide().is_some(),
+            toolbar: toolbar_edit::BarView {
+                off: &bar_off,
+                editing: editing_bar.as_ref(),
+                hole: self.bar_edit.hole(),
+                count: self.privacy.count_text(),
+                others,
+                popups,
+            },
             bar: self.bar.shown(self.pressed),
             start: start_buttons::StartView {
                 name: &start_name,
@@ -5503,14 +6071,17 @@ impl SonariApp {
                 focus: self.groups.ring.filter(|_| self.active),
                 face,
                 side_dark: Some(dark),
+                side_tone,
+                flat,
             },
         };
         self.under.band = (scene::band_colours(&view, &chrome_palette).1, chrome_dark);
+        self.under.side = (pages::side_sheet(side_tone, dark), dark);
         self.scene
             .draw_chrome(&mut canvas, &self.layout, &view, &chrome_palette, chrome_dark);
         self.surfaces = surfaces;
         if !matches!(damage, Damage::Chrome) {
-            self.front_drawn = self.tabs.active_id().filter(|_| surface != Surface::Web).map(|id| (id, page));
+            self.front_drawn = self.tabs.active_id().filter(|_| !matches!(surface, Surface::Web | Surface::Overview)).map(|id| (id, page));
         }
         if let Some(card) = self.translation.card.as_mut() {
             card.go_with(self.scene.translate_chip);
@@ -5520,9 +6091,14 @@ impl SonariApp {
 
     /// Puts on screen what changed, then does what waited for it.
     fn paint(&mut self, window: &mut MakoAppWindow) {
+        self.tell_glass(window);
+        self.end_pinch(window);
+        self.meet_overview(window);
         self.draw(window);
+        self.overview_goes_on(window);
         self.show_under();
         self.leave_page(window);
+        self.overview_rests();
         self.prepare_start(window);
         self.web.tell_hidden();
     }
@@ -5564,7 +6140,11 @@ impl SonariApp {
         self.sync_reader();
         self.sync_translation();
         self.follow_popup();
+        self.count_trackers();
+        self.long_press(window);
+        self.page_held(window);
         self.keep_field();
+        self.words_keep_place();
         self.show_suggestions();
         self.show_picks(window);
         if self.card.is_some_and(|c| !c.still_there(&self.tabs)) {
@@ -5587,6 +6167,7 @@ impl SonariApp {
         if self.layout.cut.is_some() != self.pair_shown().is_some() {
             self.relayout();
         }
+        let began = Instant::now();
         let damage = std::mem::take(&mut self.damage);
         self.start_due |= damage == Damage::Full;
         let (w, h) = (self.width as i32, self.height as i32);
@@ -5599,6 +6180,7 @@ impl SonariApp {
                 return;
             }
             Damage::Full | Damage::Redraw | Damage::Slide => ScreenRect::new(0, 0, w, h),
+            Damage::Page => within(self.scrolled_part(), w, h),
             Damage::Chrome => {
                 let chrome = if self.is_bare() {
                     RectF::new(0.0, 0.0, self.width as f32, prefs_form::CHROME * self.scale)
@@ -5608,12 +6190,16 @@ impl SonariApp {
                 ScreenRect::new(0, 0, w, (chrome.bottom().ceil() as i32).min(h))
             }
             Damage::Widgets => {
-                let face = self.surfaces.private.as_ref().map(|geom| vec![geom.face]);
+                let face = self.surfaces.private.as_ref().map(|geom| (vec![geom.face], None));
+                let mut drawn = None;
                 match face.or_else(|| self.renew_widgets()) {
-                    Some(parts) => rects.extend(parts.iter().map(|&r| within(r, w, h)).filter(|r| !r.is_empty())),
+                    Some((parts, all)) => {
+                        rects.extend(parts.iter().map(|&r| within(r, w, h)).filter(|r| !r.is_empty()));
+                        drawn = all.filter(|_| !rects.is_empty()).map(|all| within(all, w, h));
+                    }
                     None => rects.push(ScreenRect::new(0, 0, w, h)),
                 }
-                rects.iter().copied().reduce(around).unwrap_or(ScreenRect::new(0, 0, 0, 0))
+                rects.iter().copied().chain(drawn).reduce(around).unwrap_or(ScreenRect::new(0, 0, 0, 0))
             }
         };
         if rect.is_empty() {
@@ -5631,21 +6217,27 @@ impl SonariApp {
         // The glass of a page that is shown is kept ready for its widgets to move.
         let shown = self.start_backdrop.as_ref().filter(|_| self.surface() == Surface::Start);
         self.backdrops.set_shown(shown.map(|(key, _)| &key.cover));
+        window.set_glass_width(self.layout.seen_through());
         match window.present_rects(self.width, self.height, &self.frame, &rects) {
             Ok(()) => {
+                crate::trouble::drew(began.elapsed());
                 self.present_failures = 0;
                 self.frames_drawn = self.frames_drawn.saturating_add(1);
             }
             Err(_) => {
                 self.damage = Damage::Full;
                 self.present_failures = self.present_failures.saturating_add(1);
-                if self.present_failures >= PRESENT_ATTEMPTS {
+                // Drawn without the glass there is nothing simpler left to turn to: the window stays, and
+                // goes on trying, as whatever it lacks (memory) comes back.
+                if self.present_failures >= PRESENT_ATTEMPTS && window.has_glass_backdrop() {
                     window.request_close();
+                } else {
+                    window.paint_soon();
                 }
             }
         }
-        // The page has its place, and the last frame is out.
-        if self.hold.is_none() {
+        // The page and the tabs have their places, and the last frame is out.
+        if self.hold.is_none() && !self.bar.gliding() {
             self.ahead = None;
         }
         window.set_animating(self.needs_animation());
@@ -5655,6 +6247,17 @@ impl SonariApp {
             window.wake_handle().wake();
         }
     }
+}
+
+/// `pixels` has `len` from now on. What a much larger window needed is given back.
+fn resize_picture(pixels: &mut Vec<u32>, len: usize) {
+    if pixels.len() == len {
+        return;
+    }
+    if pixels.capacity() > len.saturating_mul(2) {
+        *pixels = Vec::new();
+    }
+    pixels.resize(len, 0);
 }
 
 /// The whole pixels of `r` in a window of `w` by `h`.
@@ -5755,10 +6358,11 @@ fn open_window(
     let space_dir = library_path.with_file_name("start");
     let privacy = privacy_ui::Privacy::load(own_file(&profile, privacy_ui::FILE), prefs.settings.history_kept.days());
     let library_seen = file_stamp(&library_path);
+    let first_of_all = !prefs.settings.welcomed && profile == FIRST && library_seen.is_none();
     let mut library = read_or_keep(&library_path, Library::from_json).unwrap_or_default();
     library.utc_offset = i64::from(crate::finder_fs::local_utc_offset_secs());
     library.prune(prefs.settings.history_kept, now_secs());
-    library.downloads.settle_kept(in_parts::kept);
+    library.downloads.settle_kept(SonariApp::left_of);
     // What was coming when Sonari last closed: finished if it is whole on disk, else not. With a
     // window open it is still coming, there.
     if shared.has_any(&kin) {
@@ -5777,10 +6381,16 @@ fn open_window(
         .unwrap_or_default();
     let lang = prefs.settings.spoken(appearance.menu_bar.language, system_ui_language());
     set_active_language(lang);
+    if first_of_all {
+        library.favorites = Library::first(sonari_strings_in(lang)).favorites;
+    }
     let os_dark = windows_apps_use_dark_theme();
     let dark = private || chosen_dark(prefs.settings.theme, appearance.interface.dark(os_dark));
     let prefs_deeper = prefs.settings.deeper_dark;
     night::set(prefs_deeper);
+    material::set_tune(material::Tune::from_settings(prefs.settings.glass_opacity, prefs.settings.glass_border));
+    let startup_entry = autostart::settle(prefs.settings.start_with_windows);
+    prefs.settings.start_with_windows = startup_entry;
     shortcuts::set(&prefs.settings.keys);
     let work_areas: Vec<ScreenRect> = all_monitors_metrics()
         .iter()
@@ -5875,10 +6485,13 @@ fn open_window(
         export_chosen: dialogs::Reply::default(),
         icons_sought: std::collections::HashSet::new(),
         appearance,
+        access: crate::mac_menu::Access::of_system(),
         lang,
         os_dark,
         host_dark: dark,
         host_deeper: prefs_deeper,
+        tune_applied: material::tune(),
+        startup_entry,
         active: true,
         minimized: false,
         maximized: window.is_maximized(),
@@ -5901,14 +6514,15 @@ fn open_window(
             active: 0,
             favorites: None,
             sidebar: false,
+            sidebar_width: 240.0,
             full_screen: false,
             close_right: false,
             downloads: false,
             slide: None,
-            extensions: 0,
-            home: false,
-            favorites_button: false,
-            privacy_button: false,
+            extensions: &[],
+            bar: layout::plain_bar(),
+            trackers: 0.0,
+            glide: None,
             buttons: Default::default(),
             drops: &[],
         }, start_buttons::Beside::Arrow),
@@ -5919,11 +6533,13 @@ fn open_window(
         private,
         field: TextField::new("", ADDRESS_MOST),
         field_focused: false,
+        slide: field_slide::Slide::default(),
         completion: None,
         hovered: None,
         pressed: None,
         page_hover: None,
         page_pressed: None,
+        held: widgets::held::Held::default(),
         pref_hover: None,
         chrome_state: WindowChromeState::new(capabilities(own)),
         chrome_anim: ChromeAnimation::from_state(&WindowChromeState::new(capabilities(own))),
@@ -5937,11 +6553,20 @@ fn open_window(
         previews: HashMap::new(),
         overview: false,
         overview_scroll: 0.0,
+        tiles: overview::Tiles::default(),
         sidebar_list: None,
         sidebar_scroll: 0.0,
+        side_panel: side_panel::SidePanel::default(),
+        touch_icons: touch_icons::TouchIcons::new(window.wake_handle()),
         tints: HashMap::new(),
         fade: fade::Fade::default(),
+        turning: None,
         start_scroll: 0.0,
+        start_links: Default::default(),
+        start_reach: None,
+        start_moves: None,
+        line_drag: None,
+        start_edit: None,
         editing: None,
         copied_widgets: Vec::new(),
         picking: None,
@@ -5952,27 +6577,45 @@ fn open_window(
         prefs_side_scroll: 0.0,
         prefs_nav: prefs_work::PrefsNav::default(),
         pref_field: None,
+        pref_drag: None,
+        pref_knob: Default::default(),
+        pref_knob_motion: None,
+        glass_due: false,
+        glass_moved: None,
+        glass_told: material::tune(),
+        glass_seen: false,
         drag: None,
         pending_menu: None,
         chosen: Rc::new(Cell::new(None)),
+        devices_late: None,
         front: put_away::Front::default(),
         notice: None,
         favorite_widths: Vec::new(),
         fetcher: Fetcher::new(window.wake_handle()),
         engine_lines: Vec::new(),
+        kept: None,
+        listed: String::new(),
+        completes: None,
         lines: Vec::new(),
         selected: None,
         // Made first, so it lies under the layer of the sheets and popovers.
         ext_buttons: Default::default(),
+        bar_edit: Default::default(),
+        print: Default::default(),
+        kept_popups: HashMap::new(),
         ext_icons: HashMap::new(),
         extensions_changed: false,
         site_panel: None,
         site_geom: None,
         asked: HashMap::new(),
         told: HashMap::new(),
+        given: HashMap::new(),
         find: None,
         find_geom: None,
         find_layer: layer_of(&mut window, shared, Rank::Find, own),
+        zoom_told: None,
+        zoom_geom: None,
+        zoom_layer: layer_of(&mut window, shared, Rank::Zoom, own),
         card_layer: layer_of(&mut window, shared, Rank::Card, own),
         ghost_layer: layer_of(&mut window, shared, Rank::Ghost, own),
         popup_layer: layer_of(&mut window, shared, Rank::Popup, own),
@@ -5986,19 +6629,24 @@ fn open_window(
         copied: dialogs::Reply::default(),
         cover: None,
         find_focused: false,
+        hand: choosing::Hand::default(),
         responsive: responsive::Responsive::default(),
         top_layer: GlassLayer::new(&mut window, shared, Rank::Top),
         picks: profile_picks::Picks::default(),
         forms: autofill::Forms::new(forms_layer),
+        vault: vault::Work::new(window.wake_handle()),
         identity: signin::Identity::new(
             layer_of(&mut window, shared, Rank::Identity, own),
             window.wake_handle(),
             shell_core::sonari::settings::chrome_identity(&web::engine_version()).0,
         ),
         list: None,
+        start_card: None,
+        start_card_geom: None,
         list_dirty: false,
         list_pixels: Vec::new(),
         pointed: false,
+        said_line: None,
         pointer_rest: PointerRest::default(),
         over_list: false,
         buttons: mako_ui::widgets::button::ButtonPhysics::default(),
@@ -6009,6 +6657,7 @@ fn open_window(
             sonari: shared.updates.version(),
             engine: web::engine_version(),
             update: update.stage,
+            loose: settle::is_loose(),
             ..prefs::About::default()
         },
         update_seen,
@@ -6017,6 +6666,7 @@ fn open_window(
         rest: work::Rest::default(),
         looked_at: None,
         lock: private_lock::Lock::default(),
+        secrets: password_work::Secrets::default(),
         top_rests: None,
         old_looked: None,
         drop_list: Vec::new(),
@@ -6052,7 +6702,6 @@ fn open_window(
         reload_spun: None,
         spin_epoch: Instant::now(),
         pill: menu_look::Pill::default(),
-        pill_in: None,
         type_icons: crate::finder_fs::Win32FileIconProvider::new(),
         status: None,
         transitions: transitions::Transitions::default(),
@@ -6060,6 +6709,7 @@ fn open_window(
         hold: None,
         ahead: None,
         errors: HashMap::new(),
+        page_breaks: HashMap::new(),
         copies_shown: HashMap::new(),
         articles_due: true,
         page_menu: None,
@@ -6075,7 +6725,9 @@ fn open_window(
         import_chosen: dialogs::Reply::default(),
         start_backdrop: None,
         backdrops: start_backdrop::Maker::new(wallpaper.clone(), window.wake_handle()),
+        start_panes: widgets::lens::Panes::default(),
         start_wanted: None,
+        start_near: None,
         live: widgets::live::Live::new(window.wake_handle()),
         widgets_due: false,
         pages_dirty: false,
@@ -6121,9 +6773,11 @@ fn open_window(
         empty_tabs: HashSet::new(),
         private_downloads: HashSet::new(),
         refused: None,
+        torrents: torrent_work::Torrents::default(),
         own_icon: None,
         download_keys: HashMap::new(),
         download_hover: None,
+        download_list: Default::default(),
         popover_panel: None,
         // Made last, so it lies over the others.
         tips: tooltip::Tooltips::new(GlassLayer::new(&mut window, shared, Rank::Tip), window.wake_handle()),
@@ -6157,6 +6811,8 @@ fn open_window(
         .filter_map(|url| app.settings().resolve_input(url))
         .map(|url| left::Wanted { url, before: false, stack: shell_core::sonari::drops::StackMark::Auto, seen: 0 })
         .collect();
+    // A torrent opened by another program is no page: it is asked about over the one there is.
+    wanted.retain(|asked| !app.takes_torrent(&asked.url));
     let (pinned_ones, asked_for) = (app.tabs.len(), wanted.len());
     wanted.extend(left::as_wanted(again.window.tabs, again.window.stacks, &again.window.seen));
     // With a group coming back in front of them, none of its own tabs loads.
@@ -6195,13 +6851,20 @@ fn open_window(
     app.find_browsers();
     app.sync_backdrop();
     app.sync_motion();
+    if first_of_all {
+        // Written at once: the next window has them too.
+        app.touch_library();
+    }
     // Another window may be confirming one right now.
     if alone {
         extensions::clear_staging();
     }
     app.web.extensions(web::ExtensionOp::List);
     app.about.listing = true;
-    if greets && !app.private && !app.settings().welcomed {
+    if greets && app.offers_to_settle() {
+        // The rest is told once that is answered.
+        app.ask_to_settle(&mut window);
+    } else if greets && !app.settings().welcomed {
         app.open_welcome(&mut window, welcome_ui::Greet::New);
     }
     Ok((window, app))
@@ -6265,6 +6928,7 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
     app.ghost_layer = None;
     app.popup_layer = None;
     app.find_layer = None;
+    app.zoom_layer = None;
     app.forms.layer = None;
     app.identity.layer = None;
     app.tips.lose_layer();
@@ -6274,10 +6938,23 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
     // None of them in full screen.
     app.full_screen = None;
     let rect = window.placed_rect().unwrap_or_else(|| window.window_rect());
+    // Its tabs are kept, should there be no other window for them.
+    app.persist(&window);
     app.take_off();
     drop(window);
     let least = if app.is_settings() { PREFS_MIN } else if app.is_app() { APP_MIN } else { MIN_SIZE };
-    let mut window = MakoAppWindow::create(&window_config(rect, app.host_dark, false, window_title(app.lang, app.private), app.is_settings(), least))?;
+    let config = window_config(rect, app.host_dark, false, window_title(app.lang, app.private), app.is_settings(), least);
+    // What Windows lacks to make one now it may have in a moment.
+    let mut asked = 1;
+    let mut window = loop {
+        match MakoAppWindow::create(&config) {
+            Err(_) if asked < WINDOW_ATTEMPTS => {
+                asked += 1;
+                std::thread::sleep(WINDOW_AGAIN);
+            }
+            made => break made?,
+        }
+    };
     app.put_on(&window);
     if !app.is_settings() {
         app._alive = wake_each_minute(window.wake_handle());
@@ -6288,8 +6965,10 @@ fn rebuild_window(shared: &Rc<together::Shared>, window: MakoAppWindow, app: &mu
     app.live.wakes(window.wake_handle());
     app.space.wakes(window.wake_handle());
     app.fetcher.wakes(window.wake_handle());
+    app.touch_icons.wakes(window.wake_handle());
     app.installer.wakes(window.wake_handle());
     app.importer.wakes(window.wake_handle());
+    app.vault.wakes(window.wake_handle());
     app.monitor = monitor::Monitor::new(window.wake_handle());
     // What was held in the window that went is let go of.
     app.arrange_lost();
@@ -6348,6 +7027,17 @@ mod drag_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_made_small_gives_back_what_a_large_one_needed() {
+        let mut pixels = vec![7u32; 4_000];
+        resize_picture(&mut pixels, 3_000);
+        assert_eq!((pixels.len(), pixels.capacity()), (3_000, 4_000), "a little smaller, it is kept");
+        resize_picture(&mut pixels, 500);
+        assert!(pixels.len() == 500 && pixels.capacity() < 1_000);
+        resize_picture(&mut pixels, 600);
+        assert_eq!(pixels.len(), 600);
+    }
 
     #[test]
     fn a_file_another_program_holds_is_never_written_over() {
@@ -6620,6 +7310,13 @@ mod tests {
         assert_eq!(damage, Damage::Full);
         assert_eq!(std::mem::take(&mut damage), Damage::Full);
         assert_eq!(damage, Damage::Clean);
+        // A page that is scrolled takes its widgets' changes with it, and is apart from the toolbar.
+        for (other, both) in [(Damage::Widgets, Damage::Page), (Damage::Chrome, Damage::Redraw), (Damage::Slide, Damage::Slide), (Damage::Redraw, Damage::Redraw), (Damage::Full, Damage::Full)] {
+            for (mut first, then) in [(Damage::Page, other), (other, Damage::Page)] {
+                first.mark(then);
+                assert_eq!(first, both);
+            }
+        }
         // A slide takes the toolbar's and the widgets' changes with it, and not a hover's.
         for (other, both) in [(Damage::Chrome, Damage::Slide), (Damage::Widgets, Damage::Slide), (Damage::Redraw, Damage::Full), (Damage::Full, Damage::Full)] {
             for (mut first, then) in [(Damage::Slide, other), (other, Damage::Slide)] {

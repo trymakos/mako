@@ -233,7 +233,7 @@ fn translate_card_snapshot() {
             let (w, h) = (geom.layer.width as usize, geom.layer.height as usize);
             let mut layer = vec![0u32; w * h];
             let mut canvas = Canvas::new(&mut layer, w, h);
-            super::super::glass::panel_body(&mut canvas, geom.panel, super::super::menu_look::radii(s).0, dark, s);
+            super::super::glass::panel_body(&mut canvas, geom.panel, super::super::menu_look::popover_radii(s).0, dark, s);
             let mut pens = Pens { text: &mut text, symbols: &mut symbols, palette: &palette, glass: Default::default() };
             draw(&mut canvas, &mut pens, sonari_strings_in(Language::PtBr), say, card, &geom, s);
             let behind = if dark { 0xFF_303034u32 } else { 0xFF_DCE6E4 };

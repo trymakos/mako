@@ -15,7 +15,7 @@ use super::glass::SHADOW_PAD;
 
 const WIDTH: f32 = 320.0;
 /// From the toolbar's foot to the panel.
-const DROP: f32 = 5.5;
+const DROP: f32 = crate::mac_popover::TAIL;
 /// The tallest it gets; a longer list scrolls.
 const MOST_HEIGHT: f32 = 295.0;
 /// The badge, and the words beside it.
@@ -71,10 +71,6 @@ impl PanelState {
             _ => Some(Part::Info),
         };
     }
-}
-
-pub(super) fn radius(s: f32) -> f32 {
-    super::menu_look::radii(s).0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,7 +436,7 @@ mod tests {
                 let mut canvas = Canvas::new(&mut px, w, h);
                 draw(&mut canvas, &mut text, t, &st, &g, &hosts, count, &palette, s);
             }
-            let glass = super::super::glass::panel_glass(g.in_window(), g.layer, radius(s));
+            let glass = super::super::glass::panel_glass(g.in_window(), g.layer, crate::mac_popover::RADIUS * s);
             let rgb = super::super::glass_layer::picture(&px, (w, h), glass, dark, s);
             std::fs::write(dir.join(format!("sonari-privacy-panel-{name}.png")), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
         }

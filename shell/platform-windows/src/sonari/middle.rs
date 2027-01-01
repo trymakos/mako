@@ -4,8 +4,14 @@
 
 use serde_json::Value;
 
+use shell_core::sonari::bar_buttons::BarButton;
+use shell_core::sonari::display_address;
+use shell_ui::GlassMenuIcon;
+
+use super::bar_buttons::BarPart;
 use super::layout::Hit;
-use super::pages::{PageHit, SideRow};
+use super::menus::{Action, Builder, short};
+use super::pages::{PageHit, SideRow, SidebarList};
 use super::{Damage, SonariApp};
 use crate::app_window::{MakoAppWindow, WinModifiers};
 
@@ -18,14 +24,55 @@ pub(super) fn step_address(answer: &str, forward: bool) -> Option<String> {
     (!url.is_empty()).then(|| url.to_string())
 }
 
+/// The most pages in the menu of a tab's way back, or forward.
+const TRAIL: usize = 20;
+
+/// The pages before (or after, `forward`) the one shown, the nearest first, in what DevTools'
+/// `Page.getNavigationHistory` says: each one's number there, its address and its title.
+pub(super) fn trail(answer: &str, forward: bool) -> Vec<(i64, String, String)> {
+    let Ok(json) = serde_json::from_str::<Value>(answer) else {
+        return Vec::new();
+    };
+    let entries = json.get("entries").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let Some(now) = json.get("currentIndex").and_then(Value::as_u64).and_then(|now| usize::try_from(now).ok()).filter(|&now| now < entries.len()) else {
+        return Vec::new();
+    };
+    let read = |entry: &Value| {
+        let text = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+        Some((entry.get("id")?.as_i64()?, text("url"), text("title")))
+    };
+    if forward { entries[now + 1..].iter().filter_map(read).take(TRAIL).collect() } else { entries[..now].iter().rev().filter_map(read).take(TRAIL).collect() }
+}
+
 impl SonariApp {
+    /// The right button on Back or Forward: the pages that way are asked for, and their menu hangs
+    /// from it once they are known.
+    pub(super) fn trail_asked(&self, forward: bool) {
+        if let Some(tab) = self.tabs.active().filter(|t| if forward { t.can_forward } else { t.can_back }) {
+            self.web.ask_trail(tab.id, forward);
+        }
+    }
+
+    pub(super) fn trail_came(&mut self, tab: u64, forward: bool, pages: &[(i64, String, String)]) {
+        if self.tabs.active_id() != Some(tab) || pages.is_empty() {
+            return;
+        }
+        let mut b = Builder::default();
+        for (entry, url, title) in pages {
+            let label = if title.trim().is_empty() { display_address(url) } else { title.clone() };
+            b.item(&short(&label, 48), GlassMenuIcon::None, None, Action::GoTo(tab, *entry));
+        }
+        self.menu_below(if forward { self.layout.forward } else { self.layout.back }, b);
+        self.damage.mark(Damage::Full);
+    }
+
     pub(super) fn middle_press(&mut self, window: &mut MakoAppWindow, x: f32, y: f32, mods: WinModifiers) {
         let front = self.settings().new_tab_comes_forward != mods.shift;
         // What lies over the page keeps the press from what is under it.
         if self.forms.panel_at(x, y) || self.front_sheet().is_some() && self.layout.page.contains(x, y) {
             return;
         }
-        if self.middle_on_card(window, x, y) || self.favorites_menu_middle(window, x, y, front) {
+        if self.middle_on_card(window, x, y) || self.favorites_menu_middle(window, x, y, front) || self.start_card_middle(window, x, y, front) {
             return;
         }
         if let Some(list) = self.list.as_ref().filter(|l| l.panel.contains(x, y)) {
@@ -106,10 +153,15 @@ impl SonariApp {
                 }
             }
             Hit::NewTab => self.new_tab(window),
+            // Every window it was kept from opening, as a click does.
+            Hit::Popups => self.open_kept_popups(window),
             Hit::Home => {
                 let url = self.settings().new_page_url(shell_core::sonari::settings::NewPage::Homepage, None);
                 self.open_beside(window, &url, front);
             }
+            Hit::Bar(BarPart::One(BarButton::StartPage)) => self.open_beside(window, shell_core::sonari::START_URL, front),
+            Hit::Bar(BarPart::One(BarButton::History)) => self.open_beside(window, shell_core::sonari::HISTORY_URL, front),
+            Hit::Bar(_) => {}
             Hit::Sidebar | Hit::TabGroups | Hit::AddGroup | Hit::PageMenu | Hit::Privacy | Hit::Address | Hit::Sound | Hit::Translate | Hit::Share | Hit::Extension(_) | Hit::MoreExtensions | Hit::Overview | Hit::MoreTabs | Hit::AppMenu => {}
         }
     }
@@ -130,9 +182,8 @@ impl SonariApp {
                 }
             }
             // Closing from the overview keeps the overview.
-            PageHit::OverviewTab(n) | PageHit::OverviewClose(n) => self.activate_page(window, PageHit::OverviewClose(n)),
+            PageHit::OverviewTab(n) | PageHit::OverviewClose(n) | PageHit::OverviewSound(n) => self.activate_page(window, PageHit::OverviewClose(n)),
             PageHit::OverviewNew => self.new_tab(window),
-            PageHit::StartSettings => self.open_settings(window, super::prefs::Pane::Appearance),
             PageHit::Side(n) | PageHit::SideMore(n) | PageHit::SideOpen(n) | PageHit::SideClose(n) | PageHit::SideSound(n) => match self.sidebar_lines().get(n).map(|l| l.row) {
                 Some(row @ (SideRow::Tab { .. } | SideRow::Set(_))) => self.middle_on_group_line(window, row, front),
                 Some(SideRow::Item(list, n)) => {
@@ -141,9 +192,9 @@ impl SonariApp {
                     }
                 }
                 Some(SideRow::Favorite(id)) => self.open_favorite_beside(window, id, front),
-                Some(SideRow::AllFavorites) => self.open_beside(window, shell_core::sonari::FAVORITES_URL, front),
-                Some(SideRow::AllHistory) => self.open_beside(window, shell_core::sonari::HISTORY_URL, front),
-                Some(SideRow::Header | SideRow::Nothing | SideRow::Saved(_) | SideRow::ClearHistory) | None => {}
+                Some(SideRow::Saved(SidebarList::Bookmarks)) => self.open_beside(window, shell_core::sonari::FAVORITES_URL, front),
+                Some(SideRow::Saved(SidebarList::History)) => self.open_beside(window, shell_core::sonari::HISTORY_URL, front),
+                Some(SideRow::Header | SideRow::Fold(_) | SideRow::Panel(_) | SideRow::Find | SideRow::Which | SideRow::Nothing | SideRow::Saved(_)) | None => {}
             },
             PageHit::History(item) => {
                 if let Some(url) = self.history_line_url(item) {
@@ -156,7 +207,9 @@ impl SonariApp {
                     self.open_beside(window, &entry.url, front);
                 }
             }
-            PageHit::StartPage(_) | PageHit::Download(_) | PageHit::StartSearch | PageHit::StartCustomize | PageHit::StartAddShortcut | PageHit::Failure(_) | PageHit::Unlock => {}
+            PageHit::OverviewSearch | PageHit::OverviewClear | PageHit::StartPage(_) | PageHit::Download(_) | PageHit::StartSearch | PageHit::StartCustomize | PageHit::StartAddShortcut | PageHit::Failure(_) | PageHit::Unlock | PageHit::SideFind | PageHit::SideShow(_) => {}
+            PageHit::StartHistory => self.open_beside(window, shell_core::sonari::HISTORY_URL, front),
+            PageHit::StartSection(_) | PageHit::StartMore(_) | PageHit::StartForget | PageHit::StartReport => {}
         }
     }
 }
@@ -177,5 +230,15 @@ mod tests {
         assert_eq!(step_address(first, false), None);
         assert_eq!(step_address(first, true), None);
         assert_eq!(step_address("", true), None, "the method failed");
+    }
+
+    #[test]
+    fn the_ways_back_and_forward_are_told_from_the_nearest() {
+        let said = |now: u32| format!(r#"{{"currentIndex":{now},"entries":[{{"id":7,"url":"https://a.com/","title":"A"}},{{"id":9,"url":"https://b.com/"}},{{"id":12,"url":"https://c.com/","title":"C"}}]}}"#);
+        let told = |now, forward| trail(&said(now), forward).into_iter().map(|(entry, _, title)| (entry, title)).collect::<Vec<_>>();
+        assert_eq!(told(2, false), [(9, String::new()), (7, "A".into())]);
+        assert_eq!(told(0, true), [(9, String::new()), (12, "C".into())]);
+        assert_eq!((told(0, false), told(2, true), told(9, false)), (Vec::new(), Vec::new(), Vec::new()));
+        assert!(trail("", false).is_empty(), "the method failed");
     }
 }

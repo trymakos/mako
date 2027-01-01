@@ -235,7 +235,7 @@ mod tests {
         let states = [(false, 100, None), (true, 125, Some(Part::Hold)), (false, 50, Some(Part::Back)), (false, 200, Some(Part::Manner)), (true, 75, Some(Part::Done))];
         for (dark, s) in [(false, 1.0f32), (true, 1.0), (false, 1.5), (true, 1.5), (false, 2.0), (true, 2.0)] {
             let palette = super::super::glass_layer::inks(super::super::tokens(&shell_core::Appearance::default(), dark));
-            let ground = if dark { 0xFF_2A2A2Eu32 } else { 0xFF_FFFFFF };
+            let ground = if dark { super::super::material::GROUND } else { 0xFF_FFFFFF };
             let mut rows: Vec<u8> = Vec::new();
             let mut wide = 0;
             for (state, lang) in states.into_iter().zip([Language::PtBr, Language::EnUs, Language::DeDe, Language::FrFr, Language::ItIt]) {

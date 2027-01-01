@@ -285,9 +285,9 @@ impl Scene {
             canvas.fill_sdf(mako_ui::geom::inflate(r, 1.0), argb, |x, y| arcs(x, y, r, radius));
         };
         // The line round it lies over its shadow; the card itself is not clear.
-        round(&mut canvas, panel, radius, if dark { super::night::dusk(0xFF_59595C) } else { 0xFF_A4A4A4 });
+        round(&mut canvas, panel, radius, if dark { super::night::dusk(super::material::FRAME) } else { 0xFF_A4A4A4 });
         let inner = mako_ui::geom::inflate(panel, -edge);
-        round(&mut canvas, inner, radius - edge, if dark { super::night::dusk(0xFF_2A2A2C) } else { 0xFF_FFFFFF });
+        round(&mut canvas, inner, radius - edge, if dark { super::night::dusk(super::material::CARD) } else { 0xFF_FFFFFF });
         if let (Some(room), Some(picture)) = (geom.picture.map(shift), picture) {
             draw_page(&mut canvas, picture, room, inner, radius - edge, 1.0);
         }
@@ -318,7 +318,7 @@ impl Scene {
         let at = |all: f32, own: f32| ((all - own) * 0.5).round();
         let rect = RectF::new(room.x + at(room.width, look.width), room.y + at(room.height, look.height), look.width, look.height);
         canvas.draw_rounded_shadow(rect, look.radius, 5.0 * s, 0.0, with_alpha(0xFF_000000, 0.12 + 0.28 * look.t));
-        let face = if palette.dark { super::night::dusk(0xFF_4D4D4D) } else { 0xFF_F7F7F7 };
+        let face = if palette.dark { super::night::dusk(super::material::CONTROL) } else { 0xFF_F7F7F7 };
         let shape = |x: f32, y: f32| arcs(x, y, rect, look.radius);
         canvas.fill_sdf(mako_ui::geom::inflate(rect, 1.0), face, shape);
         let mut inner = canvas.with_clip(ClipRect::from_rect_f(rect));
@@ -397,7 +397,7 @@ impl SonariApp {
             return;
         };
         let picture = self.previews.get(&id).filter(|p| p.width > 0 && !is_own_page(&tab.url));
-        let label = tab.label(self.strings().new_tab);
+        let label = tab.label(self.strings().page_start);
         let size = (Typography::BODY * s).round();
         let text = &mut self.scene.text;
         let title = wrap(&label, TITLE_LINES, (CARD_W - TEXT_IN * 2.0) * s, |words| text.measure_width(words, FontFace::Semibold, size));
@@ -490,9 +490,9 @@ mod tests {
         let page = IconBitmap::new(pw as u32, ph as u32, page);
         for (name, dark) in [("light", false), ("dark", true)] {
             for s in [1.0f32, 1.5, 2.0] {
-                let palette = Palette::from_appearance(&shell_core::Appearance::default(), dark);
+                let palette = super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark));
                 let (w, h) = ((1000.0 * s) as usize, (340.0 * s) as usize);
-                let mut sheet = vec![if dark { 0xFF_1E1E1Eu32 } else { 0xFF_FFFFFF }; w * h];
+                let mut sheet = vec![if dark { super::super::material::GROUND } else { 0xFF_FFFFFF }; w * h];
                 let mut put = |px: &[u32], c: RectF| {
                     let icon = IconBitmap::new(c.width as u32, c.height as u32, px.to_vec());
                     Canvas::new(&mut sheet, w, h).blit_bitmap(&icon, c, 1.0);

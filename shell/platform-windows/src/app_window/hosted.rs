@@ -112,15 +112,18 @@ impl<H: AppWindowHandler + 'static> Drop for Hosted<H> {
     }
 }
 
-/// Serves `windows` until none is left. `between` runs after each message with no window busy: the
-/// place to open one, to let one that is leaving go, or to pass things between them.
+/// Serves `windows` until none is left. `hears` gets each message before its window does, those for
+/// what is inside one too (a page has its own window there). `between` runs after each message with no
+/// window busy: the place to open one, to let one that is leaving go, or to pass things between them.
 pub(crate) fn run_hosted<H: AppWindowHandler + 'static>(
     windows: &mut Vec<Hosted<H>>,
+    hears: impl Fn(&MSG),
     mut between: impl FnMut(&mut Vec<Hosted<H>>),
 ) {
     let mut msg = MSG::default();
     // SAFETY: A blocking loop on this thread's own messages.
     while !windows.is_empty() && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        hears(&msg);
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -179,7 +182,7 @@ mod tests {
         };
         post(first, WM_CLOSE);
         let mut wakes = Vec::new();
-        run_hosted(&mut windows, |windows| {
+        run_hosted(&mut windows, |_| {}, |windows| {
             let before = windows.len();
             windows.retain(|w| !w.is_leaving());
             if windows.len() < before {

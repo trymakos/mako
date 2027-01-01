@@ -26,6 +26,7 @@ members = [
     "shell/space-bin",
     "shell/settings-bin",
     "shell/sonari-bin",
+    "shell/sonari-torrents",
     "shell/ctl-bin",
     "tools/shell-recovery",
 ]
@@ -56,6 +57,7 @@ notes-core = { path = "shell/notes-core" }
 finder-core = { path = "shell/finder-core" }
 finder-ui = { path = "shell/finder-ui" }
 finder-render = { path = "shell/finder-render" }
+sonari-torrents = { path = "shell/sonari-torrents" }
 platform-windows = { path = "shell/platform-windows" }
 platform-linux = { path = "shell/platform-linux" }
 

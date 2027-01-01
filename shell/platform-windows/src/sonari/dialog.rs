@@ -20,6 +20,7 @@ use super::favorites::FavoriteAsk;
 use super::prefs_work::{Gone, RemoveAsk};
 use super::profile_sheet::NewProfile;
 use super::tab_groups::GroupAsk;
+use super::torrent_sheet::{NewTorrent, Stage};
 use shell_core::sonari::settings::CustomEngine;
 use super::scene::field_style;
 
@@ -89,6 +90,10 @@ pub(super) enum AskKind {
     Unsettle { files: bool },
     /// Sonari's own: it broke the last time, and whether to copy a report of that.
     Broke,
+    /// Sonari's own: the page asks to be printed again, by itself.
+    PrintAgain,
+    /// Sonari's own: whether the browser's saved sign-ins go to the Mako Password vault.
+    VaultImport,
     /// Sonari's own: whether to keep the password just sent, in the middle of the page as a Mac's
     /// alert.
     Password(Login),
@@ -98,6 +103,8 @@ pub(super) enum AskKind {
     App(Box<NewApp>),
     /// Sonari's own: a sign-in to add to the saved ones, or one to change.
     Login(TypedLogin),
+    /// Sonari's own: a torrent, before it comes.
+    Torrent(Box<NewTorrent>),
     /// Sonari's own, and only to be read: what a section of the settings is, `origin` its name and
     /// `message` what there is to know.
     Help,
@@ -192,13 +199,16 @@ pub(super) enum Part {
     Login,
     Picture,
     SitePicture,
+    /// Of the torrent to come: what brings its files out, and a row of their list.
+    Files,
+    File(usize),
 }
 
 impl Part {
-    /// Whether it is one of those a profile or an app is chosen by: the space bar uses it, and the
-    /// arrows go from one to another.
+    /// Whether it is one of those a profile, an app or a torrent is chosen by: the space bar uses it,
+    /// and the arrows go from one to another.
     pub(super) fn is_choice(self) -> bool {
-        matches!(self, Self::Mark(_) | Self::MoreMarks | Self::Colour | Self::Tint(_) | Self::Share(_) | Self::Folder | Self::Login | Self::Picture | Self::SitePicture)
+        matches!(self, Self::Files | Self::File(_) | Self::Mark(_) | Self::MoreMarks | Self::Colour | Self::Tint(_) | Self::Share(_) | Self::Folder | Self::Login | Self::Picture | Self::SitePicture)
     }
 }
 
@@ -252,7 +262,25 @@ impl Sheet {
     /// Whether a click counts yet.
     pub(super) fn armed(&self, now: Instant) -> bool {
         // A password is asked about by the very Enter that sent it, which may still be repeating.
-        !(self.grants() || self.is_alert()) || now.duration_since(self.shown) >= ARM
+        !(self.grants() || self.is_alert() || self.torrent().is_some()) || now.duration_since(self.shown) >= ARM
+    }
+
+    /// What it asks changed under the pointer: a click that was meant for what was there before does
+    /// not count.
+    pub(super) fn asks_anew(&mut self, now: Instant) {
+        (self.shown, self.pressed) = (now, None);
+    }
+
+    fn torrent(&self) -> Option<&NewTorrent> {
+        match &self.ask.kind {
+            AskKind::Torrent(new) => Some(new),
+            _ => None,
+        }
+    }
+
+    /// Whether it only says why a torrent does not come.
+    fn is_refusal(&self) -> bool {
+        self.torrent().is_some_and(|new| matches!(new.stage, Stage::Failed(_)))
     }
 
     /// Saying yes does away with a profile and all that is in it, or with Sonari.
@@ -263,7 +291,8 @@ impl Sheet {
 
     /// Saying yes gives something away: a permission, an extension's reach, a program run.
     fn grants(&self) -> bool {
-        matches!(self.ask.kind, AskKind::Permission(_) | AskKind::Install | AskKind::OpenApp { .. } | AskKind::Files)
+        // What a site opened is not let come by an Enter meant for its page.
+        self.torrent().is_some_and(|new| new.site.is_some() && !self.is_refusal()) || matches!(self.ask.kind, AskKind::Permission(_) | AskKind::Install | AskKind::OpenApp { .. } | AskKind::Files)
     }
 
     /// Whether it is laid out as a Mac's alert: in the middle of the page, its icon over its words.
@@ -319,7 +348,12 @@ impl Sheet {
     }
 
     pub(super) fn has_secondary(&self) -> bool {
-        !matches!(self.ask.kind, AskKind::Alert | AskKind::Help)
+        !matches!(self.ask.kind, AskKind::Alert | AskKind::Help) && !self.is_refusal()
+    }
+
+    /// Whether its main button waits: for a field to be filled in, or for what a torrent has.
+    pub(super) fn is_off(&self) -> bool {
+        self.missing().is_some() || self.torrent().is_some_and(NewTorrent::is_off)
     }
 
     /// The first field that still has to be filled in before Sonari's own question can be said
@@ -345,9 +379,11 @@ impl Sheet {
     /// What `part` answers, when it is a button that is on.
     pub(super) fn answer(&self, part: Part) -> Option<Answer> {
         match part {
-            Part::Primary if self.missing().is_some() => None,
+            Part::Primary if self.is_off() => None,
+            Part::Primary if self.is_refusal() => Some(Answer::Cancel),
             Part::Primary => Some(match &self.ask.kind {
-                AskKind::Permission(_) | AskKind::Install | AskKind::Group(_) | AskKind::Remove(_) | AskKind::OpenApp { .. } | AskKind::Password(_) | AskKind::Files | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke | AskKind::Login(_) => Answer::Allow,
+                AskKind::Torrent(_) => Answer::Allow,
+                AskKind::Permission(_) | AskKind::Install | AskKind::Group(_) | AskKind::Remove(_) | AskKind::OpenApp { .. } | AskKind::Password(_) | AskKind::Files | AskKind::Settle { .. } | AskKind::Unsettle { .. } | AskKind::Broke | AskKind::PrintAgain | AskKind::Login(_) | AskKind::VaultImport => Answer::Allow,
                 AskKind::Prompt { .. } => Answer::Accept(self.text(0)),
                 AskKind::SignIn => Answer::SignIn {
                     user: self.text(0),
@@ -378,7 +414,7 @@ impl Sheet {
                 AskKind::Password(_) | AskKind::Unsettle { .. } => Some(Answer::Block),
                 _ => None,
             },
-            Part::Field(_) | Part::Check | Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_) | Part::Folder | Part::Login | Part::Picture | Part::SitePicture => None,
+            Part::Files | Part::File(_) | Part::Field(_) | Part::Check | Part::Mark(_) | Part::MoreMarks | Part::Colour | Part::Tint(_) | Part::Share(_) | Part::Folder | Part::Login | Part::Picture | Part::SitePicture => None,
         }
     }
 
@@ -417,6 +453,9 @@ impl Sheet {
         if let AskKind::App(new) = &self.ask.kind {
             order.extend(new.stops());
         }
+        if let Some(new) = self.torrent() {
+            order.extend(new.stops(self.focus));
+        }
         let stacked = self.is_stacked();
         if stacked {
             order.extend([Part::Primary, Part::Third]);
@@ -427,7 +466,7 @@ impl Sheet {
         if self.has_secondary() {
             order.push(Part::Secondary);
         }
-        if self.missing().is_none() && !stacked {
+        if !self.is_off() && !stacked {
             order.push(Part::Primary);
         }
         let next = match self.focus.and_then(|f| order.iter().position(|&p| p == f)) {
@@ -542,6 +581,10 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
             if typed.key.is_some() { t.engine_save } else { t.ext_add },
             t.ask_cancel,
         ),
+        AskKind::Torrent(new) => {
+            let (title, message, primary) = new.words(t);
+            (title, message, Vec::new(), primary, t.ask_cancel)
+        }
         AskKind::Favorite(what) => {
             let (title, message, primary) = what.words(t);
             let labels = [t.shortcut_name, t.shortcut_address].into_iter().take(what.fields().len()).collect();
@@ -610,7 +653,15 @@ pub(super) fn words(t: &SonariStrings, ask: &Ask) -> Words {
                 t.ask_cancel,
             )
         }
+        AskKind::PrintAgain => (t.print_again.to_string(), fill(t.print_again_text, &[origin]), Vec::new(), t.bar_print, t.ask_cancel),
         AskKind::Broke => (t.broke_title.to_string(), t.broke_message.to_string(), Vec::new(), t.report_copy, t.password_not_now),
+        AskKind::VaultImport => (
+            t.vault_import_title.to_string(),
+            t.vault_import_message.to_string(),
+            Vec::new(),
+            t.vault_import_button,
+            t.ask_cancel,
+        ),
         AskKind::SignIn => (
             fill(t.ask_sign_in_title, &[origin]),
             t.ask_sign_in_message.to_string(),
@@ -662,6 +713,10 @@ pub(super) struct Geom {
     pub check: Option<RectF>,
     /// What a sheet has besides, of which there is no more than one kind.
     pub parts: Vec<(Part, RectF)>,
+    /// Of a torrent: what is said over the buttons, whether it is why the main one is off, and where
+    /// the list of its files is, with how far it can go.
+    pub notes: Vec<(String, RectF, bool)>,
+    pub list: Option<(RectF, f32)>,
 }
 
 impl Geom {
@@ -959,8 +1014,8 @@ pub(super) fn geometry(
 /// The radius of a sheet's corners.
 pub(super) fn panel_radius(sheet: &Sheet, s: f32) -> f32 {
     let dips = if sheet.is_alert() {
-        26.0
-    } else if matches!(sheet.ask.kind, AskKind::Profile(_) | AskKind::App(_)) {
+        17.0
+    } else if matches!(sheet.ask.kind, AskKind::Profile(_) | AskKind::App(_) | AskKind::Torrent(_)) {
         22.0
     } else {
         20.0
@@ -1035,7 +1090,7 @@ pub(super) fn draw(
     for (n, (field, rect)) in sheet.fields.iter().zip(&geom.fields).enumerate() {
         let radius = (8.0 * s).round();
         let focused = sheet.focus == Some(Part::Field(n));
-        canvas.fill_rounded_rect(*rect, radius, if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_FFFFFF });
+        canvas.fill_rounded_rect(*rect, radius, if dark { super::night::dusk(super::material::GROUND) } else { 0xFF_FFFFFF });
         canvas.stroke_rounded_rect_specular(*rect, radius, with_alpha(palette.primary, 0.16), with_alpha(palette.primary, 0.16));
         if focused {
             canvas.focus_ring(*rect, radius, with_alpha(palette.blue, 0.75), s);
@@ -1059,7 +1114,7 @@ pub(super) fn draw(
             canvas.fill_rounded_rect(tick, radius, palette.blue);
             draw_tick(canvas, tick, 0xFF_FFFFFF, s);
         } else {
-            canvas.fill_rounded_rect(tick, radius, if dark { super::night::dusk(0xFF_1C1C1E) } else { 0xFF_FFFFFF });
+            canvas.fill_rounded_rect(tick, radius, if dark { super::night::dusk(super::material::GROUND) } else { 0xFF_FFFFFF });
             let edge = with_alpha(palette.primary, if lit { 0.38 } else { 0.24 });
             canvas.stroke_rounded_rect_specular(tick, radius, edge, edge);
         }
@@ -1073,7 +1128,7 @@ pub(super) fn draw(
         hovered: sheet.hover == Some(part),
         pressed: sheet.pressed == Some(part) && sheet.hover == Some(part),
         focused: sheet.focus == Some(part),
-        disabled: part == Part::Primary && sheet.missing().is_some(),
+        disabled: part == Part::Primary && sheet.is_off(),
     };
     if sheet.is_for_good() {
         // Red, as on a Mac, and not the look of the one Enter presses: it does not.
@@ -1405,7 +1460,7 @@ mod tests {
                 }
                 let words = words(t, &sheet.ask);
                 let geom = geometry(&mut text, &words, &sheet, w as f32, h as f32, 1.0);
-                let palette = ThemeTokens::from_appearance(&shell_core::Appearance::default(), dark);
+                let palette = super::super::material::dress(ThemeTokens::from_appearance(&shell_core::Appearance::default(), dark));
                 let palette = super::super::glass_layer::inks(palette);
                 let mut px = vec![0u32; w * h];
                 {

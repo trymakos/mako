@@ -104,6 +104,14 @@ pub(crate) fn output_for(
     adapter: &IDXGIAdapter,
     target: ScreenRect,
 ) -> Option<(IDXGIOutput1, CaptureOutput)> {
+    output_at(adapter, center_of(target))
+}
+
+/// The display with the point `at` on it.
+pub(crate) fn output_at(
+    adapter: &IDXGIAdapter,
+    at: (i32, i32),
+) -> Option<(IDXGIOutput1, CaptureOutput)> {
     // SAFETY: Enumerates outputs on this adapter and copies their descriptors.
     for output in (0..).map_while(|index| unsafe { adapter.EnumOutputs(index) }.ok()) {
         let Ok(desc) = (unsafe { output.GetDesc() }) else {
@@ -111,7 +119,7 @@ pub(crate) fn output_for(
         };
         let r = desc.DesktopCoordinates;
         let bounds = ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
-        if !desc.AttachedToDesktop.as_bool() || !contains_center(bounds, target) {
+        if !desc.AttachedToDesktop.as_bool() || !bounds.contains(at.0, at.1) {
             continue;
         }
         let rotation = match desc.Rotation {
@@ -125,8 +133,8 @@ pub(crate) fn output_for(
     None
 }
 
-fn contains_center(bounds: ScreenRect, target: ScreenRect) -> bool {
-    bounds.contains(target.x + target.width / 2, target.y + target.height / 2)
+fn center_of(target: ScreenRect) -> (i32, i32) {
+    (target.x + target.width / 2, target.y + target.height / 2)
 }
 
 pub(crate) fn adapter_for_rect(rect: ScreenRect) -> Option<IDXGIAdapter> {
@@ -560,6 +568,16 @@ pub(crate) struct CaptureRequest {
     /// Where no window is seen, only the wallpaper and what the window animations draw: a strip
     /// windows are kept out of (`DockCapture::keep_clear`). `None` for nowhere.
     pub(crate) clear: Option<ScreenRect>,
+    /// A point of what is seen of it, where its window is larger than its glass: the display with
+    /// that is the one behind it. `None` for the middle of `requested`.
+    pub(crate) seen_at: Option<(i32, i32)>,
+}
+
+impl CaptureRequest {
+    /// The point whose display is behind its glass.
+    pub(crate) fn stands_at(&self) -> (i32, i32) {
+        self.seen_at.unwrap_or_else(|| center_of(self.requested))
+    }
 }
 
 /// How soon a client needs the desktop's changes.
@@ -593,6 +611,8 @@ impl CapturePace {
 struct CaptureClient {
     request: CaptureRequest,
     pace: CapturePace,
+    /// The later its glass came on the screen, the higher (`State::leads`).
+    came: u64,
     frame: Option<CaptureFrame>,
     unread: bool,
     suppress_notify: bool,
@@ -611,8 +631,10 @@ impl CaptureClient {
                 capacity: (0, 0),
                 watched: None,
                 clear: None,
+                seen_at: None,
             },
             pace: CapturePace::Live,
+            came: generation,
             frame: None,
             unread: false,
             suppress_notify: false,
@@ -714,6 +736,30 @@ pub(crate) struct SnapshotRequest {
     pub(crate) reply: Arc<SnapshotReply>,
 }
 
+/// A glass is likely to be asked for soon (`CaptureSource::be_ready`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ready {
+    pub(crate) display: ScreenRect,
+    /// Until when it takes each change of the desktop as it comes, and a few a second after that.
+    pub(crate) close_until: Instant,
+    pub(crate) until: Instant,
+}
+
+impl Ready {
+    /// How long it follows the desktop closely: for as long as the pointer moves, and a bit more.
+    const CLOSE_FOR: Duration = Duration::from_secs(2);
+    /// How long a capture stays ready with no glass asked for: a pointer may rest on a button for
+    /// a while before it is pressed.
+    const FOR: Duration = Duration::from_secs(30);
+    /// The same once the pointer went elsewhere, from where it may come right back.
+    const LEFT_FOR: Duration = Duration::from_millis(500);
+
+    /// When there is something to do about it next.
+    pub(crate) fn next(&self, now: Instant) -> Instant {
+        if now < self.close_until { self.close_until.min(self.until) } else { self.until }
+    }
+}
+
 /// How long after the last move the windows are taken to be at rest: what Windows animates
 /// (snapping, maximizing) is over, and the visual is built once more with everything in its place.
 const WINDOWS_COME_TO_REST: Duration = Duration::from_millis(300);
@@ -743,6 +789,8 @@ pub(crate) struct State {
     pub(crate) rests_unused: bool,
     /// The display the next crop is likely to be asked for on (`CaptureSource::expect_on`).
     pub(crate) expected_on: Option<ScreenRect>,
+    /// It captures a display with no crop asked for yet: the next one has its picture at once.
+    pub(crate) ready: Option<Ready>,
     /// Optional one-shot GPU desktop snapshot request (`CaptureSource::snapshot_rect`).
     pub(crate) pending_snapshot: Option<SnapshotRequest>,
     /// The window the user is dragging.
@@ -771,6 +819,7 @@ impl State {
             overlay_feed_serial: 0,
             rests_unused: false,
             expected_on: None,
+            ready: None,
             pending_snapshot: None,
             dragged: None,
             drag_followed: false,
@@ -790,7 +839,7 @@ impl State {
         now: Instant,
         place: impl Fn(HWND) -> Option<ScreenRect>,
     ) -> bool {
-        if self.rests_unused && self.requests().iter().all(Option::is_none) {
+        if self.rests_unused && self.ready.is_none() && self.requests().iter().all(Option::is_none) {
             // Nobody looks, and the next one to look has the visual built anew.
             self.dragged = None;
             return false;
@@ -855,6 +904,62 @@ impl State {
         })
     }
 
+    /// Whose display is captured. A Dock's own capture keeps to the Dock's; the one of the menus
+    /// goes where the last glass came on the screen, and not by one that is kept hidden: with a
+    /// window on each of two displays that one would hold it to the other, and what is opened here
+    /// would have no picture behind it.
+    pub(crate) fn leads(&self) -> Option<CaptureRequest> {
+        let mut asked = self
+            .clients
+            .iter()
+            .flatten()
+            .filter(|client| !client.request.requested.is_empty());
+        if !self.rests_unused {
+            return asked.next().map(|client| client.request);
+        }
+        asked
+            .max_by_key(|client| (client.pace != CapturePace::Asleep, client.came))
+            .map(|client| client.request)
+    }
+
+    /// Has it ready for a glass on `display` from `now` on. Whether the worker has to be woken: it
+    /// looks by itself whether it still has to be, as that ends.
+    fn be_ready(&mut self, display: ScreenRect, now: Instant) -> bool {
+        if !self.rests_unused || display.is_empty() {
+            return false;
+        }
+        let ready = Ready { display, close_until: now + Ready::CLOSE_FOR, until: now + Ready::FOR };
+        let was = self.ready.replace(ready);
+        self.expected_on = Some(display);
+        was.is_none_or(|was| was.display != display || was.close_until <= now)
+    }
+
+    /// No glass is likely to come any more. Whether the worker has to be woken, for its new end.
+    fn be_ready_no_more(&mut self, now: Instant) -> bool {
+        let soon = now + Ready::LEFT_FOR;
+        let Some(ready) = self.ready.as_mut().filter(|ready| ready.until > soon) else {
+            return false;
+        };
+        ready.until = soon;
+        true
+    }
+
+    /// Whether it is to be ready for a glass at `now`, and for which display. Not with one on the
+    /// screen: that has all the capture there is.
+    pub(crate) fn readiness(&mut self, now: Instant) -> Option<Ready> {
+        self.ready = self.ready.filter(|ready| now < ready.until);
+        let live = |client: &CaptureClient| {
+            client.pace != CapturePace::Asleep && !client.request.requested.is_empty()
+        };
+        self.ready.filter(|_| !self.clients.iter().flatten().any(live))
+    }
+
+    /// The point whose display is captured. A glass kept hidden gives way to one that is likely to
+    /// come (`ready`).
+    pub(crate) fn stands_at(&self, ready: Option<Ready>) -> Option<(i32, i32)> {
+        ready.map(|ready| center_of(ready.display)).or_else(|| self.leads().map(|leads| leads.stands_at()))
+    }
+
     pub(crate) fn paces(&self) -> [CapturePace; MAX_CAPTURE_CLIENTS] {
         self.clients
             .each_ref()
@@ -887,7 +992,15 @@ impl State {
         else {
             return false;
         };
-        client.woke |= kept_nothing && client.pace == CapturePace::Asleep;
+        if client.pace == CapturePace::Asleep {
+            client.came = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+        }
+        if kept_nothing && client.pace == CapturePace::Asleep {
+            client.woke = true;
+            // One that came before it was hidden, and was never read, shows what was there then.
+            client.unread = false;
+        }
         client.pace = pace;
         true
     }
@@ -993,6 +1106,33 @@ impl CaptureSource {
         }
     }
 
+    /// A glass is likely to come on the `display` at these bounds: the pointer is over what opens
+    /// one, or a button goes down that will. A capture that rests (`for_menus`) starts at once and
+    /// goes on for a while (`Ready::FOR`), so that the glass is there as soon as it is asked for:
+    /// starting only then held it back for some 25 ms, and for ten times that on a busy computer.
+    /// Over a desktop where nothing moves it costs nothing, and it draws nothing until the glass
+    /// comes. Cheap to call at each move of the pointer.
+    pub(crate) fn be_ready(&self, display: ScreenRect) {
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && state.be_ready(display, Instant::now())
+        {
+            drop(state);
+            shared.notify();
+        }
+    }
+
+    /// The pointer left what opens one: a capture that is ready for no glass rests again.
+    pub(crate) fn be_ready_no_more(&self) {
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && state.be_ready_no_more(Instant::now())
+        {
+            drop(state);
+            shared.notify();
+        }
+    }
+
     pub(crate) fn request_wallpaper_refresh(&self) {
         if self.0.backend != CaptureBackend::DwmVisual {
             return;
@@ -1018,7 +1158,6 @@ impl CaptureSource {
     }
 
     /// What `WindowMoves` tells the capture, which hears no window of this process by itself.
-    #[cfg(test)]
     pub(crate) fn hear(&self, what: WindowMove) {
         self.0.shared.hear(what);
     }
@@ -1328,14 +1467,28 @@ impl DockCapture {
     }
 
     pub(crate) fn request(&self, region: ScreenRect, capacity: (u32, u32)) {
+        self.request_seen(region, capacity, None);
+    }
+
+    /// Asks for `region` with only a part of it seen, `seen_at` in the middle of that
+    /// (`CaptureRequest::seen_at`).
+    pub(crate) fn request_seen(
+        &self,
+        region: ScreenRect,
+        capacity: (u32, u32),
+        seen_at: Option<(i32, i32)>,
+    ) {
         let shared = &self.source.0.shared;
         if let Ok(mut state) = shared.state.lock()
             && let Some(client) = &mut state.clients[self.slot]
             && client.request.generation == self.generation
-            && (client.request.requested != region || client.request.capacity != capacity)
+            && (client.request.requested != region
+                || client.request.capacity != capacity
+                || client.request.seen_at != seen_at)
         {
             client.request.requested = region;
             client.request.capacity = capacity;
+            client.request.seen_at = seen_at;
             shared.notify();
         }
     }
@@ -1390,7 +1543,8 @@ impl DockCapture {
 
     /// Live again, from asleep, with no picture kept of before: a glass hidden for the next time
     /// (`MenuShader::set_seen`). It is handed one at once, of the windows now behind it, and none
-    /// of a visual built before they came there (a game brought to the front meanwhile).
+    /// of a visual built before they came there (a game brought to the front meanwhile). One that is
+    /// live already keeps the picture it has not read: over a page at rest there may be no other.
     pub(crate) fn show_again(&self) {
         self.pace_to(CapturePace::Live, true);
     }
@@ -1503,7 +1657,8 @@ pub(crate) struct CaptureRegion {
 
 impl CaptureRegion {
     pub(crate) fn new(request: CaptureRequest, output: CaptureOutput) -> Option<Self> {
-        if !contains_center(output.bounds, request.requested) {
+        let (x, y) = request.stands_at();
+        if !output.bounds.contains(x, y) {
             return None;
         }
         let screen = intersection(output.bounds, request.requested);
@@ -1593,6 +1748,11 @@ impl CropLane {
     /// Whether it holds no picture.
     pub(crate) fn is_empty(&self) -> bool {
         self.last_private.is_none() && self.crops.iter().all(Option::is_none)
+    }
+
+    /// Whether client `generation` was handed a picture of it.
+    pub(crate) fn serves(&self, generation: u64) -> bool {
+        self.copied.is_some_and(|(of, ..)| of == generation)
     }
 
     pub(crate) fn needs_seed(&self, region: CaptureRegion) -> bool {
@@ -1822,17 +1982,17 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
         if state.stop {
             return;
         }
-        let Some(primary) = state.requests().into_iter().flatten().next() else {
+        let Some((x, y)) = state.leads().map(|primary| primary.stands_at()) else {
             continue;
         };
         drop(state);
 
         if session
             .as_ref()
-            .is_none_or(|(_, out)| !contains_center(out.bounds, primary.requested))
+            .is_none_or(|(_, out)| !out.bounds.contains(x, y))
         {
             drop(session.take());
-            session = output_for(adapter, primary.requested).and_then(|(output, info)| {
+            session = output_at(adapter, (x, y)).and_then(|(output, info)| {
                 // SAFETY: This adapter owns the device and the prior output has been released.
                 unsafe { output.DuplicateOutput(&device) }
                     .ok()
@@ -2078,6 +2238,101 @@ mod tests {
         state
     }
 
+    /// The window of a panel keeps the size of the largest it had: Downloads at the right of a
+    /// maximized window, opened after the card of the address field, had its middle past the
+    /// display's edge, and its glass had no picture at all behind it.
+    #[test]
+    fn a_glass_at_the_side_of_a_wide_window_has_the_display_it_is_seen_on_behind_it() {
+        let output = CaptureOutput {
+            bounds: ScreenRect::new(0, 0, 1920, 1080),
+            rotation: 0,
+        };
+        let request = |seen_at| CaptureRequest {
+            hwnd: 0,
+            generation: 1,
+            requested: ScreenRect::new(1558, 36, 768, 768),
+            capacity: (768, 768),
+            watched: None,
+            clear: None,
+            seen_at,
+        };
+        assert!(CaptureRegion::new(request(None), output).is_none(), "its middle is off the display");
+        let region = CaptureRegion::new(request(Some((1750, 330))), output).expect("it is seen there");
+        assert_eq!(region.screen, ScreenRect::new(1558, 36, 362, 768));
+        let second = CaptureOutput {
+            bounds: ScreenRect::new(1920, 0, 1920, 1080),
+            rotation: 0,
+        };
+        assert!(CaptureRegion::new(request(Some((1750, 330))), second).is_none(), "and nowhere else");
+    }
+
+    #[test]
+    fn the_capture_goes_where_a_glass_came_last_and_not_by_one_that_is_hidden() {
+        let mut state = State::new(HWND::default());
+        state.clients[0] = None;
+        for (slot, x) in [(1, 100), (2, -900)] {
+            let mut client = CaptureClient::new(HWND::default(), slot as u64);
+            client.request.requested = ScreenRect::new(x, 100, 200, 200);
+            state.clients[slot] = Some(client);
+        }
+        state.next_generation = 3;
+        let x = |state: &State| state.leads().map(|request| request.requested.x);
+        assert_eq!(x(&state), Some(100), "a Dock's capture is the Dock's, whoever else looks");
+        state.rests_unused = true;
+        assert_eq!(x(&state), Some(-900), "the one that came last");
+        assert!(state.set_pace(2, 2, CapturePace::Asleep, false));
+        assert_eq!(x(&state), Some(100), "that one is hidden now");
+        assert!(state.set_pace(1, 1, CapturePace::Asleep, false));
+        assert!(state.set_pace(2, 2, CapturePace::Live, true));
+        assert_eq!(x(&state), Some(-900), "and back, with the other hidden");
+        assert!(state.set_pace(1, 1, CapturePace::Live, true));
+        assert_eq!(x(&state), Some(100), "the last to come, though the other is there too");
+    }
+
+    /// A menu's glass came some 30 ms after the click, and up to 290 on a busy computer: its capture
+    /// only started then.
+    #[test]
+    fn a_capture_that_rests_is_ready_before_a_glass_is_asked_for() {
+        let now = Instant::now();
+        let after = |ms: u64| now + Duration::from_millis(ms);
+        let (main, second) = (ScreenRect::new(0, 0, 1920, 1080), ScreenRect::new(-1920, 0, 1920, 1080));
+        let mut state = State::new(HWND::default());
+        assert!(!state.be_ready(main, now), "a Dock's capture never rests");
+        assert_eq!(state.readiness(now), None);
+        state.clients[0] = None;
+        state.rests_unused = true;
+        assert_eq!(state.stands_at(None), None, "nothing to capture yet");
+        assert!(state.be_ready(main, now), "it starts");
+        assert_eq!(state.expected_on, Some(main), "with the wallpaper of that display");
+        let ready = state.readiness(now);
+        assert_eq!(state.stands_at(ready), Some(center_of(main)));
+        assert!(!state.be_ready(main, after(100)), "the pointer moves on: nothing more to do");
+        assert!(state.be_ready(second, after(200)), "on another display");
+        let ready = state.readiness(after(200)).unwrap();
+        assert_eq!(state.stands_at(Some(ready)), Some(center_of(second)));
+        assert!(ready.next(after(200)) < ready.until, "first it follows the desktop less closely");
+        assert_eq!(ready.next(ready.close_until), ready.until, "and then it rests");
+        assert!(state.be_ready(second, ready.close_until), "the pointer moved again: closely once more");
+
+        state.clients[1] = Some(CaptureClient::new(HWND::default(), 1));
+        assert!(state.readiness(after(300)).is_some(), "a glass that asked for no place yet");
+        if let Some(glass) = &mut state.clients[1] {
+            glass.request.requested = ScreenRect::new(100, 100, 200, 200);
+        }
+        assert_eq!(state.readiness(after(300)), None, "one on the screen has all there is");
+        assert!(state.set_pace(1, 1, CapturePace::Asleep, false));
+        let ready = state.readiness(after(300));
+        assert_eq!(state.stands_at(ready), Some(center_of(second)), "one kept hidden gives way");
+        state.clients[1] = None;
+
+        assert!(state.be_ready_no_more(after(400)), "the pointer went to the page");
+        assert!(!state.be_ready_no_more(after(500)), "told once");
+        assert!(state.readiness(after(600)).is_some(), "it may come right back");
+        assert_eq!(state.readiness(after(1000)), None);
+        assert!(state.be_ready(second, after(1100)), "it starts again");
+        assert_eq!(state.readiness(after(60_000)), None, "nothing came of it: it rests");
+    }
+
     /// The Dock kept the app before behind it, for as long as the menu bar moved.
     #[test]
     fn a_frame_that_came_unheard_is_told_of_once_the_window_listens_again() {
@@ -2214,6 +2469,20 @@ mod tests {
         glass.set_pace(CapturePace::Slow);
         glass.show_again();
         assert!(!woken(), "a slow one was looked at all along");
+
+        // A glass just made may be handed its first picture before it is shown: over a page that
+        // does not move there is no other, and with that one thrown away it stays black.
+        let handed = || {
+            let mut state = source.0.shared.state.lock().unwrap();
+            state.clients[glass.slot].as_mut().unwrap().unread = true;
+        };
+        handed();
+        glass.show_again();
+        assert!(glass.with_frame(true, |_| ()).is_some(), "the first picture is kept");
+        glass.set_pace(CapturePace::Asleep);
+        handed();
+        glass.show_again();
+        assert!(glass.with_frame(true, |_| ()).is_none(), "one from before it was hidden is not");
         let mut lane = CropLane {
             copied: Some((glass.generation, ScreenRect::new(0, 0, 10, 10), 0)),
             ..CropLane::default()
@@ -2371,6 +2640,7 @@ mod tests {
             capacity: (64, 64),
             watched,
             clear: None,
+            seen_at: None,
         };
         let output = CaptureOutput {
             bounds: ScreenRect::new(0, 0, 64, 64),
@@ -2419,6 +2689,7 @@ mod tests {
                 capacity: (64, 64),
                 watched,
                 clear: None,
+                seen_at: None,
             };
             let output = CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),
@@ -2447,6 +2718,7 @@ mod tests {
             capacity: (100, 60),
             watched,
             clear: None,
+            seen_at: None,
         };
         let output = CaptureOutput {
             bounds: ScreenRect::new(0, 0, 200, 80),
@@ -2514,6 +2786,7 @@ mod tests {
                 capacity: (64, 64),
                 watched: None,
                 clear: None,
+                seen_at: None,
             },
             CaptureOutput {
                 bounds: ScreenRect::new(0, 0, 64, 64),

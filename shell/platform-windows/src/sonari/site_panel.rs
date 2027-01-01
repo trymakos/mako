@@ -71,9 +71,39 @@ const SWITCH: f32 = 0.78;
 const BUTTON_H: f32 = 30.0;
 
 
+/// What the panel was opened from: it hangs from that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Door {
+    /// The page menu, whose button is at the start of the field.
+    #[default]
+    PageMenu,
+    Lock,
+    /// The mark of something the page asked for, by its place.
+    Permit(usize),
+    /// The toolbar's own button.
+    Button,
+}
+
+impl Door {
+    /// Where it is now: the button, or as much of `field` as what is in it takes, for the panel to
+    /// come from under the field. None while it is not to be seen.
+    pub(super) fn place(self, lock: Option<RectF>, permits: &[RectF], button: Option<RectF>, field: RectF) -> Option<RectF> {
+        let within = |mark: RectF| RectF::new(mark.x, field.y, mark.width, field.height);
+        match self {
+            Self::PageMenu => Some(super::reader_ui::segment(field)),
+            Self::Lock => lock.map(within),
+            Self::Permit(n) => permits.get(n).copied().or(lock).map(within),
+            Self::Button => button,
+        }
+    }
+}
+
 /// The panel while it is open.
 pub(super) struct SitePanel {
     pub tab: u64,
+    pub door: Door,
+    /// Where that was last seen: a notice in the field takes the lock's place for a while.
+    pub from: Option<RectF>,
     pub url: String,
     pub site: String,
     pub secure: bool,
@@ -321,7 +351,7 @@ impl Geom {
     }
 }
 
-/// Lays the panel out under the Smart Search field `field`, in a window of `room`.
+/// Lays the panel out under `from`, what it was opened from, in a window of `room`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn geometry(
     text: &mut TextEngine,
@@ -329,7 +359,7 @@ pub(super) fn geometry(
     panel: &SitePanel,
     settings: &SonariSettings,
     asked: &[PermissionKind],
-    field: RectF,
+    from: RectF,
     room: (f32, f32),
     s: f32,
 ) -> Geom {
@@ -412,12 +442,12 @@ pub(super) fn geometry(
     geom.parts.push((Part::AllSettings, all));
     let tall = y + r(BUTTON_H) + pad;
 
-    // Under the field's start, as a popover of it; within the window.
-    let under = field.bottom() + r(6.0);
+    // As a popover of what was clicked, within the window.
+    let under = from.bottom() + r(crate::mac_popover::TAIL);
     let h = tall.min((room.1 - under - r(MARGIN)).max(r(ROW) * 3.0));
     geom.most_scroll = tall - h;
     geom.panel = at(0.0, 0.0, w, h);
-    let x = (field.x - left).max(0.0).min((room.0 - w - left * 2.0).max(0.0));
+    let x = (from.center_x() - w * 0.5).min(room.0 - w - r(MARGIN)).max(r(MARGIN)).round() - left;
     geom.layer = RectF::new(x, under - top, w + left * 2.0, h + top * 3.0);
     geom
 }
@@ -646,6 +676,8 @@ mod tests {
     fn sample(expanded: bool) -> SitePanel {
         SitePanel {
             tab: 1,
+            door: Door::Lock,
+            from: None,
             url: "https://a.com/".into(),
             site: "a.com".into(),
             secure: true,
@@ -669,6 +701,25 @@ mod tests {
     fn lay(panel: &SitePanel, settings: &SonariSettings, asked: &[PermissionKind], room: (f32, f32), s: f32) -> Geom {
         let field = RectF::new(FIELD.x * s, FIELD.y * s, FIELD.width * s, FIELD.height * s);
         geometry(&mut engine(), sonari_strings_in(Language::EnUs), panel, settings, asked, field, room, s)
+    }
+
+    /// Opened from the lock, in the middle of the field, the panel hung from the button at the field's
+    /// start (2026-12-31).
+    #[test]
+    fn the_panel_hangs_from_what_was_clicked() {
+        let field = RectF::new(300.0, 10.0, 600.0, 34.0);
+        let (lock, camera) = (RectF::new(560.0, 17.0, 20.0, 20.0), RectF::new(830.0, 17.0, 20.0, 20.0));
+        let button = RectF::new(1100.0, 10.0, 36.0, 34.0);
+        let place = |door: Door| door.place(Some(lock), &[camera], Some(button), field).unwrap();
+        for (door, middle) in [(Door::Lock, 570.0), (Door::Permit(0), 840.0), (Door::Button, 1118.0), (Door::PageMenu, 300.0 + 14.5)] {
+            let from = place(door);
+            assert_eq!((from.center_x(), from.bottom()), (middle, 44.0), "{door:?}");
+            let g = geometry(&mut engine(), sonari_strings_in(Language::EnUs), &sample(false), &Default::default(), &[], from, (1600.0, 1000.0), 1.0);
+            assert!((g.layer.x + g.panel.center_x() - middle).abs() <= 1.0, "{door:?}: {:?}", g.panel);
+        }
+        // A mark that is gone leaves the panel on the lock, and with no lock it stays where it was.
+        assert_eq!(Door::Permit(3).place(Some(lock), &[camera], None, field), Door::Lock.place(Some(lock), &[], None, field));
+        assert_eq!(Door::Lock.place(None, &[], None, field), None);
     }
 
     #[test]
@@ -706,7 +757,7 @@ mod tests {
     fn nothing_overlaps_and_everything_is_inside_at_every_scale() {
         for s in [1.0, 1.25, 1.5, 2.0] {
             for expanded in [false, true] {
-                let g = lay(&SitePanel { stale: expanded, ..sample(expanded) }, &Default::default(), &[PermissionKind::Midi, PermissionKind::Camera, PermissionKind::Microphone], (1400.0 * s, 1000.0 * s), s);
+                let g = lay(&SitePanel { stale: expanded, ..sample(expanded) }, &Default::default(), &[PermissionKind::Midi, PermissionKind::Camera, PermissionKind::Microphone], (1400.0 * s, 1010.0 * s), s);
                 assert_eq!(g.most_scroll, 0.0);
                 for (n, (part, rect)) in g.parts.iter().enumerate() {
                     assert!(g.panel.x <= rect.x && rect.right() <= g.panel.right() && rect.bottom() <= g.panel.bottom(), "{part:?} at {s}");
@@ -869,12 +920,12 @@ mod tests {
                 let (lw, lh) = (g.layer.width as usize, g.layer.height as usize);
                 let mut layer = vec![0u32; lw * lh];
                 let mut canvas = Canvas::new(&mut layer, lw, lh);
-                super::super::glass::panel_body(&mut canvas, g.panel, super::super::menu_look::radii(s).0, dark, s);
+                super::super::glass::panel_body(&mut canvas, g.panel, super::super::menu_look::popover_radii(s).0, dark, s);
                 let mut pens = Pens { text: &mut scene.text, symbols: &mut scene.symbols, palette: &palette, glass: Default::default() };
                 draw(&mut canvas, &mut pens, t, panel, &g, set, asked, s);
                 let icon = RectF::new(g.icon.x, g.icon.y - panel.scroll, g.icon.width, g.icon.height);
                 scene.draw_site_icon(&mut canvas.with_clip(inside(&g, s)), icon, &panel.url, &panel.site, &Default::default(), &palette);
-                let behind = if dark { 0xFF_303034u32 } else { 0xFF_DCE6E4 };
+                let behind = if dark { super::super::material::GROUND } else { 0xFF_DCE6E4 };
                 let rgb: Vec<u8> = layer
                     .iter()
                     .map(|p| mako_ui::color::blend_premul_over(behind, *p))

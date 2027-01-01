@@ -161,6 +161,8 @@ Sonari recognizes trackers with [EasyPrivacy](shell/platform-windows/src/sonari/
 
 Sonari's downloads in several parts follow the engine of [AB Download Manager](https://github.com/amir1376/ab-download-manager), by amir1376 and its contributors ([Apache-2.0](https://github.com/amir1376/ab-download-manager/blob/master/LICENSE)), written anew in Rust.
 
+Sonari brings torrents with [librqbit](https://github.com/ikatson/rqbit) (`shell/sonari-torrents`), by Igor Katson and its contributors, under the [Apache License 2.0](https://github.com/ikatson/rqbit/blob/main/LICENSE).
+
 Sonari translates pages with [the translator of Firefox](https://github.com/mozilla/translations) (`shell/platform-windows/src/sonari/translator/bergamot.*`) and its languages, by Mozilla and the [Bergamot Project](https://browser.mt), under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/). The languages are downloaded from Mozilla when they are asked for.
 
 Sonari's Web Inspector is [WebKit](https://webkit.org)'s, by Apple Inc. and WebKit's contributors, under BSD licenses, with CodeMirror, three.js, Esprima and the CSS documentation of Visual Studio Code ([their notices](shell/platform-windows/src/sonari/inspector/NOTICES.txt)). Its icons are Mako's own.

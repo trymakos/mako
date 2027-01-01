@@ -11,6 +11,7 @@ use shell_core::sonari::start::change::sized;
 use shell_core::sonari::start::layout::{Align, Bounds, Guide, Resize, Sides, Steps, snap_move, snap_resize};
 use shell_core::sonari::start::{Kind, MOST_PAGES, Place, Size, StartBoard, StartPages, Widget, WidgetId, WidgetKind};
 
+use super::editing::Own;
 use super::{Item, StartData};
 
 /// How far the pointer goes, in DIPs, before what is pressed is carried.
@@ -30,6 +31,18 @@ fn edges(p: Place) -> Edges {
     [p.x as f32, p.y as f32, p.right() as f32, p.bottom() as f32]
 }
 
+fn edges_of(r: RectF) -> Edges {
+    [r.x, r.y, r.right(), r.bottom()]
+}
+
+/// The places of the page Sonari lays out by itself, each with where it is to the pixel.
+type Exact = HashMap<WidgetId, (Place, Edges)>;
+
+/// Where widget `id` is drawn at `place`: to the pixel where it is still on Safari's page's own.
+fn aimed(exact: &Exact, id: WidgetId, place: Place) -> Edges {
+    exact.get(&id).filter(|(own, _)| *own == place).map_or_else(|| edges(place), |(_, exact)| *exact)
+}
+
 fn rect_of([l, t, r, b]: Edges) -> RectF {
     RectF::new(l, t, (r - l).max(1.0), (b - t).max(1.0))
 }
@@ -42,14 +55,14 @@ struct Glide {
 }
 
 impl Glide {
-    fn at(place: Place, pop: f32) -> Self {
-        let mut own = Self { at: edges(place).map(|v| DampedSpring::new(v, GLIDE)), pop: DampedSpring::new(pop, POP) };
+    fn at(edges: Edges, pop: f32) -> Self {
+        let mut own = Self { at: edges.map(|v| DampedSpring::new(v, GLIDE)), pop: DampedSpring::new(pop, POP) };
         own.pop.set_target(1.0);
         own
     }
 
-    fn go(&mut self, place: Place) {
-        for (spring, to) in self.at.iter_mut().zip(edges(place)) {
+    fn go(&mut self, edges: Edges) {
+        for (spring, to) in self.at.iter_mut().zip(edges) {
             spring.set_target(to);
         }
     }
@@ -93,6 +106,7 @@ pub(in crate::sonari) struct Edit {
     pub pages: StartPages,
     /// The page as Sonari lays it out by itself: kept so, nothing is written of it.
     own: StartPages,
+    exact: Exact,
     pub selected: Vec<WidgetId>,
     steps: Steps<StartPages>,
     glide: HashMap<WidgetId, Glide>,
@@ -100,8 +114,26 @@ pub(in crate::sonari) struct Edit {
     held: Option<Held>,
     carry: Option<Carry>,
     pub guides: Vec<Guide>,
+    /// What is carried is not where it would land, but on its way there.
+    off: bool,
+    /// It is over others, that make way once it stays there a while: `stays`.
+    over: bool,
+    stays: bool,
+    /// Those that made way for it: they do as long as it is over the same.
+    gave: Vec<WidgetId>,
     /// The rectangle being drawn round widgets to choose them.
     pub choosing: Option<RectF>,
+    tried: Option<Tried>,
+}
+
+/// Where each widget is, and whether it grows with what it lists.
+type Places = Vec<(WidgetId, Place, bool)>;
+
+/// The sizes `of` some were tried one after the other: the page before the first, and after the last.
+struct Tried {
+    of: Vec<WidgetId>,
+    first: Places,
+    last: Places,
 }
 
 impl Edit {
@@ -111,6 +143,7 @@ impl Edit {
         let mut edit = Self {
             pages,
             own,
+            exact: Exact::new(),
             selected: Vec::new(),
             steps: Steps::default(),
             glide: HashMap::new(),
@@ -118,10 +151,30 @@ impl Edit {
             held: None,
             carry: None,
             guides: Vec::new(),
+            off: false,
+            over: false,
+            stays: false,
+            gave: Vec::new(),
             choosing: None,
+            tried: None,
         };
         edit.place_all();
         edit
+    }
+
+    /// Has what is still where Sonari put it be there to the pixel.
+    pub(super) fn with_exact(mut self, own: &[Own]) -> Self {
+        self.exact = own.iter().map(|own| (own.id, (own.place, edges_of(own.exact)))).collect();
+        self.place_all();
+        self
+    }
+
+    /// The page as Sonari lays it out is another now, and nobody arranged it yet: that is what is shown.
+    pub(super) fn renew(&mut self, own: StartPages, exact: &[Own]) {
+        self.pages.clone_from(&own);
+        self.own = own;
+        self.exact = exact.iter().map(|own| (own.id, (own.place, edges_of(own.exact)))).collect();
+        self.place_all();
     }
 
     /// Goes on from the steps of the last time the page was arranged: they can still be undone.
@@ -223,6 +276,48 @@ impl Edit {
         self.held.is_some()
     }
 
+    /// What is held was taken somewhere: it was not only pressed.
+    pub(in crate::sonari) fn is_moved(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.moved)
+    }
+
+    /// The page itself is held, for those in a rectangle to be chosen.
+    pub(in crate::sonari) fn is_choosing(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| matches!(h.what, Hold::Choosing { .. }))
+    }
+
+    /// What is carried is over others that would make way, were it to stay there.
+    pub(in crate::sonari) fn is_over(&self) -> bool {
+        self.over
+    }
+
+    /// What is carried stays where it is, or goes on.
+    pub(in crate::sonari) fn stay(&mut self, stays: bool) {
+        self.stays = stays;
+    }
+
+    /// Where what is carried lands when it is let go of, when that is not where it is seen.
+    pub(in crate::sonari) fn slot(&self, id: WidgetId) -> Option<Place> {
+        (self.off && !self.over && self.carries(id)).then(|| self.page().widget(id).map(|w| w.place))?
+    }
+
+    /// Gives those chosen a ready-made size. Each that is tried is of the page there was before the
+    /// first of them: the last leaves nothing of the others behind.
+    pub(in crate::sonari) fn resize(&mut self, size: Size, bounds: Bounds) {
+        let places = |page: &StartBoard| page.widgets.iter().map(|w| (w.id, w.place, w.grows)).collect::<Places>();
+        let (of, now) = (self.selected.clone(), places(self.page()));
+        let first = self.tried.take().filter(|tried| tried.of == of && tried.last == now).map_or(now, |tried| tried.first);
+        let page = self.page_mut();
+        for &(id, place, grows) in &first {
+            if let Some(widget) = page.widget_mut(id) {
+                (widget.place, widget.grows) = (place, grows);
+            }
+        }
+        page.resize(&of, size, bounds);
+        let last = places(page);
+        self.tried = Some(Tried { of, first, last });
+    }
+
     fn carries(&self, id: WidgetId) -> bool {
         self.carry.as_ref().is_some_and(|c| c.raw.iter().any(|r| r.0 == id))
     }
@@ -260,7 +355,7 @@ impl Edit {
 
     /// All of the page at its place at once.
     fn place_all(&mut self) {
-        self.glide = self.page().widgets.iter().map(|w| (w.id, Glide::at(w.place, 1.0))).collect();
+        self.glide = self.page().widgets.iter().map(|w| (w.id, Glide::at(aimed(&self.exact, w.id, w.place), 1.0))).collect();
         self.leaving.clear();
         self.selected.retain(|&id| self.pages.pages[self.pages.current].widget(id).is_some());
     }
@@ -271,9 +366,9 @@ impl Edit {
         let page = &self.pages.pages[self.pages.current];
         for widget in &page.widgets {
             match self.glide.get_mut(&widget.id) {
-                Some(glide) => glide.go(widget.place),
+                Some(glide) => glide.go(aimed(&self.exact, widget.id, widget.place)),
                 None => {
-                    self.glide.insert(widget.id, Glide::at(widget.place, 0.3));
+                    self.glide.insert(widget.id, Glide::at(edges(widget.place), 0.3));
                 }
             }
         }
@@ -309,12 +404,17 @@ impl Edit {
     /// The widgets that are as tall as what they list are that tall, those under them making room.
     /// Not a change to undo.
     pub(in crate::sonari) fn grow(&mut self, tall: &[(WidgetId, i32)], bounds: Bounds, shown: &StartData) {
+        let own = self.is_own();
         let page = self.page_mut();
         let grown: Vec<(WidgetId, Place)> =
             tall.iter().filter_map(|&(id, h)| Some((id, Place { h, ..page.widget(id)?.place })).filter(|(id, p)| page.widget(*id).is_some_and(|w| w.place != *p))).collect();
         if !grown.is_empty() {
             for (id, place) in grown {
                 page.move_to(&[(id, place)], bounds);
+            }
+            // Still nobody's: only what it lists is more, or less.
+            if own {
+                self.own.clone_from(&self.pages);
             }
             self.send_all(shown);
         }
@@ -402,7 +502,7 @@ impl Edit {
                     held.at = at;
                 }
                 self.page_mut().widgets.push(Widget::new(id, WidgetKind::new(kind, today), place));
-                self.glide.insert(id, Glide::at(place, 0.3));
+                self.glide.insert(id, Glide::at(edges(place), 0.3));
                 self.selected = vec![id];
                 self.carry_from(&[(id, place)]);
                 true
@@ -424,15 +524,25 @@ impl Edit {
                 let snapped = snap_move(there, &others, bounds, grid, free);
                 let by = (snapped.place.x - all.x, snapped.place.y - all.y);
                 let to: Vec<(WidgetId, Place)> = from.iter().map(|&(id, p)| (id, p.moved(by.0, by.1))).collect();
-                page.move_to(&to, bounds);
-                self.guides = snapped.guides;
+                let home = (!new).then_some((-by.0, -by.1));
+                let (stays, gave, mut way) = (self.stays, std::mem::take(&mut self.gave), Vec::new());
+                let landing = page.land(&to, home, bounds, |those| {
+                    way = those.to_vec();
+                    stays || way == gave
+                });
+                if !landing.moved.is_empty() {
+                    self.gave = way;
+                }
+                (self.over, self.off) = (landing.over, landing.over || landing.by != (0, 0));
+                self.guides = if self.off { Vec::new() } else { snapped.guides };
                 self.pages.pages[self.pages.current] = page;
                 if let Some(carry) = &mut self.carry {
-                    for ((_, raw), (_, place)) in carry.raw.iter_mut().zip(&from) {
-                        let e = edges(*place);
+                    for ((_, raw), (id, place)) in carry.raw.iter_mut().zip(&from) {
+                        let e = aimed(&self.exact, *id, *place);
                         *raw = [e[0] + dx, e[1] + dy, e[2] + dx, e[3] + dy];
                     }
-                    let (px, py) = (by.0 as f32 - dx, by.1 as f32 - dy);
+                    // What lands elsewhere stays under the pointer meanwhile.
+                    let (px, py) = if self.off { (0.0, 0.0) } else { (by.0 as f32 - dx, by.1 as f32 - dy) };
                     for (spring, to) in carry.pull.iter_mut().zip([px, py, px, py]) {
                         spring.set_target(to);
                     }
@@ -450,7 +560,7 @@ impl Edit {
                 let most = (kind.most().0.min(bounds.width()), kind.most().1);
                 // On a page narrower than its least, it is as wide as the page.
                 let least = (kind.least().0.min(most.0), kind.least().1);
-                let e = edges(from);
+                let e = aimed(&self.exact, id, from);
                 let mut raw = e;
                 if sides.left {
                     raw[0] = (e[0] + dx).clamp(e[2] - most.0 as f32, e[2] - least.0 as f32);
@@ -508,7 +618,8 @@ impl Edit {
 
     /// `these` follow the pointer from where they are shown now.
     fn carry_from(&mut self, these: &[(WidgetId, Place)]) {
-        self.carry = Some(Carry { raw: these.iter().map(|&(id, place)| (id, edges(place))).collect(), pull: [DampedSpring::new(0.0, PULL); 4] });
+        let raw = these.iter().map(|&(id, place)| (id, aimed(&self.exact, id, place))).collect();
+        self.carry = Some(Carry { raw, pull: [DampedSpring::new(0.0, PULL); 4] });
     }
 
     /// The pointer lets go of what it holds: it goes to its place. Whether the page changed.
@@ -533,6 +644,8 @@ impl Edit {
 
     /// What is carried goes on from where it is, to its place.
     fn put_down(&mut self) {
+        (self.off, self.over, self.stays) = (false, false, false);
+        self.gave.clear();
         let Some(carry) = self.carry.take() else {
             return;
         };
@@ -720,21 +833,9 @@ impl Edit {
         self.pages == self.own
     }
 
-    /// The page in front as Sonari lays it out by itself again.
+    /// None of the user's pages any more, only the one Sonari has by itself.
     pub(in crate::sonari) fn reset(&mut self, shown: &StartData) -> bool {
-        self.change(shown, |edit| {
-            if edit.pages.pages.len() == 1 {
-                edit.pages = edit.own.clone();
-                return;
-            }
-            let next = edit.next_id();
-            let mut page = edit.own.pages[0].clone();
-            for (n, widget) in page.widgets.iter_mut().enumerate() {
-                widget.id = next + n as u64;
-            }
-            page.name.clone_from(&edit.page().name);
-            *edit.page_mut() = page;
-        })
+        self.change(shown, |edit| edit.pages = edit.own.clone())
     }
 
     /// One animation frame. Whether anything moved.
@@ -798,6 +899,25 @@ mod tests {
     }
 
     #[test]
+    fn sizes_tried_in_a_row_leave_nothing_behind() {
+        let (mut e, data) = edit(vec![note(1, -200, 24), note(2, -20, 24), note(3, -200, 204)]);
+        let was = e.pages.clone();
+        e.selected = vec![1];
+        for size in [Size::XL, Size::M, Size::L, Size::S] {
+            e.change(&data, |e| e.resize(size, BOUNDS));
+        }
+        assert!(e.pages == was, "small again, all is where it was");
+        // Elsewhere since, it is from there.
+        e.change(&data, |e| e.resize(Size::M, BOUNDS));
+        e.change(&data, |e| e.page_mut().nudge(&[1], (0, 400), BOUNDS));
+        let there = place(&e, 1);
+        e.change(&data, |e| e.resize(Size::S, BOUNDS));
+        assert_eq!(place(&e, 1), Place::new(there.x, there.y, 164, 164));
+        // And each is undone by itself.
+        assert!(e.undo(&data) && place(&e, 1) == there);
+    }
+
+    #[test]
     fn carried_a_widget_is_under_the_pointer_and_lands_where_it_is_drawn_to() {
         let (mut e, data) = edit(vec![note(1, -200, 24), note(2, 60, 24)]);
         e.press_widget(1, (-100.0, 80.0), false);
@@ -821,9 +941,20 @@ mod tests {
     fn the_others_make_room_and_come_back() {
         let (mut e, data) = edit(vec![note(1, -400, 24), note(2, 0, 24)]);
         e.press_widget(1, (-390.0, 30.0), false);
-        e.drag((10.0, 30.0), BOUNDS, true, TODAY, &data);
-        assert_ne!(place(&e, 2).x, 0, "made room");
+        e.drag((20.0, 30.0), BOUNDS, true, TODAY, &data);
+        assert!(e.is_over() && e.slot(1).is_none() && place(&e, 2).x == 0, "only gone by");
+        e.stay(true);
+        e.drag((20.0, 30.0), BOUNDS, true, TODAY, &data);
+        assert_eq!((e.is_over(), e.slot(1), place(&e, 2)), (false, Some(Place::new(0, 24, 164, 164)), Place::new(-400, 24, 164, 164)), "they change places");
+        // As long as it is over the same one, it stays so.
+        e.stay(false);
+        e.drag((40.0, 40.0), BOUNDS, true, TODAY, &data);
+        assert_eq!(place(&e, 2).x, -400);
+        // Only by its side, that one stays and it goes beside it.
+        e.drag((110.0, 40.0), BOUNDS, true, TODAY, &data);
+        assert_eq!((e.slot(1), place(&e, 2).x), (Some(Place::new(164 + GAP, 34, 164, 164)), 0));
         e.drag((-390.0, 330.0), BOUNDS, true, TODAY, &data);
+        assert!(e.slot(1).is_none());
         assert_eq!(place(&e, 2), Place::new(0, 24, 164, 164), "and came back");
         assert!(e.cancel(&data));
         assert_eq!(place(&e, 1), Place::new(-400, 24, 164, 164));

@@ -65,6 +65,8 @@ pub(super) enum Place {
     App(String),
     /// Pages in other languages, and the languages on this computer.
     Translation,
+    /// The buttons the toolbar may have.
+    Toolbar,
     /// The keys of Sonari's commands.
     Keys,
 }
@@ -86,6 +88,7 @@ const DATA: &str = "data";
 const TRANSLATION: &str = "translation";
 const KEYS: &str = "shortcuts";
 const PASSWORDS: &str = "list";
+const TOOLBAR: &str = "toolbar";
 /// The profile that was always there, whose id is no word.
 const FIRST_PROFILE: &str = "first";
 const OWN_EXTENSIONS: &str = "extensions";
@@ -111,7 +114,7 @@ impl Place {
             Self::Offers | Self::Extension(_) => Pane::Extensions,
             Self::Profile(_) | Self::ProfileExtensions(_) => Pane::Profiles,
             Self::App(_) => Pane::Apps,
-            Self::Translation => Pane::Appearance,
+            Self::Translation | Self::Toolbar => Pane::Appearance,
             Self::Keys => Pane::General,
         }
     }
@@ -121,7 +124,7 @@ impl Place {
         match self {
             Self::Site(_) => Some(Self::Sites),
             Self::Login(_) => Some(Self::Kept(Kept::Passwords)),
-            Self::Kept(_) | Self::Engines | Self::Quick | Self::Data | Self::Offers | Self::Translation | Self::Keys => Some(Self::of(self.pane())),
+            Self::Kept(_) | Self::Engines | Self::Quick | Self::Data | Self::Offers | Self::Translation | Self::Toolbar | Self::Keys => Some(Self::of(self.pane())),
             _ => None,
         }
     }
@@ -144,6 +147,7 @@ impl Place {
             Self::Quick => format!("{SETTINGS_URL}/{pane}/{QUICK}"),
             Self::Data => format!("{SETTINGS_URL}/{pane}/{DATA}"),
             Self::Translation => format!("{SETTINGS_URL}/{pane}/{TRANSLATION}"),
+            Self::Toolbar => format!("{SETTINGS_URL}/{pane}/{TOOLBAR}"),
             Self::Keys => format!("{SETTINGS_URL}/{pane}/{KEYS}"),
             Self::Offers => format!("{SETTINGS_URL}/{pane}/{OFFERS}"),
             Self::Login(key) => format!("{SETTINGS_URL}/{pane}/{key}"),
@@ -174,6 +178,7 @@ impl Place {
             (Pane::Search, QUICK) => Some(Self::Quick),
             (Pane::Privacy, DATA) => Some(Self::Data),
             (Pane::Appearance, TRANSLATION) => Some(Self::Translation),
+            (Pane::Appearance, TOOLBAR) => Some(Self::Toolbar),
             (Pane::General, KEYS) => Some(Self::Keys),
             (Pane::Profiles, id) if id == FIRST_PROFILE || profiles::is_id(id) => {
                 let id = if id == FIRST_PROFILE { profiles::FIRST } else { id }.to_string();
@@ -276,6 +281,7 @@ mod tests {
         places.push(Place::Offers);
         places.push(Place::Login("0123456789abcdef".into()));
         places.push(Place::Translation);
+        places.push(Place::Toolbar);
         places.push(Place::Keys);
         places.push(Place::Extension("abcdefghijklmnopabcdefghijklmnop".into()));
         places

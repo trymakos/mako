@@ -1,6 +1,6 @@
 //! The Favorites popover: what hangs from the toolbar's Favorites button, from the bar's "»" and
 //! from a folder of the bar or of the Start Page. A folder in it opens in its place, with the way
-//! back above. It is one of Mako's menus (their rows, their pill, their glass) that scrolls and
+//! back above. It is one of Mako's menus (their rows, their accent, their glass) that scrolls and
 //! takes what is dragged onto it.
 
 use std::collections::HashMap;
@@ -16,6 +16,8 @@ use shell_core::{IconBitmap, SonariStrings};
 
 use super::favorites::{Drop, FavAction, Spot, entry_of};
 use super::glide::Scrolls;
+use super::glass_layer::{Manner, Place as LayerPlace};
+use super::layout::Hit;
 use super::menu_look::{self, HEADING, Pill, ROW, SEPARATOR};
 use super::pages::{Entry, PageHit, Section};
 use super::scene::Scene;
@@ -209,12 +211,12 @@ fn draw(canvas: &mut Canvas<'_>, scene: &mut Scene, t: &SonariStrings, geom: &Ge
     let (_, _, pill_radius) = menu_look::radii(s);
     let body = (Typography::BODY * s).round();
     let small = (Typography::FOOTNOTE * s).round();
-    let pad = (10.0 * s).round();
+    let pad = (menu_look::INSIDE * s).round();
     let side = (16.0 * s).round();
     let icon_at = |row: RectF| RectF::new(row.x + pad, (row.center_y() - side * 0.5).round(), side, side);
-    let text_x = |row: RectF| row.x + pad + side + (8.0 * s).round();
+    let text_x = |row: RectF| row.x + pad + (menu_look::ICON * s).round();
     // The pill goes under the rows' edge like the rows do, and freely over the rest.
-    let in_list = pill.over(geom.list) > 0.0;
+    let in_list = geom.rows.iter().any(|&row| pill.is_on(row));
     if !in_list {
         pill.draw(canvas, pill_radius, palette.blue);
     }
@@ -272,13 +274,16 @@ fn draw(canvas: &mut Canvas<'_>, scene: &mut Scene, t: &SonariStrings, geom: &Ge
         scene.text.draw_text_in_rect(canvas, t.fav_folder_empty, line, FontFace::Regular, body, palette.secondary);
     }
     let rule = s.round().max(1.0);
-    canvas.fill_rect(RectF::new(geom.panel.x + pad + 6.0 * s, geom.rule, geom.panel.width - (pad + 6.0 * s) * 2.0, rule), palette.separator);
+    let ends = (crate::mac_menu::SEPARATOR_END * s).round();
+    // From where the words start, as in a menu.
+    let from = text_x(geom.title);
+    canvas.fill_rect(RectF::new(from, geom.rule, geom.panel.right() - ends - from, rule), palette.separator);
     for &(part, row) in &geom.foot {
         let icon = icon_at(row);
-        let ink = pill.ink(row, palette.secondary);
+        let ink = pill.ink(row, palette.primary);
         let label = match part {
             Part::OpenAll => {
-                let mask = scene.glyphs.mask(cup::ARROW_UP_RIGHT_SQUARE, (14.0 * s).round() as u32);
+                let mask = scene.glyphs.mask(cup::ARROW_UP_RIGHT_SQUARE, (17.0 * s).round() as u32);
                 canvas.blit_centered_mask(mask, icon.center_x(), icon.center_y(), ink);
                 t.fav_open_all
             }
@@ -287,7 +292,7 @@ fn draw(canvas: &mut Canvas<'_>, scene: &mut Scene, t: &SonariStrings, geom: &Ge
                 t.fav_add_this
             }
             _ => {
-                let mask = scene.glyphs.mask(cup::LIST_BULLET, (14.0 * s).round() as u32);
+                let mask = scene.glyphs.mask(cup::LIST_BULLET, (16.0 * s).round() as u32);
                 canvas.blit_centered_mask(mask, icon.center_x(), icon.center_y(), ink);
                 t.fav_show_all
             }
@@ -363,7 +368,7 @@ impl SonariApp {
     /// Where what the popover hangs from is, and whether it hangs from its right.
     fn favorites_menu_anchor(&self, from: Hung) -> Option<(RectF, bool)> {
         match from {
-            Hung::Button => self.layout.favorites_button.map(|r| (r, true)),
+            Hung::Button => self.layout.hangs(Hit::Favorites, self.layout.favorites_button).map(|r| (r, true)),
             Hung::More => self.layout.favorites_more.map(|r| (r, true)),
             Hung::Bar(id) => {
                 let n = self.library.favorites.iter().position(|b| b.id == id)?;
@@ -421,9 +426,7 @@ impl SonariApp {
             }
         });
         let hover = lit.filter(|_| dragging.is_none()).and_then(|p| geom.rect(p));
-        let animated = !self.reduced_motion();
-        self.pill_owner(super::PillOwner::Favorites);
-        self.pill.aim(hover, animated);
+        self.pill.aim(hover);
         let (w, h) = (geom.layer.width.max(1.0) as usize, geom.layer.height.max(1.0) as usize);
         self.list_pixels.clear();
         self.list_pixels.resize(w * h, 0);
@@ -435,7 +438,8 @@ impl SonariApp {
         if let Some(layer) = self.top_layer.as_mut() {
             let panel = RectF::new(geom.layer.x + geom.panel.x, geom.layer.y + geom.panel.y, geom.panel.width, geom.panel.height);
             let glass = super::glass::panel_glass(panel, geom.layer, menu_look::radii(s).0);
-            let _ = layer.show_panel(geom.layer.x as i32, geom.layer.y as i32, w as u32, h as u32, &self.list_pixels, Some(glass));
+            let place = LayerPlace { x: geom.layer.x as i32, y: geom.layer.y as i32, width: w as u32, height: h as u32 };
+            let _ = layer.show_as(Manner::Menu, place, &self.list_pixels, glass);
         }
         self.list = None;
         self.popover_panel = Some(RectF::new(geom.layer.x + geom.panel.x, geom.layer.y + geom.panel.y, geom.panel.width, geom.panel.height));
@@ -543,7 +547,7 @@ impl SonariApp {
         };
         if let Some(to) = to.filter(|&to| to != from) {
             self.fav_menu = Some(FavMenu::hung(to));
-            self.pill.reset();
+            self.pill.aim(None);
             self.list_dirty = true;
             self.mark_chrome();
         }
@@ -578,7 +582,7 @@ impl SonariApp {
     fn favorites_menu_show(&mut self, folder: u64) {
         if let Some(m) = self.fav_menu.as_mut() {
             *m = FavMenu { folder, scroll: 0.0, hover: None, pressed: None, ..*m };
-            self.pill.reset();
+            self.pill.aim(None);
             self.list_dirty = true;
         }
     }
@@ -779,7 +783,7 @@ mod tests {
         let icons = HashMap::new();
         let search = TextField::new("", 100);
         for (dark, s) in [(true, 1.0f32), (false, 1.0), (true, 1.5), (false, 2.0)] {
-            let palette = super::super::glass_layer::inks(ThemeTokens::from_appearance(&shell_core::Appearance::default(), dark));
+            let palette = super::super::glass_layer::inks(super::super::material::dress(ThemeTokens::from_appearance(&shell_core::Appearance::default(), dark)));
             let (w, h) = ((980.0 * s) as usize, (520.0 * s) as usize);
             let mut px = vec![palette.background | 0xFF00_0000; w * h];
             let area = RectF::new(0.0, 0.0, 640.0 * s, h as f32);
@@ -814,7 +818,7 @@ mod tests {
             let (mw, mh) = (menu.layer.width as usize, menu.layer.height as usize);
             let mut mp = vec![0u32; mw * mh];
             let mut pill = Pill::default();
-            pill.aim(menu.rect(Part::Row(1)), false);
+            pill.aim(menu.rect(Part::Row(1)));
             draw(&mut Canvas::new(&mut mp, mw, mh), &mut scene, t, &menu, &Look { title: "Receitas", entries: &entries, scroll: 0.0, icons: &icons, pill: &pill, over: None }, &palette, s);
             let at = RectF::new(menu.layer.x + menu.panel.x, menu.layer.y + menu.panel.y, menu.panel.width, menu.panel.height);
             let over = super::super::glass_layer::set_in(&mp, menu.layer, (w, h));

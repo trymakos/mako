@@ -93,6 +93,9 @@ mod glyph_fallback;
 mod glass_ink;
 #[cfg(windows)]
 pub mod glass_menu;
+mod mac_menu;
+mod mac_popover;
+mod mac_pyramid;
 #[cfg(windows)]
 pub mod glass_panels;
 #[cfg(windows)]
@@ -198,7 +201,7 @@ mod z_order;
 #[cfg(windows)]
 pub use activity::{default_activity_prefs_path, run_activity_app};
 #[cfg(windows)]
-pub use sonari::{default_sonari_prefs_path, run_sonari_app};
+pub use sonari::{default_sonari_prefs_path, run_sonari_app, torrent_hands};
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
 

@@ -202,6 +202,8 @@ pub(super) fn leave(erase: bool) {
     let Some(exe) = home.removable() else {
         return;
     };
+    // A Sonari that is going away must not be asked to start with Windows.
+    super::autostart::remove();
     unregister_sonari_browser(&exe);
     // The sites that were apps have no Sonari to open them.
     app_identity::unregister_all();

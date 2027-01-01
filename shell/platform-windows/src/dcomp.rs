@@ -1,10 +1,13 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
+use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionSurface, IDCompositionTarget,
+    IDCompositionEffectGroup, IDCompositionScaleTransform, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -18,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 use crate::gpu::Gpu;
+use crate::mac_popover::Spring;
 
 /// What one thread shows its surfaces with: the graphics device all of them share (`Gpu`), and a
 /// composition of its own. Reused across the Dock and its menus, so opening popups incurs zero
@@ -176,6 +180,9 @@ impl DCompContext {
             width: w,
             height: h,
             flags,
+            aside: Cell::new(false),
+            kept: RefCell::new(None),
+            whole: RefCell::new(None),
         })
     }
 }
@@ -191,11 +198,144 @@ pub struct DCompWindowSurface {
     width: u32,
     height: u32,
     flags: u32,
+    /// The next frame is kept for a blink, and not shown (`put_next_aside`).
+    aside: Cell<bool>,
+    kept: RefCell<Option<IDCompositionSurface>>,
+    /// All of what it shows, once it is more than its own frames (`blink`).
+    whole: RefCell<Option<IDCompositionVisual>>,
 }
 
 impl DCompWindowSurface {
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The next frame drawn is kept for [`Self::blink`]: what it shows now stays.
+    pub(crate) fn put_next_aside(&self) {
+        self.aside.set(true);
+    }
+
+    /// Shows the frame put aside for `seconds`, and then what it shows now again, by the compositor
+    /// alone. It begins with [`Self::fade_out`] or [`Self::shrink_out`], that come after it.
+    pub(crate) fn blink(&self, seconds: f32) -> windows::core::Result<()> {
+        let Some(kept) = self.kept.take() else {
+            return Ok(());
+        };
+        // One goes as the other comes: laid over it, what is clear in the one would show the other.
+        let step = |visual: &IDCompositionVisual, from: f32, to: f32| {
+            // SAFETY: The device and the visuals are this surface's, on its thread.
+            unsafe {
+                let animation = self.dcomp.CreateAnimation()?;
+                animation.AddCubic(0.0, from, 0.0, 0.0, 0.0)?;
+                animation.End(f64::from(seconds), to)?;
+                let effect = self.dcomp.CreateEffectGroup()?;
+                effect.SetOpacity(&animation)?;
+                visual.SetEffect(&effect)
+            }
+        };
+        // SAFETY: As above.
+        unsafe {
+            let (whole, over) = (self.dcomp.CreateVisual()?, self.dcomp.CreateVisual()?);
+            over.SetContent(&kept)?;
+            self._target.SetRoot(&whole)?;
+            whole.AddVisual(&self._visual, false, None)?;
+            whole.AddVisual(&over, false, None)?;
+            step(&self._visual, 0.0, 1.0)?;
+            step(&over, 1.0, 0.0)?;
+            self.whole.replace(Some(whole));
+        }
+        Ok(())
+    }
+
+    /// Keeps the frame just drawn, for a blink.
+    fn keep(&self) -> windows::core::Result<()> {
+        let drawn = self.backbuffer()?;
+        let all = D3D11_BOX { left: 0, top: 0, front: 0, right: self.width, bottom: self.height, back: 1 };
+        let turn = self.gpu.turn();
+        // SAFETY: The texture is only written between `BeginDraw` and `EndDraw`, where it says, with
+        // as many pixels as were asked for.
+        unsafe {
+            let kept = self.dcomp.CreateSurface(self.width, self.height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            let mut at = POINT::default();
+            let texture: ID3D11Texture2D = kept.BeginDraw(None, &raw mut at)?;
+            turn.CopySubresourceRegion(&texture, 0, at.x as u32, at.y as u32, 0, &drawn, 0, Some(&raw const all));
+            drop(texture);
+            kept.EndDraw()?;
+            self.kept.replace(Some(kept));
+        }
+        Ok(())
+    }
+
+    /// Shows the frame just drawn, or keeps it if that was asked for.
+    fn flip(&self, sync_interval: u32) -> windows::core::Result<()> {
+        if self.aside.take() {
+            return self.keep();
+        }
+        // SAFETY: The window thread submits the render and the flip on the same device.
+        unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)).ok() }
+    }
+
+    /// Gives all it shows `effect` and, if there is one, `scale`.
+    fn give_all(&self, effect: &IDCompositionEffectGroup, scale: Option<&IDCompositionScaleTransform>) -> windows::core::Result<()> {
+        let whole = self.whole.borrow();
+        let all = whole.as_ref().unwrap_or(&self._visual);
+        // SAFETY: The device and the visuals are this surface's, on its thread.
+        unsafe {
+            if let Some(scale) = scale {
+                all.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                all.SetTransform(scale)?;
+            }
+            all.SetEffect(effect)?;
+            self.dcomp.Commit()
+        }
+    }
+
+    /// Fades what it shows away over `seconds`, easing in and out, once `after` has passed, as the
+    /// compositor does it: no frame of the app's own is drawn for it.
+    pub(crate) fn fade_out(&self, after: f32, seconds: f32) -> windows::core::Result<()> {
+        let t = seconds.max(0.001);
+        // SAFETY: The device and visual are this surface's, on its thread.
+        unsafe {
+            let animation = self.dcomp.CreateAnimation()?;
+            if after > 0.0 {
+                animation.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
+            }
+            animation.AddCubic(f64::from(after), 1.0, 0.0, -3.0 / (t * t), 2.0 / (t * t * t))?;
+            animation.End(f64::from(after + t), 0.0)?;
+            let effect = self.dcomp.CreateEffectGroup()?;
+            effect.SetOpacity(&animation)?;
+            self.give_all(&effect, None)
+        }
+    }
+
+    /// Has what it shows go into the point `about` (its own pixels) on `spring`, fading as it does, once
+    /// `after` has passed, by the compositor alone.
+    pub(crate) fn shrink_out(&self, after: f32, about: [f32; 2], spring: Spring) -> windows::core::Result<()> {
+        const PIECES: usize = 12;
+        let piece = spring.lasts.max(0.01) / PIECES as f32;
+        // SAFETY: The device and visual are this surface's, on its thread.
+        unsafe {
+            let animation = self.dcomp.CreateAnimation()?;
+            if after > 0.0 {
+                animation.AddCubic(0.0, 1.0, 0.0, 0.0, 0.0)?;
+            }
+            for n in 0..PIECES {
+                let (from, to) = (piece * n as f32, piece * (n + 1) as f32);
+                let (a, b) = (1.0 - spring.at(from), 1.0 - spring.at(to));
+                let (va, vb) = (-spring.speed(from), if n + 1 == PIECES { 0.0 } else { -spring.speed(to) });
+                let slope = (b - a) / piece;
+                animation.AddCubic(f64::from(after + from), a, va, (3.0 * slope - 2.0 * va - vb) / piece, (va + vb - 2.0 * slope) / (piece * piece))?;
+            }
+            animation.End(f64::from(after + piece * PIECES as f32), 0.0)?;
+            let scale = self.dcomp.CreateScaleTransform()?;
+            scale.SetScaleX(&animation)?;
+            scale.SetScaleY(&animation)?;
+            scale.SetCenterX2(about[0])?;
+            scale.SetCenterY2(about[1])?;
+            let effect = self.dcomp.CreateEffectGroup()?;
+            effect.SetOpacity(&animation)?;
+            self.give_all(&effect, Some(&scale))
+        }
     }
 
     pub(crate) fn backbuffer(&self) -> windows::core::Result<ID3D11Texture2D> {
@@ -204,8 +344,7 @@ impl DCompWindowSurface {
     }
 
     pub(crate) fn present_gpu(&self) -> windows::core::Result<()> {
-        // SAFETY: The window thread submits the render and the flip on the same device.
-        unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok() }
+        self.flip(0)
     }
 
     /// The last present that reached the screen, and the refresh it did at: for the frame log.
@@ -217,9 +356,8 @@ impl DCompWindowSurface {
     }
 
     pub(crate) fn present_gpu_vsync(&self) -> windows::core::Result<()> {
-        // SAFETY: Queues a VSync-aligned flip on this DirectComposition swap chain so
-        // `waitable_handle()` wakes on exact monitor hardware VSync (120/144/240 Hz).
-        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)).ok() }
+        // Aligned to VSync, `waitable_handle()` wakes on the monitor's own (120/144/240 Hz).
+        self.flip(1)
     }
 
     /// Returns the hardware VSync frame-latency waitable `HANDLE` if created with `waitable_latency = true`.
@@ -275,8 +413,7 @@ impl DCompWindowSurface {
             );
         }
         drop(back_buf);
-        // SAFETY: Flips backbuffer directly into DWM DirectComposition tree (true 120/144/240 Hz!).
-        unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) }.is_ok()
+        self.flip(sync_interval).is_ok()
     }
 }
 

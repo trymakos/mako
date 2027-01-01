@@ -1,8 +1,7 @@
-//! The extensions' buttons in the toolbar, as Safari's: one for each that is on, right before the
-//! address field in a glass of their own (the shield's, when it is there). A click opens the
-//! extension's popup under its button. With Ctrl held a button is dragged to another place, or out
-//! of the toolbar, which takes it away and leaves the extension on. Those there is no room for are
-//! under a "»" at the toolbar's end.
+//! The extensions' buttons in the toolbar, as Safari's: one for each that is on, which comes right
+//! before the address field. A click opens the extension's popup under its button. Each is an item of
+//! the toolbar like any other (`toolbar_edit.rs`): it goes where it is dragged, and out of the toolbar
+//! it is gone and the extension stays on. Those there is no room for are under a "»" at the end.
 
 use std::collections::HashMap;
 
@@ -10,9 +9,14 @@ use mako_ui::Canvas;
 use mako_ui::motion::{DampedSpring, MotionPreference, SpringSpec};
 use shell_core::i18n::SonariStrings;
 use shell_core::sonari::extension_bar::{self as bar, Face};
+use shell_core::sonari::toolbar::extension_id;
+use shell_core::window::IconBitmap;
 use shell_ui::RectF;
-use shell_ui::glass_menu::{GlassMenuIcon, WebIcon};
+use shell_ui::glass_menu::GlassMenuIcon;
 
+use super::bar_buttons::customize_row;
+use super::bar_place::Cell;
+use super::customize_sheet::Ext;
 use super::extensions;
 use super::layout::Hit;
 use super::menus::{self, Action};
@@ -27,9 +31,6 @@ pub(super) const PICTURE: f32 = 19.0;
 const BEHIND: f32 = 0.30;
 /// From the toolbar to a popup.
 const UNDER: f32 = 6.0;
-/// How far a button is dragged before it moves, and how far out of the toolbar it is still in it.
-const SLACK: f32 = 5.0;
-const NEAR: f32 = 14.0;
 /// A button on its way to its place, and one that comes: the tabs' own pace.
 const GLIDE: SpringSpec = SpringSpec {
     stiffness: 729.0,
@@ -67,17 +68,6 @@ struct Known {
     worker: bool,
 }
 
-/// A button held with Ctrl.
-#[derive(Clone, Debug)]
-struct Held {
-    id: String,
-    from: (f32, f32),
-    at: (f32, f32),
-    moved: bool,
-    /// The row as it was, to go back to.
-    row: Vec<String>,
-}
-
 /// Where a button is on its way: how far from its place, and how much of it is there.
 #[derive(Clone, Copy, Debug)]
 struct Way {
@@ -96,11 +86,10 @@ impl Way {
 /// The buttons of a window.
 #[derive(Default)]
 pub(super) struct ExtButtons {
-    /// The extensions with a button, in order: those that fit, then those under the "»".
-    row: Vec<String>,
+    /// The extensions with a button, wherever the toolbar has it.
+    row: Vec<&'static str>,
     known: HashMap<String, Known>,
-    ways: HashMap<String, Way>,
-    held: Option<Held>,
+    ways: HashMap<&'static str, Way>,
     /// The one whose popup hangs over the page, and the button it hangs from.
     open: Option<(String, Hit)>,
     /// The popup there is a line round, on a dark theme or not, and the scale of it.
@@ -108,13 +97,8 @@ pub(super) struct ExtButtons {
 }
 
 impl ExtButtons {
-    pub(super) fn count(&self) -> usize {
-        self.row.len()
-    }
-
-    /// Whether the mouse holds one.
-    pub(super) fn holds(&self) -> bool {
-        self.held.is_some()
+    pub(super) fn ids(&self) -> &[&'static str] {
+        &self.row
     }
 
     /// What was round the popup was lost: it is drawn again.
@@ -126,28 +110,23 @@ impl ExtButtons {
         self.ways.values().any(Way::moving)
     }
 
-    /// Those that have no room in the toolbar, whose first `shown` do.
-    fn rest(&self, shown: usize) -> &[String] {
-        self.row.get(shown..).unwrap_or_default()
-    }
-
-    /// The row becomes `row`, whose buttons are now at `now`; they were at `before`. Each goes from
-    /// where it was, and a new one comes.
-    fn go(&mut self, row: Vec<String>, before: &[f32], now: &[f32], animate: bool) {
-        let old = std::mem::replace(&mut self.row, row);
+    /// The buttons are those of `row`, now at `now`; they were at `before`. Each goes from where it was,
+    /// and a new one comes.
+    fn go(&mut self, row: Vec<&'static str>, before: &[Cell], now: &[Cell], animate: bool) {
+        self.row = row;
         let ways = std::mem::take(&mut self.ways);
-        for (id, &to) in self.row.iter().zip(now) {
-            let was = old.iter().position(|o| o == id).and_then(|n| before.get(n));
+        let at = |cells: &[Cell], id: &'static str| cells.iter().find(|cell| cell.hit == Hit::Extension(id)).map(|cell| cell.rect.x);
+        for &id in self.row.iter().filter(|_| animate) {
+            let Some(to) = at(now, id) else {
+                continue;
+            };
             let mut way = ways.get(id).copied().unwrap_or(Way::HERE);
-            match was {
+            match at(before, id) {
                 Some(from) => way.off.value += from - to,
                 None => way = Way { seen: DampedSpring { value: 0.0, ..Way::HERE.seen }, ..Way::HERE },
             }
-            if !animate {
-                way = Way::HERE;
-            }
             if way.moving() {
-                self.ways.insert(id.clone(), way);
+                self.ways.insert(id, way);
             }
         }
     }
@@ -160,25 +139,36 @@ impl ExtButtons {
         self.ways.retain(|_, way| way.moving());
     }
 
-    /// The buttons as they are drawn over the page at `url`.
-    pub(super) fn shown(&self, url: &str, behind: bool) -> Shown<'_> {
-        let buttons = self.row.iter().map(|id| {
+    /// The buttons at `cells` as they are drawn over the page at `url`.
+    pub(super) fn shown(&self, cells: &[Cell], url: &str, behind: bool) -> Shown<'_> {
+        let buttons = cells.iter().filter_map(|cell| {
+            let Hit::Extension(id) = cell.hit else {
+                return None;
+            };
             let known = self.known.get(id);
             let way = self.ways.get(id).copied().unwrap_or(Way::HERE);
-            Button {
+            Some(Button {
                 face: known.and_then(|k| k.face.as_ref()),
                 reads: known.is_some_and(|k| bar::reaches(&k.hosts, url)),
                 open: self.open.as_ref().is_some_and(|(open, _)| open == id),
                 off: way.off.value,
                 seen: way.seen.value,
-                away: self.held.as_ref().is_some_and(|h| h.moved && h.id == *id),
-            }
+            })
         });
         Shown {
             buttons: buttons.collect(),
             behind,
             more: self.open.as_ref().is_some_and(|(_, from)| *from == Hit::MoreExtensions),
         }
+    }
+
+    /// The extensions of `on` that are on, as Customize Toolbar shows them.
+    pub(super) fn to_offer<'a>(&'a self, on: &'a [super::web::ExtensionInfo]) -> Vec<Ext<'a>> {
+        let one = |ext: &'a super::web::ExtensionInfo| {
+            let face = self.known.get(&ext.id).and_then(|known| known.face.as_ref());
+            Some(Ext { id: extension_id(&ext.id)?, name: &ext.name, face })
+        };
+        on.iter().filter(|ext| ext.enabled).filter_map(one).collect()
     }
 }
 
@@ -193,8 +183,6 @@ pub(super) struct Button<'a> {
     pub open: bool,
     pub off: f32,
     pub seen: f32,
-    /// The pointer has it: its place is empty.
-    pub away: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -208,7 +196,9 @@ pub(super) struct Shown<'a> {
 
 /// An extension's picture in the middle of `rect`: one of a single colour is `ink`, or `accent`
 /// where it may read the page; another has its own colours there, and is grey elsewhere. `by` is how
-/// large it is beside the toolbar's.
+/// large it is beside the toolbar's. A picture that carries its own opaque tile (a dark square
+/// behind a white swirl, a light plate behind dark letters) is read as a template of the toolbar's
+/// ink instead: its hard square would otherwise stand out as a block on the glass.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_face(canvas: &mut Canvas<'_>, rect: RectF, by: f32, face: &Face, (ink, accent): (u32, u32), reads: bool, behind: bool, seen: f32) {
     let side = (face.picture.width as f32 * by).round();
@@ -218,7 +208,10 @@ pub(super) fn draw_face(canvas: &mut Canvas<'_>, rect: RectF, by: f32, face: &Fa
         canvas.blit_bitmap(&bar::tinted(&face.picture, if lit { accent } else { ink }), at, seen);
     } else {
         let seen = if behind { seen * BEHIND } else { seen };
-        if reads {
+        if let Some(tile) = flat_tile(&face.picture) {
+            let glyph = bar::tinted(&as_template(&face.picture, tile), if lit { accent } else { ink });
+            canvas.blit_bitmap(&glyph, at, seen);
+        } else if reads {
             canvas.blit_bitmap(&face.picture, at, seen);
         } else {
             canvas.blit_bitmap(&bar::greyed(&face.picture), at, seen);
@@ -226,12 +219,73 @@ pub(super) fn draw_face(canvas: &mut Canvas<'_>, rect: RectF, by: f32, face: &Fa
     }
 }
 
+/// The red, green and blue of a premultiplied pixel, as they were.
+fn colour(p: u32) -> [u32; 3] {
+    let a = (p >> 24).max(1);
+    [16, 8, 0].map(|at| (((p >> at & 0xFF) * 255 + a / 2) / a).min(255))
+}
+
+/// How light a pixel is, the way `extension_bar` weighs its colours: 0 black, 255 white.
+fn tone(p: u32) -> u32 {
+    let [r, g, b] = colour(p);
+    (r * 77 + g * 150 + b * 29) >> 8
+}
+
+/// The flat tone that fills all four corners of `picture`, when it is an icon that comes with its
+/// own opaque tile (dark, or light) rather than a logo on transparency. None for a transparent
+/// logo and for a coloured tile: those keep their own colours.
+fn flat_tile(picture: &IconBitmap) -> Option<u32> {
+    let (w, h) = (picture.width as usize, picture.height as usize);
+    if w < 3 || h < 3 || picture.bgra_premul.len() != w * h {
+        return None;
+    }
+    let (mut sum, mut least, mut most) = (0u32, 255u32, 0u32);
+    for (x0, y0) in [(0, 0), (w - 2, 0), (0, h - 2), (w - 2, h - 2)] {
+        let mut corner = 0u32;
+        for y in y0..y0 + 2 {
+            for x in x0..x0 + 2 {
+                let p = picture.bgra_premul[y * w + x];
+                if p >> 24 < 0xCC {
+                    return None;
+                }
+                corner += tone(p);
+            }
+        }
+        let corner = corner / 4;
+        least = least.min(corner);
+        most = most.max(corner);
+        sum += corner;
+    }
+    if most - least > 24 {
+        return None;
+    }
+    let bg = sum / 4;
+    (bg <= 48 || bg >= 208).then_some(bg)
+}
+
+/// `picture` as ink: what is not its tile's tone is its alpha, as light as it was. A soft curve
+/// keeps a mid-tone plate quiet so that the bright glyph is what reads; the square itself goes.
+fn as_template(picture: &IconBitmap, bg: u32) -> IconBitmap {
+    let dark = bg <= 127;
+    let span = (if dark { 255 - bg } else { bg }).max(1) as f32;
+    let pixels = picture.bgra_premul.iter().map(|&p| {
+        let level = tone(p);
+        let far = if dark { level.saturating_sub(bg) } else { bg.saturating_sub(level) };
+        let level = (far as f32 / span).clamp(0.0, 1.0).powf(1.6);
+        let covered = (p >> 24) as f32 / 255.0 * level;
+        ((covered * 255.0).round() as u32) << 24
+    });
+    IconBitmap::new(picture.width, picture.height, pixels.collect())
+}
+
 /// The menu of an extension's button.
 fn button_menu(t: &SonariStrings, id: &str) -> menus::Builder {
     let mut b = menus::Builder::default();
-    b.item(t.ext_manage, WebIcon::Puzzle, None, Action::Extension(ExtAction::Manage(id.to_string())))
+    let none = GlassMenuIcon::None;
+    b.item(t.ext_manage, none, None, Action::Extension(ExtAction::Manage(id.to_string())))
         .separator()
-        .item(t.ext_from_bar, WebIcon::Close, None, Action::Extension(ExtAction::TakeOut(id.to_string())));
+        .item(t.ext_from_bar, none, None, Action::Extension(ExtAction::TakeOut(id.to_string())));
+    customize_row(&mut b, t);
     b
 }
 
@@ -244,14 +298,14 @@ fn draw_frame(canvas: &mut Canvas<'_>, rect: RectF, dark: bool, s: f32) {
 }
 
 impl SonariApp {
-    /// The extensions that have a button here, in order: those that are on and were not taken out.
-    /// A private window has none.
-    fn extension_row(&self) -> Vec<String> {
+    /// The extensions that have a button here: those that are on and were not taken out. A private
+    /// window has none.
+    fn extension_row(&self) -> Vec<&'static str> {
         if self.private || self.is_settings() {
             return Vec::new();
         }
         let on = self.engine_extensions.iter().filter(|e| e.enabled).map(|e| e.id.as_str());
-        self.prefs.settings.extension_bar.row(on).into_iter().map(str::to_string).collect()
+        self.prefs.settings.extension_bar.row(on).into_iter().filter_map(extension_id).collect()
     }
 
     /// The extensions, or the settings, changed: the buttons are what they say.
@@ -260,33 +314,17 @@ impl SonariApp {
         for ext in &mut self.about.extensions {
             ext.shown = bar.shows(&ext.id);
         }
-        if self.ext_buttons.held.is_none() {
-            let row = self.extension_row();
-            self.set_extension_row(row, true);
-        }
-    }
-
-    fn set_extension_row(&mut self, row: Vec<String>, animate: bool) {
+        let row = self.extension_row();
         if row == self.ext_buttons.row {
             return;
         }
-        let places = |app: &Self| app.layout.extensions.iter().map(|r| r.x).collect::<Vec<f32>>();
-        let before = places(self);
-        let first = self.ext_buttons.row.is_empty();
-        let animate = animate && !first && !self.reduced_motion();
-        let count = row.len();
-        let same = count == self.ext_buttons.row.len();
-        if same {
-            self.ext_buttons.go(row, &before, &before, animate);
-        } else {
-            // The layout asks how many there are.
-            let old = std::mem::replace(&mut self.ext_buttons.row, row.clone());
-            self.relayout();
-            self.damage.mark(Damage::Full);
-            let now = places(self);
-            self.ext_buttons.row = old;
-            self.ext_buttons.go(row, &before, &now, animate);
-        }
+        // While the whole toolbar glides they go with it.
+        let animate = !self.ext_buttons.row.is_empty() && !self.reduced_motion() && self.bar_edit.glide().is_none();
+        let before = std::mem::take(&mut self.layout.extensions);
+        self.ext_buttons.row.clone_from(&row);
+        self.relayout();
+        self.damage.mark(Damage::Full);
+        self.ext_buttons.go(row, &before, &self.layout.extensions, animate);
         self.mark_chrome();
     }
 
@@ -328,29 +366,30 @@ impl SonariApp {
         }
     }
 
-    /// What the tooltip of the `n`th button says.
-    pub(super) fn extension_tip(&self, n: usize) -> Option<String> {
-        let id = self.ext_buttons.row.get(n)?;
+    /// What the tooltip of the button of `id` says.
+    pub(super) fn extension_tip(&self, id: &str) -> Option<String> {
         let title = self.ext_buttons.known.get(id).and_then(|k| k.title.clone());
-        title.or_else(|| self.engine_extensions.iter().find(|e| e.id == *id).map(|e| e.name.clone()))
+        title.or_else(|| self.engine_extensions.iter().find(|e| e.id == id).map(|e| e.name.clone()))
     }
 
-    /// The menu of the `n`th button.
-    pub(super) fn extension_menu(&self, n: usize) -> Option<menus::Builder> {
-        Some(button_menu(self.strings(), self.ext_buttons.row.get(n)?))
+    /// The menu of the button of `id`.
+    pub(super) fn extension_menu(&self, id: &str) -> menus::Builder {
+        button_menu(self.strings(), id)
     }
 
-    /// The "»": those with no room, each as its button would be.
+    /// The name of extension `id`, and what opens it.
+    pub(super) fn extension_named(&self, id: &str) -> Option<(String, ExtAction)> {
+        let ext = self.engine_extensions.iter().find(|ext| ext.id == id)?;
+        Some((ext.name.clone(), ExtAction::Open(ext.id.clone())))
+    }
+
+    /// The "»": what has no room, each as its button would be.
     pub(super) fn open_more_extensions(&mut self) {
         let Some(from) = self.layout.extensions_more else {
             return;
         };
         let mut menu = menus::Builder::default();
-        for id in self.ext_buttons.rest(self.layout.extensions.len()) {
-            if let Some(ext) = self.engine_extensions.iter().find(|e| e.id == *id) {
-                menu.item(&ext.name, GlassMenuIcon::None, None, Action::Extension(ExtAction::Open(id.clone())));
-            }
-        }
+        self.bar_rest(&mut menu);
         self.menu_below(from, menu);
     }
 
@@ -369,18 +408,10 @@ impl SonariApp {
         self.settings_changed(window);
     }
 
-    /// A click on the `n`th button.
-    pub(super) fn press_extension(&mut self, window: &mut MakoAppWindow, n: usize) {
-        if let Some(id) = self.ext_buttons.row.get(n).cloned() {
-            self.click_extension(window, &id);
-        }
-    }
-
     /// Opens the popup of extension `id` under its button. One with no popup is told of the click, and
     /// one that listens for none opens its options.
-    fn click_extension(&mut self, window: &mut MakoAppWindow, id: &str) {
-        let place = self.ext_buttons.row.iter().position(|r| r == id);
-        let shown = place.and_then(|n| Some((Hit::Extension(n), *self.layout.extensions.get(n)?)));
+    pub(super) fn click_extension(&mut self, window: &mut MakoAppWindow, id: &str) {
+        let shown = self.layout.extensions.iter().find(|cell| matches!(cell.hit, Hit::Extension(here) if here == id)).map(|cell| (cell.hit, cell.rect));
         let Some((from, button)) = shown.or_else(|| Some((Hit::MoreExtensions, self.layout.extensions_more?))) else {
             return;
         };
@@ -466,131 +497,15 @@ impl SonariApp {
         }
         open
     }
-
-    // Moving them.
-
-    /// The button went down on the `n`th with Ctrl held.
-    pub(super) fn hold_extension(&mut self, n: usize, x: f32, y: f32) {
-        if let Some(id) = self.ext_buttons.row.get(n).cloned() {
-            let row = self.ext_buttons.row.clone();
-            self.ext_buttons.held = Some(Held { id, from: (x, y), at: (x, y), moved: false, row });
-        }
-    }
-
-    /// The pointer moved. True while a button goes with it.
-    pub(super) fn drag_extension(&mut self, window: &MakoAppWindow, x: f32, y: f32) -> bool {
-        let Some(mut held) = self.ext_buttons.held.clone() else {
-            return false;
-        };
-        held.at = (x, y);
-        if !held.moved {
-            let slack = SLACK * self.scale;
-            if (x - held.from.0).abs() <= slack && (y - held.from.1).abs() <= slack {
-                return true;
-            }
-            held.moved = true;
-            self.pressed = None;
-            self.buttons.set_pressed(None);
-            self.buttons.set_hovered(None);
-            self.hovered = None;
-            self.mark_chrome();
-        }
-        let row = self.row_with(&held);
-        self.ext_buttons.held = Some(held);
-        self.set_extension_row(row, true);
-        self.show_held_extension(window);
-        true
-    }
-
-    /// The row with what is held where the pointer is, or without it when that is out of the toolbar.
-    fn row_with(&self, held: &Held) -> Vec<String> {
-        let mut row: Vec<String> = held.row.iter().filter(|id| **id != held.id).cloned().collect();
-        let near = NEAR * self.scale;
-        let bar = self.layout.toolbar;
-        let inside = held.at.1 >= bar.y - near && held.at.1 <= bar.bottom() + near && held.at.0 >= bar.x && held.at.0 <= bar.right();
-        if inside {
-            let shown = self.layout.extensions.len();
-            let slot = match self.layout.extensions.first() {
-                Some(first) => bar::slot_at(held.at.0, first.x, first.width, shown.max(1)),
-                None => 0,
-            };
-            row.insert(slot.min(row.len()), held.id.clone());
-        }
-        row
-    }
-
-    /// The picture that goes with the pointer.
-    fn show_held_extension(&mut self, window: &MakoAppWindow) {
-        let Some(held) = self.ext_buttons.held.as_ref().filter(|h| h.moved) else {
-            return;
-        };
-        let side = super::layout::ITEM_W * self.scale;
-        let room = side.round() as usize;
-        self.ghost_pixels.clear();
-        self.ghost_pixels.resize(room * room, 0);
-        let palette = self.palette();
-        let ink = super::glass::ink(palette.dark, super::glass::Weight::Full, true, true);
-        let rect = RectF::new(0.0, 0.0, room as f32, room as f32);
-        let mut canvas = Canvas::new(&mut self.ghost_pixels, room, room);
-        match self.ext_buttons.known.get(&held.id).and_then(|k| k.face.as_ref()) {
-            Some(face) => draw_face(&mut canvas, rect, 1.0, face, (ink, palette.blue), true, false, 1.0),
-            None => self.scene.draw_extension_sign(&mut canvas, rect, ink, self.scale),
-        }
-        let at = (held.at.0 - side * 0.5, held.at.1 - side * 0.5);
-        self.show_aloft(window, at, (room as u32, room as u32));
-    }
-
-    /// The button came up. True when one was held: it stays where it was let go, and out of the
-    /// toolbar it is taken away.
-    pub(super) fn let_go_extension(&mut self, window: &mut MakoAppWindow) -> bool {
-        let Some(held) = self.ext_buttons.held.take() else {
-            return false;
-        };
-        self.pressed = None;
-        self.buttons.set_pressed(None);
-        self.mark_chrome();
-        if !held.moved {
-            return true;
-        }
-        self.hide_ghost();
-        let row = self.ext_buttons.row.clone();
-        let bar = &mut self.prefs.settings.extension_bar;
-        match row.iter().position(|id| *id == held.id) {
-            Some(n) => {
-                bar.arrange(&row);
-                // It goes home from under the pointer.
-                if let Some(rect) = self.layout.extensions.get(n).filter(|_| !self.reduced_motion()) {
-                    let mut way = Way::HERE;
-                    way.off.value = held.at.0 - rect.center_x();
-                    self.ext_buttons.ways.insert(held.id, way);
-                }
-            }
-            None => bar.show(&held.id, false),
-        }
-        self.settings_changed(window);
-        true
-    }
-
-    /// Escape, or the mouse taken away: the row is as it was. False when none was held.
-    pub(super) fn drop_extension(&mut self) -> bool {
-        let Some(held) = self.ext_buttons.held.take() else {
-            return false;
-        };
-        if held.moved {
-            self.hide_ghost();
-            self.set_extension_row(held.row, true);
-        }
-        true
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_core::window::IconBitmap;
 
-    fn row(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|id| id.to_string()).collect()
+    /// The buttons of `ids` at `at`.
+    fn cells(ids: &[&'static str], at: &[f32]) -> Vec<Cell> {
+        ids.iter().zip(at).map(|(id, x)| Cell { hit: Hit::Extension(id), rect: RectF::new(*x, 0.0, 36.0, 36.0) }).collect()
     }
 
     fn settle(buttons: &mut ExtButtons) -> usize {
@@ -605,32 +520,36 @@ mod tests {
     fn a_button_moved_glides_and_then_nothing_moves() {
         let mut b = ExtButtons::default();
         let at = [100.0, 136.0, 172.0];
-        b.go(row(&["a", "b", "c"]), &[], &at, false);
+        let (one, other) = (cells(&["a", "b", "c"], &at), cells(&["b", "a", "c"], &at));
+        b.go(vec!["a", "b", "c"], &[], &one, false);
         assert!(!b.moving(), "the first ones are there at once");
-        b.go(row(&["b", "a", "c"]), &at, &at, true);
-        let off = |b: &ExtButtons| b.shown("", false).buttons.iter().map(|b| b.off).collect::<Vec<_>>();
-        assert_eq!(off(&b), [36.0, -36.0, 0.0], "each still where it was");
+        b.go(vec!["b", "a", "c"], &one, &other, true);
+        let off = |b: &ExtButtons, at: &[Cell]| b.shown(at, "", false).buttons.iter().map(|b| b.off).collect::<Vec<_>>();
+        assert_eq!(off(&b, &other), [36.0, -36.0, 0.0], "each still where it was");
         // Moved again on the way, it goes on from where it is.
         b.step(0.02, MotionPreference::Full);
-        let mid = off(&b);
-        b.go(row(&["a", "b", "c"]), &at, &at, true);
-        assert!((off(&b)[0] - (mid[1] + 36.0)).abs() < 0.01 && off(&b)[0].abs() < 36.0);
+        let mid = off(&b, &other);
+        b.go(vec!["a", "b", "c"], &other, &one, true);
+        let now = off(&b, &one);
+        assert!((now[0] - (mid[1] + 36.0)).abs() < 0.01 && now[0].abs() < 36.0);
         assert!(settle(&mut b) < 200);
-        assert!(b.ways.is_empty() && off(&b) == [0.0; 3], "0% at rest");
+        assert!(b.ways.is_empty() && off(&b, &one) == [0.0; 3], "0% at rest");
     }
 
     #[test]
     fn a_new_button_comes_and_without_motion_it_is_there() {
         let mut b = ExtButtons::default();
-        b.go(row(&["a"]), &[], &[136.0], false);
-        b.go(row(&["a", "b"]), &[136.0], &[100.0, 136.0], true);
-        let seen = b.shown("", false).buttons.iter().map(|b| b.seen).collect::<Vec<_>>();
+        let (one, two, three) = (cells(&["a"], &[136.0]), cells(&["a", "b"], &[100.0, 136.0]), cells(&["a", "b", "c"], &[64.0, 100.0]));
+        b.go(vec!["a"], &[], &one, false);
+        b.go(vec!["a", "b"], &one, &two, true);
+        let seen = b.shown(&two, "", false).buttons.iter().map(|b| b.seen).collect::<Vec<_>>();
         assert_eq!(seen, [1.0, 0.0]);
         b.step(0.008, MotionPreference::Reduced);
         assert!(!b.moving());
-        b.go(row(&["a", "b", "c"]), &[100.0, 136.0], &[64.0, 100.0], false);
+        b.go(vec!["a", "b", "c"], &two, &three, false);
         assert!(!b.moving());
-        assert_eq!(b.rest(2), ["c"], "what does not fit is under the more button");
+        b.go(vec!["a", "b", "c"], &two, &three, true);
+        assert!(b.ways.contains_key("a") && !b.ways.contains_key("c"), "one under the » is nowhere");
     }
 
     #[test]
@@ -652,12 +571,75 @@ mod tests {
         assert!(faint & 0xFF > 150 && faint >> 16 & 0xFF == 0xFF, "fainter, and still red");
     }
 
+    /// What `draw_face` leaves in a 16×16 canvas of the toolbar's dark fill, `0xFF262626`.
+    fn face_shown(face: &Face, reads: bool) -> Vec<u32> {
+        let mut px = vec![0xFF26_2626u32; 16 * 16];
+        draw_face(&mut Canvas::new(&mut px, 16, 16), RectF::new(0.0, 0.0, 16.0, 16.0), 1.0, face, (0xD9FF_FFFF, 0xFF00_7AFF), reads, false, 1.0);
+        px
+    }
+
+    #[test]
+    fn an_icon_with_its_own_dark_tile_becomes_a_template_without_the_square() {
+        // A black 8×8 tile with a dark grey plate (76) and a white glyph (254) in it, as the
+        // toolbar's extension pictures often come.
+        let mut px = vec![0xFF00_0000u32; 64];
+        for y in 1..7 {
+            for x in 1..7 {
+                px[y * 8 + x] = 0xFF4C_4C4C;
+            }
+        }
+        for at in [3 * 8 + 4, 4 * 8 + 4, 4 * 8 + 3] {
+            px[at] = 0xFFFE_FEFE;
+        }
+        let tile = Face { picture: IconBitmap::new(8, 8, px), plain: false };
+        let dark = face_shown(&tile, false);
+        assert_eq!(dark[4 * 16 + 4], 0xFF26_2626, "the black corner is gone");
+        let glyph = dark[8 * 16 + 8] >> 16 & 0xFF;
+        assert!(glyph >= 0xDC, "the white glyph is drawn in the toolbar's ink: {glyph:#x}");
+        let plate = dark[5 * 16 + 5] >> 16 & 0xFF;
+        assert!(plate > 0x2C && plate < glyph, "the plate stays quiet between glass and glyph: {plate:#x}");
+        // Where it may read the page the glyph takes the accent, as a plain one does.
+        let lit = face_shown(&tile, true);
+        let accent = lit[8 * 16 + 8];
+        assert_eq!(accent >> 24, 0xFF, "opaque");
+        assert_eq!(accent >> 16 & 0xFF, 0, "no red in the accent");
+        assert!((((accent >> 8) & 0xFF) as i32 - 0x7A).abs() <= 2 && ((accent & 0xFF) as i32 - 0xFF).abs() <= 2, "accent where it may read: {accent:#x}");
+        assert_eq!(lit[4 * 16 + 4], 0xFF26_2626, "still no square");
+
+        // A light plate with a dark glyph is a tile too: the plate goes, the glyph is ink.
+        let mut lp = vec![0xFFFF_FFFFu32; 64];
+        for at in [3 * 8 + 4, 4 * 8 + 4, 4 * 8 + 3] {
+            lp[at] = 0xFF00_0000;
+        }
+        let light = Face { picture: IconBitmap::new(8, 8, lp), plain: false };
+        let shown = face_shown(&light, false);
+        assert_eq!(shown[4 * 16 + 4], 0xFF26_2626, "the white plate is gone");
+        assert!(shown[8 * 16 + 8] >> 16 & 0xFF >= 0xDC, "the dark glyph is ink");
+    }
+
+    #[test]
+    fn a_coloured_logo_or_tile_keeps_its_own_picture() {
+        // A logo on transparency: an orange square on nothing.
+        let mut logo = vec![0u32; 64];
+        for y in 1..7 {
+            for x in 1..7 {
+                logo[y * 8 + x] = 0xFFE0_7020;
+            }
+        }
+        let logo = Face { picture: IconBitmap::new(8, 8, logo), plain: false };
+        assert_eq!(face_shown(&logo, true)[8 * 16 + 8], 0xFFE0_7020, "brand colour kept when it may read");
+        // An opaque mid-tone tile (red) is neither a dark nor a light plate: it keeps its colour.
+        let red = Face { picture: IconBitmap::new(8, 8, vec![0xFFFF_0000; 64]), plain: false };
+        assert_eq!(face_shown(&red, true)[8 * 16 + 8], 0xFFFF_0000);
+        assert_ne!(face_shown(&red, false)[8 * 16 + 8], 0xFFFF_0000, "and still greys when it may not");
+    }
+
     #[test]
     fn a_buttons_menu_manages_it_or_takes_it_out() {
         let t = super::super::sonari_strings_in(shell_core::i18n::Language::PtBr);
         let menu = button_menu(t, "abc").pending((0.0, 0.0), crate::glass_menu::AnchorPlacement::Cursor);
         let actions: Vec<_> = menu.actions.iter().map(|(_, a)| a.clone()).collect();
-        assert_eq!(actions, [Action::Extension(ExtAction::Manage("abc".into())), Action::Extension(ExtAction::TakeOut("abc".into()))]);
+        assert_eq!(actions, [Action::Extension(ExtAction::Manage("abc".into())), Action::Extension(ExtAction::TakeOut("abc".into())), Action::CustomizeBar]);
     }
 
     #[test]

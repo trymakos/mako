@@ -10,14 +10,26 @@ use shell_core::sonari::is_own_page;
 use shell_ui::{AnchorPlacement, GlassMenuIcon, WebIcon};
 
 use super::dialog::Answer;
+use super::layout::Hit;
 use super::media::{Act, Found, Way};
 use super::menus::{self, Action, Builder};
-use super::web::{MenuTarget, PageMenuItem};
+use super::spelling::{Speller, lone_word};
+use super::web::{MenuTarget, PageMenuItem, TargetKind};
 use super::{Damage, SonariApp, image, picture};
 use crate::app_window::MakoAppWindow;
 
-/// The longest a menu waits for its page.
-const PATIENCE: Duration = Duration::from_millis(200);
+/// The longest a menu waits for its page: two frames or so. One with much to do, or with frames of
+/// other sites that have, answers late, and a menu that waited for it would seem stuck. It was asked
+/// before the menu was anyway ([`SonariApp::film_ahead`]).
+const PATIENCE: Duration = Duration::from_millis(30);
+/// And where a film is known to be: the menu is often opened for it.
+const FILM_PATIENCE: Duration = Duration::from_millis(150);
+/// For how long what a page said is true of it still.
+const FRESH: Duration = Duration::from_millis(2000);
+/// How far the pointer goes between a button's press and its release, in pixels, and is where it was.
+const STILL: i32 = 4;
+/// And for Windows to say what a word could be: the first time it reads its dictionaries.
+const SPELLING: Duration = Duration::from_millis(600);
 
 /// How long the engine has to take a film's window away. It took it 7 ms.
 const AWAY: Duration = Duration::from_millis(80);
@@ -135,7 +147,7 @@ fn address(b: &mut Builder, t: &SonariStrings, it: &Subject, save: impl FnOnce(&
     }
     save(b);
     if let Some(source) = &media.source {
-        b.item(t.ctx_copy_media_address, WebIcon::Link, None, Action::CopyText(source.clone()));
+        b.item(t.ctx_copy_media_address, GlassMenuIcon::None, None, Action::CopyText(source.clone()));
     }
 }
 
@@ -191,13 +203,54 @@ struct Wait {
     at: (f32, f32),
     menu: Menu,
     found: Option<Found>,
+    /// The longest it waits.
+    most: Duration,
+}
+
+/// What is asked of a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum About {
+    /// The film or sound it is most about.
+    Best,
+    /// The one at this point of it, in its own pixels.
+    At((i32, i32)),
+}
+
+impl About {
+    /// Whether the answer to this is the one to `other` too.
+    fn is_as(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Best, Self::Best) => true,
+            (Self::At(a), Self::At(b)) => (a.0 - b.0).abs() <= STILL && (a.1 - b.1).abs() <= STILL,
+            _ => false,
+        }
+    }
+}
+
+/// A page that was asked for its film, and what it said so far.
+struct Early {
+    ask: u64,
+    tab: u64,
+    about: About,
+    since: Instant,
+    found: Option<Found>,
+    /// That was all.
+    last: bool,
+}
+
+/// How long a menu waits for a page: `known` when it said of a film before, `heard` when there is one
+/// for sure.
+fn patience(known: bool, heard: bool) -> Duration {
+    if heard && !known { FILM_PATIENCE } else { PATIENCE }
 }
 
 /// What was asked of the pages about their films, and not answered yet.
 #[derive(Default)]
 pub(super) struct Asked {
     count: u64,
+    early: Option<Early>,
     menu: Option<Wait>,
+    speller: Option<Speller>,
     /// The tabs about to sleep, by question: not one whose film is in a window of its own.
     naps: HashMap<u64, u64>,
     /// The tab whose film left its window, and when.
@@ -210,12 +263,74 @@ impl SonariApp {
         self.asked_media.count
     }
 
-    /// Holds `menu` until page `tab` said what film it has, or for [`PATIENCE`]. `asked` when the
-    /// page is being asked.
-    fn wait_for_film(&mut self, window: &mut MakoAppWindow, wait: Wait, asked: bool) {
-        self.drop_waiting_menu();
+    /// The menu that is about to be asked for will want to know the film at (`x`, `y`) of the window,
+    /// where the right button went down: of the page there, or of the tab.
+    pub(super) fn film_ahead(&mut self, x: f32, y: f32) {
+        let place = if self.layout.page.contains(x, y) {
+            self.web.place_at(x as i32, y as i32).map(|(id, (x, y))| {
+                let dot = self.web.dot(id);
+                (id, About::At(((x as f32 / dot).round() as i32, (y as f32 / dot).round() as i32)))
+            })
+        } else {
+            let tab = match self.chrome_at(x, y) {
+                Some(Hit::Tab(n) | Hit::TabClose(n) | Hit::TabAudio(n)) => self.tabs.all().get(n).map(|tab| tab.id),
+                Some(Hit::Address) if self.compact() && !self.field_focused => self.tabs.active_id(),
+                _ => None,
+            };
+            tab.map(|id| (id, About::Best))
+        };
+        if let Some((id, about)) = place {
+            self.ask_film(id, about);
+        }
+    }
+
+    /// The same, as the pointer comes to the page's menu: that one opens on the press.
+    pub(super) fn options_ahead(&mut self) {
+        if let Some(id) = self.page_in_front() {
+            self.ask_film(id, About::Best);
+        }
+    }
+
+    /// Asks page `tab` for its film, unless it was just now. False when there is no page to ask.
+    fn ask_film(&mut self, tab: u64, about: About) -> bool {
+        if !self.tabs.get(tab).is_some_and(|tab| !is_own_page(&tab.url)) {
+            return false;
+        }
+        let before = self.asked_media.early.take().filter(|early| early.tab == tab && early.about.is_as(about));
+        if before.as_ref().is_some_and(|early| early.since.elapsed() < FRESH) {
+            self.asked_media.early = before;
+            return true;
+        }
+        let ask = self.next_ask();
+        let asked = match about {
+            About::Best => self.web.media_best(tab, ask),
+            About::At(at) => self.web.media_at(tab, ask, at),
+        };
         if asked {
-            self.web.wake_in(PATIENCE);
+            // What it said the last time is better than nothing.
+            let found = before.and_then(|early| early.found);
+            self.asked_media.early = Some(Early { ask, tab, about, since: Instant::now(), found, last: false });
+        }
+        asked
+    }
+
+    /// Opens `menu` about page `tab` with the film it has, which it may have said already; `heard`
+    /// when there is one for sure.
+    fn open_with_film(&mut self, window: &mut MakoAppWindow, (tab, about): (u64, About), at: (f32, f32), menu: Menu, heard: bool) {
+        self.drop_waiting_menu();
+        let asked = self.ask_film(tab, about);
+        let early = self.asked_media.early.as_ref().filter(|_| asked);
+        let (ask, found) = early.map_or((0, None), |early| (early.ask, early.found.clone()));
+        let waits = early.is_some_and(|early| !early.last);
+        let heard = heard || self.tabs.get(tab).is_some_and(|tab| tab.playing_audio);
+        let most = patience(found.is_some(), heard);
+        self.wait_or_open(window, Wait { ask, since: Instant::now(), tab, at, menu, found, most }, waits);
+    }
+
+    /// Holds a menu until what it waits for was said, or for as long as it may.
+    fn wait_or_open(&mut self, window: &mut MakoAppWindow, wait: Wait, waits: bool) {
+        if waits {
+            self.web.wake_in(wait.most);
             self.asked_media.menu = Some(wait);
         } else {
             self.open_waited(window, wait);
@@ -238,33 +353,42 @@ impl SonariApp {
         // As the page counts, which in a viewport is not as the window does.
         let dot = self.web.dot(tab);
         target.at = ((target.at.0 as f32 / dot).round() as i32, (target.at.1 as f32 / dot).round() as i32);
-        let ask = self.next_ask();
         // Words and fields have menus of their own, whatever they lie over.
-        let asked = !target.editable && target.selection.is_none() && self.web.media_at(tab, ask, target.at);
-        let wait = Wait { ask, since: Instant::now(), tab, at: self.page_pointer, menu: Menu::Page { request, items, target }, found: None };
-        self.wait_for_film(window, wait, asked);
+        if !target.editable && target.selection.is_none() {
+            let (about, heard) = ((tab, About::At(target.at)), target.kind == TargetKind::Media);
+            return self.open_with_film(window, about, self.page_pointer, Menu::Page { request, items, target }, heard);
+        }
+        self.drop_waiting_menu();
+        let ask = self.next_ask();
+        let word = target.selection.as_deref().filter(|_| target.editable).and_then(lone_word);
+        let asked = word.is_some_and(|word| self.asked_media.speller.get_or_insert_with(|| Speller::new(window.wake_handle())).ask(ask, word));
+        let wait = Wait { ask, since: Instant::now(), tab, at: self.page_pointer, menu: Menu::Page { request, items, target }, found: None, most: SPELLING };
+        self.wait_or_open(window, wait, asked);
     }
 
     /// Tab `tab`'s menu, at `at`.
     pub(super) fn tab_menu_asked(&mut self, window: &mut MakoAppWindow, tab: u64, at: (f32, f32)) {
         let line = self.groups.menu_line.take();
-        let ask = self.next_ask();
-        let web = self.tabs.get(tab).is_some_and(|tab| !is_own_page(&tab.url));
-        let asked = web && self.web.media_best(tab, ask);
-        self.wait_for_film(window, Wait { ask, since: Instant::now(), tab, at, menu: Menu::Tab, found: None }, asked);
+        self.open_with_film(window, (tab, About::Best), at, Menu::Tab, false);
         self.groups.menu_line = line;
     }
 
     /// The menu at the start of the address field, of the page in front.
     pub(super) fn options_asked(&mut self, window: &mut MakoAppWindow, tab: u64) {
-        let ask = self.next_ask();
-        let asked = self.page_in_front() == Some(tab) && self.web.media_best(tab, ask);
-        self.wait_for_film(window, Wait { ask, since: Instant::now(), tab, at: (0.0, 0.0), menu: Menu::Options, found: None }, asked);
+        self.open_with_film(window, (tab, About::Best), (0.0, 0.0), Menu::Options, false);
     }
 
     /// Opens the menu that waits, when its page took too long.
     pub(super) fn waited_enough(&mut self, window: &mut MakoAppWindow) {
-        if let Some(wait) = self.asked_media.menu.take_if(|wait| wait.since.elapsed() >= PATIENCE) {
+        if let Some((ask, spelt)) = self.asked_media.speller.as_ref().and_then(Speller::heard)
+            && let Some(mut wait) = self.asked_media.menu.take_if(|wait| wait.ask == ask)
+        {
+            if let Menu::Page { target, .. } = &mut wait.menu {
+                target.spelt = spelt;
+            }
+            self.open_waited(window, wait);
+        }
+        if let Some(wait) = self.asked_media.menu.take_if(|wait| wait.since.elapsed() >= wait.most) {
             self.open_waited(window, wait);
         }
         if let Some((id, _)) = self.asked_media.back.take_if(|(_, since)| since.elapsed() >= AWAY)
@@ -283,6 +407,10 @@ impl SonariApp {
         if last && let Some(tab) = self.asked_media.naps.remove(&ask) {
             let out = found.is_some_and(|found| found.media.pip == Way::In);
             return self.sleeps_unless(tab, out);
+        }
+        if let Some(early) = self.asked_media.early.as_mut().filter(|early| early.ask == ask) {
+            early.found.clone_from(&found);
+            early.last = last;
         }
         if let Some(wait) = self.asked_media.menu.as_mut().filter(|wait| wait.ask == ask) {
             wait.found = found;
@@ -376,8 +504,21 @@ pub(super) fn sample_film() -> Subject {
 mod tests {
     use super::*;
     use crate::sonari::media::Media;
-    use crate::sonari::web::TargetKind;
     use shell_core::Language;
+
+    /// A page busy with its own work held each menu for a fifth of a second.
+    #[test]
+    fn a_menu_waits_for_its_page_only_where_a_film_is_heard() {
+        assert!(patience(false, false) <= Duration::from_millis(34), "two frames");
+        assert_eq!(patience(true, true), PATIENCE, "it is known what it has");
+        assert!(patience(false, true) > PATIENCE);
+    }
+
+    #[test]
+    fn what_was_asked_as_the_button_went_down_is_the_menus_as_it_comes_up() {
+        assert!(About::Best.is_as(About::Best) && About::At((300, 200)).is_as(About::At((302, 197))));
+        assert!(!About::At((300, 200)).is_as(About::At((320, 200))) && !About::At((0, 0)).is_as(About::Best));
+    }
     use shell_core::i18n::sonari_strings_in;
     use shell_core::sonari::Tabs;
     use shell_ui::GlassMenuEntry;
@@ -417,8 +558,7 @@ mod tests {
                         let action = actions.iter().find(|(n, _)| n == id).expect("it does something").1.clone();
                         out.push((label.clone(), action, *checked, *enabled));
                     }
-                    GlassMenuEntry::Submenu { items, .. } => walk(items, actions, out),
-                    _ => {}
+                    entry => walk(entry.items().unwrap_or_default(), actions, out),
                 }
             }
         }

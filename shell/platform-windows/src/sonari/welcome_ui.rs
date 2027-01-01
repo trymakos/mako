@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use mako_ui::canvas::Canvas;
 use mako_ui::geom::RectF;
+use mako_ui::widgets::slider::{KnobPhysics, SliderMotion};
 use mako_ui::widgets::switch::{SwitchMotion, SwitchPhysics, TRAVEL};
 use shell_core::{Language, SonariStrings};
 use shell_core::i18n::{LanguagePreference, fill, sonari_strings_in};
@@ -15,6 +16,7 @@ use shell_core::sonari::translate::{self as tongues, Pack, megabytes};
 use shell_core::sonari::{OwnPage, START_URL};
 
 use super::dialog::AskKind;
+use super::glass_slider::At;
 use super::glass_layer::GlassLayer;
 use super::glide::Scrolls;
 use super::import::{Browser, File, Outcome};
@@ -83,10 +85,19 @@ struct Guide {
     slide: Slide,
     switches: SwitchPhysics<Key>,
     motion: Option<SwitchMotion<Key>>,
+    /// The dark glass slider being dragged, its rail in window pixels, and the spring of its knob.
+    slider_drag: Option<At>,
+    slider_track: Option<RectF>,
+    knob: KnobPhysics<At>,
+    slider_motion: Option<SliderMotion<At>>,
     /// What is on the layer now, and where its parts are.
     shown: Option<(Ground, Page, Geom)>,
     /// All of a page that scrolls, and what it was drawn with: scrolling only moves it.
     all: Option<(Page, Vec<u32>)>,
+    /// The panel itself is drawn with a glass that was tuned since.
+    turned: bool,
+    /// The panel's shadow alone, kept while its glass is tuned.
+    shade: Option<Vec<u32>>,
     /// Since when each picture of the news is on its way, and how far it is.
     begun: [Option<Instant>; Art::ALL.len()],
     played: Played,
@@ -213,7 +224,19 @@ impl Welcome {
     }
 
     pub(super) fn moving(&self) -> bool {
-        self.going.is_some() || self.guide.as_ref().is_some_and(|guide| guide.switches.is_moving() || guide.playing())
+        self.going.is_some()
+            || self.guide.as_ref().is_some_and(|guide| {
+                guide.switches.is_moving()
+                    || guide.playing()
+            })
+            || self.slides()
+    }
+
+    /// Whether a glass slider is held, or its knob still settles.
+    pub(super) fn slides(&self) -> bool {
+        self.guide
+            .as_ref()
+            .is_some_and(|guide| guide.slider_drag.is_some() || guide.slider_motion.is_some() || guide.knob.is_moving())
     }
 
     /// The pointer was taken away: nothing stays held.
@@ -221,7 +244,35 @@ impl Welcome {
         if let Some(guide) = self.guide.as_mut() {
             guide.pressed = None;
             guide.switches.cancel();
+            guide.slider_drag = None;
+            guide.slider_track = None;
         }
+    }
+
+    /// The glass slider held, and its rail in window pixels.
+    pub(super) fn active_slider(&self) -> Option<(At, RectF)> {
+        let guide = self.guide.as_ref()?;
+        Some((guide.slider_drag?, guide.slider_track?))
+    }
+
+    /// The pointer moves with a glass slider held: its knob follows.
+    pub(super) fn track_slider(&mut self, x: f32) {
+        if let Some(guide) = self.guide.as_mut().filter(|guide| guide.slider_drag.is_some()) {
+            guide.knob.track_pointer(Instant::now(), x);
+        }
+    }
+
+    /// The glass slider under `(x, y)`, where its knob would go and its rail in window pixels:
+    /// only a press on the rail (or 7 DIP beside it) takes it, as in Settings.
+    fn slider_grab(&self, x: f32, y: f32, s: f32) -> Option<(At, f32, RectF)> {
+        let (ground, page, geom) = self.guide.as_ref()?.shown.as_ref()?;
+        let (px, py) = self.at(x, y)?;
+        let part = geom.part_at(page, px, py)?;
+        let at = part.glass()?;
+        let place = geom.slider(at)?;
+        let left = ground.panel.rect.x;
+        let track = RectF::new(place.track.x + left, place.track.y + ground.panel.rect.y, place.track.width, place.track.height);
+        place.in_reach(px, s).then(|| (at, place.fraction_at(px), track))
     }
 
     /// The window has another surface, with no layers: the screen waits for the next time.
@@ -233,6 +284,14 @@ impl Welcome {
     pub(super) fn draw_again(&mut self) {
         if let Some(guide) = self.guide.as_mut() {
             guide.shown = None;
+        }
+    }
+
+    /// The dark glass is tuned to something else: of the screen only the panel is made of it, not
+    /// what is written on it.
+    pub(super) fn turn_glass(&mut self) {
+        if let Some(guide) = self.guide.as_mut() {
+            guide.turned = true;
         }
     }
 
@@ -344,11 +403,17 @@ impl SonariApp {
             slide: Slide::Stay,
             switches: SwitchPhysics::default(),
             motion: None,
+            slider_drag: None,
+            slider_track: None,
+            knob: KnobPhysics::default(),
+            slider_motion: None,
             shown: None,
             all: None,
+            turned: false,
+            shade: None,
             begun: Default::default(),
             played: Played::default(),
-            plates: path.has(Step::News).then(news::Plates::open),
+            plates: path.has(Step::News).then(|| news::Plates::open(self.lang)),
             since: Instant::now(),
         });
         self.take_keyboard(window);
@@ -420,6 +485,8 @@ impl SonariApp {
             theme: place(true).unwrap_or(0),
             // Vertical is none of those shown there.
             layout: place(false).unwrap_or(3),
+            glass_opacity: set.glass_opacity,
+            glass_border: set.glass_border,
             browsers: self
                 .browsers
                 .iter()
@@ -448,6 +515,7 @@ impl SonariApp {
             focus: guide.focus,
             scroll: guide.scroll,
             motion: guide.motion,
+            slider_motion: guide.slider_motion,
             played: guide.played,
         }
     }
@@ -548,7 +616,8 @@ impl SonariApp {
         };
         let mut page = self.welcome_page(guide);
         let fresh = guide.shown.as_ref().is_none_or(|(before, ..)| *before != ground);
-        if !fresh && guide.shown.as_ref().is_some_and(|(_, before, _)| *before == page) {
+        let turned = std::mem::take(&mut guide.turned);
+        if !fresh && !turned && guide.shown.as_ref().is_some_and(|(_, before, _)| *before == page) {
             return;
         }
         let rect = ground.panel.rect;
@@ -578,10 +647,25 @@ impl SonariApp {
         let Some(layer) = self.welcome.layer.as_mut() else {
             return;
         };
-        if fresh {
+        if fresh || turned {
             let pad = ground.panel.pad;
             let body = RectF::new(pad, pad, rect.width, rect.height);
-            let size = paint(pixels, (rect.width + pad * 2.0, rect.height + pad * 2.0), |canvas| welcome::draw_body(canvas, body, &palette, s));
+            if fresh {
+                guide.shade = None;
+            }
+            let size = paint(pixels, (rect.width + pad * 2.0, rect.height + pad * 2.0), |canvas| {
+                if !turned {
+                    return welcome::draw_body(canvas, body, &palette, s);
+                }
+                let shade = guide.shade.take().filter(|shade| shade.len() == canvas.pixels.len()).unwrap_or_else(|| {
+                    let mut shade = vec![0; canvas.pixels.len()];
+                    welcome::draw_shade(&mut Canvas::new(&mut shade, canvas.width, canvas.height), body, &palette, s);
+                    shade
+                });
+                canvas.pixels.copy_from_slice(&shade);
+                guide.shade = Some(shade);
+                welcome::draw_body_on(canvas, body, &palette, s);
+            });
             let _ = layer.show(ground.panel, size, pixels);
         }
         let before = guide.shown.as_ref().map(|(_, page, _)| page).filter(|_| !fresh);
@@ -590,14 +674,13 @@ impl SonariApp {
             let mut draw = |canvas: &mut Canvas<'_>, page: &Page, geom: &Geom| welcome::draw_page(canvas, &mut scene.text, &mut scene.glyphs, page, geom, t, &look);
             let size = if geom.most_scroll() > 0.0 {
                 let still = Page { scroll: 0.0, ..page.above() };
-                let of = |page: &Page| Page { played: Played::default(), ..page.clone() };
-                let kept = guide.all.take().filter(|(before, _)| !fresh && of(before) == of(&still));
+                let kept = guide.all.take().filter(|(before, _)| !fresh && before.stays_as(&still));
                 let whole = geom.unrolled();
                 let kept = match kept {
-                    Some((before, mut all)) if before.played != still.played => {
-                        // Only the pictures on their way are drawn again.
+                    Some((before, mut all)) if before != still => {
+                        // Only the pictures on their way, and the glass's sliders, are drawn again.
                         let (w, h) = (rect.width as usize, whole.foot as usize);
-                        welcome::draw_moved(&mut Canvas::new(&mut all, w, h), &mut scene.text, &still, &before.played, &whole, &look);
+                        welcome::draw_moved(&mut Canvas::new(&mut all, w, h), &mut scene.text, &still, &before, &whole, t, &look);
                         (still, all)
                     }
                     Some(kept) => kept,
@@ -643,6 +726,9 @@ impl SonariApp {
         let part = self.welcome.part_at(x, y);
         let s = self.scale;
         if let Some(guide) = self.welcome.guide.as_mut() {
+            if guide.slider_drag.is_some() {
+                return true;
+            }
             if guide.switches.pressed {
                 self.list_dirty |= guide.switches.drag(x, TRAVEL * s, s);
             }
@@ -662,17 +748,31 @@ impl SonariApp {
         let part = self.welcome.part_at(x, y);
         let reduced = self.reduced_motion();
         let on = self.welcome_switch(part);
+        let grab = if part.and_then(Part::glass).is_some() { self.welcome.slider_grab(x, y, self.scale) } else { None };
+        let mut start = None;
         if let Some(guide) = self.welcome.guide.as_mut() {
-            guide.pressed = part;
             guide.hover = part;
             guide.focus = None;
-            if let Some((key, on)) = on {
-                guide.switches.set_reduced_motion(reduced);
-                guide.switches.press(key, on, Some(x));
+            if let Some((at, fraction, track)) = grab {
+                guide.pressed = None;
+                guide.slider_drag = Some(at);
+                guide.slider_track = Some(track);
+                guide.knob.set_reduced_motion(reduced);
+                guide.knob.track_pointer(Instant::now(), x);
+                start = Some((at, fraction));
+            } else {
+                guide.pressed = part;
+                if let Some((key, on)) = on {
+                    guide.switches.set_reduced_motion(reduced);
+                    guide.switches.press(key, on, Some(x));
+                }
             }
         }
         window.capture_pointer();
         self.list_dirty = true;
+        if let Some((at, fraction)) = start {
+            self.apply_glass_slider(at, fraction);
+        }
         true
     }
 
@@ -686,6 +786,11 @@ impl SonariApp {
             return true;
         };
         self.list_dirty = true;
+        let dragging = guide.slider_drag.take();
+        guide.slider_track = None;
+        if dragging.is_some() {
+            return true;
+        }
         let pressed = guide.pressed.take();
         let dragged = if guide.switches.pressed { guide.switches.release() } else { None };
         match (pressed, dragged) {
@@ -750,6 +855,13 @@ impl SonariApp {
                 if let Some(part) = tongue.zip(geom).and_then(|(n, geom)| geom.beside(n, way)) {
                     self.welcome_focus(Some(part));
                 }
+            }
+            // The dark glass's sliders step with Left and Right, as Settings' sliders do.
+            vk::LEFT | vk::RIGHT if focus.and_then(Part::glass).is_some() && !mods.ctrl && !mods.alt => {
+                let at = focus.and_then(Part::glass).expect("a glass slider");
+                let delta = if key == vk::LEFT { -0.025 } else { 0.025 };
+                let to = at.fraction_in(&self.prefs.settings) + delta;
+                self.apply_glass_slider(at, to);
             }
             vk::LEFT | vk::UP | vk::RIGHT | vk::DOWN if !mods.ctrl && !mods.alt => {
                 if let Some(part) = page.arrow(focus, matches!(key, vk::LEFT | vk::UP)) {
@@ -852,6 +964,7 @@ impl SonariApp {
                 self.prefs.settings.tab_layout = welcome::LAYOUTS[n];
                 self.settings_changed(window);
             }
+            Part::GlassOpacity | Part::GlassBorder => {}
             Part::Engine(n) => {
                 prefs::set_choice(&mut self.prefs.settings, Key::SearchEngine, n);
                 self.settings_changed(window);
@@ -901,6 +1014,18 @@ impl SonariApp {
         if let Some(guide) = self.welcome.guide.as_mut().filter(|guide| guide.playing()) {
             self.list_dirty |= guide.play(now);
         }
+        let s = self.scale;
+        let drag = self.welcome.guide.as_ref().and_then(|guide| guide.slider_drag);
+        if let Some(guide) = self.welcome.guide.as_mut()
+            && (guide.slider_drag.is_some() || guide.slider_motion.is_some() || guide.knob.is_moving())
+        {
+            let moved = guide.knob.step(now, drag, s);
+            let motion = guide.knob.motion();
+            if moved || motion != guide.slider_motion {
+                guide.slider_motion = motion;
+                self.list_dirty = true;
+            }
+        }
         let Some(key) = self.welcome.guide.as_ref().and_then(|guide| guide.switches.control) else {
             return;
         };
@@ -936,8 +1061,14 @@ mod tests {
             slide: Slide::Stay,
             switches: SwitchPhysics::default(),
             motion: None,
+            slider_drag: None,
+            slider_track: None,
+            knob: KnobPhysics::default(),
+            slider_motion: None,
             shown: None,
             all: None,
+            turned: false,
+            shade: None,
             begun: Default::default(),
             played: Played::default(),
             plates: None,

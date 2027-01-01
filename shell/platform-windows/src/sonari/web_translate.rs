@@ -22,6 +22,32 @@ pub(in super::super) enum Told {
     Failed,
 }
 
+/// What became of words chosen in a page, for the card that asked.
+#[derive(Clone, Debug, PartialEq)]
+pub(in super::super) enum Words {
+    /// Where they are, as [`WHERE`] says.
+    At { ask: u64, found: serde_json::Value },
+    /// The pieces asked for, by their number, in the other language; none when it could not be done.
+    Read { ask: u64, texts: Option<Vec<(usize, String)>> },
+}
+
+/// Where the words chosen are in the page, in its pixels, what language is said to be there, and
+/// whether that is said of a part of the page alone. A field says nothing of where they are in it.
+const WHERE: &str = "(() => {
+    const chosen = getSelection();
+    const range = chosen?.rangeCount && !chosen.isCollapsed ? chosen.getRangeAt(0) : null;
+    const at = range?.getBoundingClientRect();
+    const node = range?.commonAncestorContainer;
+    const part = (node?.nodeType === 1 ? node : node?.parentElement)?.closest('[lang]');
+    return { r: at && at.width > 0 && at.height > 0 ? [at.x, at.y, at.width, at.height] : null, dpr: devicePixelRatio, says: part?.lang ?? '', own: !!part && part !== document.documentElement };
+})()";
+
+/// The pieces in what the translator answered.
+fn read_pieces(done: &serde_json::Value) -> Vec<(usize, String)> {
+    let one = |piece: &serde_json::Value| Some((usize::try_from(piece[0].as_u64()?).ok()?, piece[1].as_str()?.to_string()));
+    done.as_array().into_iter().flatten().filter_map(one).collect()
+}
+
 /// What a call to the page's side gave, when the page is still the same.
 fn value(answer: &str) -> Option<serde_json::Value> {
     let mut answer: serde_json::Value = serde_json::from_str(answer).ok()?;
@@ -103,6 +129,32 @@ impl Round {
     }
 }
 
+/// Words that the translator is asked for by themselves, in no page.
+struct Reading {
+    environment: ICoreWebView2Environment,
+    translator: Translator,
+    folder: PathBuf,
+    packs: Vec<&'static Pack>,
+    texts: serde_json::Value,
+}
+
+/// Hears the pieces that were read, each by its number, or none when they could not be.
+type Read = Box<dyn Fn(Option<Vec<(usize, String)>>)>;
+
+impl Reading {
+    fn go(self, again: bool, done: Read) {
+        let (translator, environment, folder, packs, texts) =
+            (self.translator.clone(), self.environment.clone(), self.folder.clone(), self.packs.clone(), self.texts.clone());
+        let answer = move |answer: Option<serde_json::Value>| match answer {
+            Some(answer) => done(Some(read_pieces(&answer))),
+            // It ended in the middle, as with a page: another is started.
+            None if !again => self.go(true, done),
+            None => done(None),
+        };
+        translator.translate(&environment, &folder, &packs, &texts, Box::new(answer));
+    }
+}
+
 pub(super) fn run_in(view: &ICoreWebView2, context: i64, call: &str, done: impl FnOnce(String) + 'static) {
     let run = serde_json::json!({ "expression": call, "contextId": context, "returnByValue": true, "awaitPromise": true });
     ask_devtools(view, "Runtime.evaluate", &run.to_string(), done);
@@ -178,6 +230,34 @@ impl Web {
         });
     }
 
+    /// Asks page `id` where the words chosen in it are.
+    pub(in super::super) fn find_chosen(&self, id: u64, ask: u64) {
+        let Some(view) = self.view(id).cloned() else {
+            return;
+        };
+        let tell = self.teller_of(id);
+        own_world(&view.clone(), move |context| {
+            run_in(&view, context, WHERE, move |answer| {
+                if let Some(found) = value(&answer) {
+                    tell(Note::Words { id, said: Words::At { ask, found } });
+                }
+            });
+        });
+    }
+
+    /// Has `pieces` read in the language that `packs` end in, for the card over page `id`.
+    pub(in super::super) fn read_chosen(&self, id: u64, ask: u64, packs: &[&'static Pack], pieces: &[(usize, &str)]) {
+        let tell = self.teller_of(id);
+        let done = move |texts| tell(Note::Words { id, said: Words::Read { ask, texts } });
+        let Some(environment) = self.environment.clone() else {
+            return done(None);
+        };
+        let texts = pieces.iter().map(|(number, words)| serde_json::json!([number, words, false])).collect();
+        let translator = self.common.translator(self.private);
+        let reading = Reading { environment, translator, folder: self.common.packs.folder().to_path_buf(), packs: packs.to_vec(), texts };
+        reading.go(false, Box::new(done));
+    }
+
     /// Page `id` is as it was written again.
     pub(in super::super) fn put_back_page(&self, id: u64) {
         let Some(view) = self.view(id).cloned() else {
@@ -224,5 +304,12 @@ mod tests {
         assert_eq!(offered(r#"{"result":{"value":{"run":2,"batch":[]}}}"#), Some((2, serde_json::json!([]))));
         assert_eq!(offered(r#"{"result":{"value":{"run":2,"batch":[]}},"exceptionDetails":{}}"#), None);
         assert_eq!(offered(""), None);
+    }
+
+    #[test]
+    fn words_come_back_by_their_number() {
+        let done = serde_json::json!([[3, "Olá"], [4, "mundo"], ["5", "x"], [6]]);
+        assert_eq!(read_pieces(&done), [(3, "Olá".to_string()), (4, "mundo".to_string())]);
+        assert!(read_pieces(&serde_json::Value::Null).is_empty());
     }
 }

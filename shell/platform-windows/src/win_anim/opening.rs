@@ -9,6 +9,12 @@
 //! in over the copy. Without the shell, or with the animation off, the reply says so (or never
 //! comes) and the window simply shows.
 //!
+//! An app says that a window is coming ([`tell_coming`]) as soon as it has made it, and its first frame
+//! is still to be drawn: what the shell needs time for is begun then. The copy goes under the menus and
+//! the panels that are over the apps, and has nothing of them, so they go by themselves over the window.
+//! A shell that does this says so ([`MENUS_STAY_OVER`]); for one that does not, the app takes them off
+//! before it asks ([`copies_menus`]).
+//!
 //! They ask the same way as they close ([`request_close_cover`]): what a window draws is let go of
 //! while it is still on screen, so it would be seen empty, and its close animated from that.
 
@@ -18,17 +24,22 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindowVisible, MSG, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostMessageW, QS_POSTMESSAGE, QS_SENDMESSAGE,
-    RegisterWindowMessageW,
-};
 #[cfg(not(test))]
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetPropW, IsIconic, IsWindowVisible, MSG, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_POSTMESSAGE,
+    QS_SENDMESSAGE, RegisterWindowMessageW,
+};
 use windows::core::{PCWSTR, w};
 
 /// Window class of the shell's animation overlay, which takes the requests.
 pub(super) const OVERLAY_CLASS: PCWSTR = w!("MakoWinAnimOverlay");
+
+/// A property of that window: the shell puts its copy of the screen under Mako's menus and panels that
+/// are over the apps, and has none of them in it. Sonari is installed by itself, so the shell it meets
+/// may be from before this, and says nothing.
+const MENUS_STAY_OVER: PCWSTR = w!("Mako.WinAnim.MenusStayOver.v1");
 
 /// The longest an app holds its window back waiting for the shell. Covering takes one screen
 /// copy and one composed frame, a few tens of milliseconds.
@@ -65,6 +76,30 @@ pub(crate) fn ask_message() -> u32 {
     static MSG_ID: OnceLock<u32> = OnceLock::new();
     // SAFETY: Registers (or looks up) a system-wide message name.
     *MSG_ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Mako.WinAnim.WindowOpening.v1")) })
+}
+
+/// App to shell: the window in `WPARAM` is made, with the shadow in `LPARAM` if it has one of its own,
+/// and is to be shown once it is drawn. A message of its own, which a shell from before it lets pass:
+/// it takes no answer.
+fn coming_message() -> u32 {
+    static MSG_ID: OnceLock<u32> = OnceLock::new();
+    // SAFETY: Registers (or looks up) a system-wide message name.
+    *MSG_ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Mako.WinAnim.WindowComing.v1")) })
+}
+
+/// App side: tells the shell that `hwnd` is made and will be shown, for [`request_cover`] to be
+/// answered sooner. Nothing waits for it.
+pub(crate) fn tell_coming(hwnd: HWND) {
+    let coming = coming_message();
+    if coming != 0
+        && let Some(shell) = overlay()
+    {
+        let shadow =
+            crate::settings_shadow::window_under(hwnd).map_or(0, |shadow| shadow.0 as isize);
+        // SAFETY: Posts to the shell's window; one that is gone is only refused.
+        let _ =
+            unsafe { PostMessageW(Some(shell), coming, WPARAM(hwnd.0 as usize), LPARAM(shadow)) };
+    }
 }
 
 /// Shell to app: `WPARAM` is 1 when the cover is up, 0 when the window should just show.
@@ -105,6 +140,17 @@ fn overlay() -> Option<HWND> {
 fn overlay() -> Option<HWND> {
     // SAFETY: Looks the shell's overlay window up by its class.
     unsafe { FindWindowW(OVERLAY_CLASS, PCWSTR::null()) }.ok()
+}
+
+/// App side: whether there is a shell, and one whose copy of the screen has the menus and the panels that
+/// are still on it: they would stand still there. Without a shell there is no copy.
+pub(crate) fn copies_menus() -> bool {
+    overlay().is_some_and(has_menus_in_its_copy)
+}
+
+fn has_menus_in_its_copy(shell: HWND) -> bool {
+    // SAFETY: Reads a mark of a window. One that cannot be read is as good as none.
+    unsafe { GetPropW(shell, MENUS_STAY_OVER) }.is_invalid()
 }
 
 fn request(hwnd: HWND, what: Ask, wait: Duration) -> bool {
@@ -185,6 +231,53 @@ pub(super) fn reply(raw: isize, covered: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, SetPropW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+
+    #[test]
+    fn a_shell_from_before_menus_stayed_over_says_nothing_of_it() {
+        // SAFETY: A window for messages alone, which is never on a screen, ended here.
+        unsafe {
+            let class = w!("STATIC");
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            );
+            let shell = window.unwrap();
+            assert!(has_menus_in_its_copy(shell));
+            SetPropW(
+                shell,
+                MENUS_STAY_OVER,
+                Some(HANDLE(std::ptr::without_provenance_mut(1))),
+            )
+            .unwrap();
+            assert!(!has_menus_in_its_copy(shell));
+            let _ = DestroyWindow(shell);
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_coming_asks_for_nothing_yet() {
+        let coming = coming_message();
+        assert!(
+            coming != 0 && coming != ask_message(),
+            "a shell from before it must not take it for an ask"
+        );
+        assert!(!take_overlay_message(coming, WPARAM(7), LPARAM(0)));
+        assert!(drain_requests().is_empty(), "there is nothing to answer");
+    }
 
     #[test]
     fn an_app_that_opens_and_one_that_closes_are_told_apart() {

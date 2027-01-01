@@ -211,7 +211,7 @@ fn place_lines(text: &mut TextEngine, at: &mut ListGeom, list: &List, shape: &Sh
 pub(super) fn draw_box(canvas: &mut Canvas<'_>, rect: RectF, palette: &Palette, s: f32) {
     let radius = (RADIUS * s).round();
     canvas.fill_rounded_rect(rect, radius, palette.background);
-    let rim = if palette.dark { 0xFF_4A4A4D } else { 0xFF_D4D4D7 };
+    let rim = if palette.dark { palette.track } else { 0xFF_D4D4D7 };
     canvas.stroke_rounded_rect_specular(rect, radius, rim, rim);
 }
 

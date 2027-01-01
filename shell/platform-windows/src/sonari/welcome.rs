@@ -13,6 +13,7 @@ use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::ThemeTokens;
 use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::scrollbar::draw_overlay_scrollbar;
+use mako_ui::widgets::slider::SliderMotion;
 use mako_ui::widgets::switch::{SwitchLook, SwitchMotion, TRACK_HEIGHT, TRACK_WIDTH, draw_switch};
 use shell_core::i18n::fill;
 use shell_core::sonari::settings::{SearchEngine, TabLayout};
@@ -22,6 +23,7 @@ use shell_ui::WebIcon;
 
 use super::soft_edges::SoftEdges;
 use super::dialog::wrap;
+use super::glass_slider::{self, At};
 use super::import::Browser;
 use super::menu_marks::{self, Weight};
 use super::news::{self, Art, Played};
@@ -151,6 +153,9 @@ pub(super) enum Part {
     Language(usize),
     Theme(usize),
     Layout(usize),
+    /// The dark glass's two sliders.
+    GlassOpacity,
+    GlassBorder,
     Import(usize),
     ImportFile,
     ImportPasswords,
@@ -181,7 +186,16 @@ impl Part {
 
     /// Whether Return presses it: the choices and switches leave it to the way on.
     pub(super) fn is_button(self) -> bool {
-        self.group().is_none() && !matches!(self, Self::Switch(_) | Self::Tongue(_))
+        self.group().is_none() && !matches!(self, Self::Switch(_) | Self::Tongue(_) | Self::GlassOpacity | Self::GlassBorder)
+    }
+
+    /// The dark glass slider it is, when it is one.
+    pub(super) fn glass(self) -> Option<At> {
+        match self {
+            Self::GlassOpacity => Some(At::Opacity),
+            Self::GlassBorder => Some(At::Border),
+            _ => None,
+        }
     }
 
     fn in_foot(self) -> bool {
@@ -253,6 +267,8 @@ pub(super) struct Page {
     pub language: usize,
     pub theme: usize,
     pub layout: usize,
+    pub glass_opacity: f32,
+    pub glass_border: f32,
     pub browsers: Vec<(Browser, &'static str, Bringing)>,
     pub file: Bringing,
     pub passwords: Bringing,
@@ -286,6 +302,7 @@ pub(super) struct Page {
     pub focus: Option<Part>,
     pub scroll: f32,
     pub motion: Option<SwitchMotion<Key>>,
+    pub slider_motion: Option<SliderMotion<At>>,
     /// How long the pictures of the news have been on their way.
     pub played: Played,
 }
@@ -344,8 +361,46 @@ impl Page {
     /// Whether `other` has everything where this one has it: only what is over it, held or
     /// scrolled to is another.
     pub(super) fn laid_as(&self, other: &Self) -> bool {
-        let still = |page: &Self| Self { hover: None, pressed: None, focus: None, scroll: 0.0, motion: None, played: Played::default(), ..page.clone() };
+        let still = |page: &Self| Self {
+            hover: None,
+            pressed: None,
+            focus: None,
+            scroll: 0.0,
+            motion: None,
+            slider_motion: None,
+            glass_opacity: 0.0,
+            glass_border: 0.0,
+            played: Played::default(),
+            ..page.clone()
+        };
         still(self) == still(other)
+    }
+
+    /// Whether `other` is drawn as this one but for what [`draw_moved`] draws again: the pictures on
+    /// their way, and the glass's sliders.
+    pub(super) fn stays_as(&self, other: &Self) -> bool {
+        let rest = |page: &Self| Self { played: Played::default(), ..page.without_sliders() };
+        rest(self) == rest(other)
+    }
+
+    /// The page as if nothing was done to the glass's sliders.
+    fn without_sliders(&self) -> Self {
+        let other = |part: Option<Part>| part.filter(|part| part.glass().is_none());
+        Self {
+            hover: other(self.hover),
+            pressed: other(self.pressed),
+            focus: other(self.focus),
+            slider_motion: None,
+            glass_opacity: 0.0,
+            glass_border: 0.0,
+            ..self.clone()
+        }
+    }
+
+    /// What of the page is the glass's sliders.
+    fn of_sliders(&self) -> impl PartialEq + use<> {
+        let own = |part: Option<Part>| part.filter(|part| part.glass().is_some());
+        (own(self.hover), own(self.pressed), own(self.focus), self.slider_motion, self.glass_opacity, self.glass_border)
     }
 
     /// The page without what is only its foot's.
@@ -390,7 +445,10 @@ impl Page {
                 parts
             }
             Step::Tongues => (0..self.tongues.len()).map(Part::Tongue).collect(),
-            Step::Done | Step::News => Vec::new(),
+            Step::Done => Vec::new(),
+            Step::News => {
+                vec![Part::GlassOpacity, Part::GlassBorder]
+            }
         }
     }
 
@@ -522,6 +580,8 @@ pub(super) struct Geom {
     rows: Vec<Row>,
     /// Pictures of a choice with its name under them, and names in a box.
     tiles: Vec<(Part, RectF, Words)>,
+    /// The dark glass's sliders, under the picture of it in the news.
+    sliders: Vec<glass_slider::Place>,
     note: Words,
     scenes: Vec<Scene>,
     back: Option<RectF>,
@@ -556,6 +616,9 @@ impl Geom {
         for rect in rects.chain([&mut self.note.rect]) {
             rect.y += by;
         }
+        for slider in &mut self.sliders {
+            slider.shift_y(by);
+        }
     }
 
     /// The part of `page` under `(x, y)` of the panel.
@@ -573,6 +636,9 @@ impl Geom {
 
     /// Where `part` takes the pointer.
     pub(super) fn target(&self, part: Part) -> Option<RectF> {
+        if let Some(at) = part.glass() {
+            return self.sliders.iter().find(|place| place.at == at).map(|place| place.rect);
+        }
         let tile = self.tiles.iter().find(|(p, ..)| *p == part).map(|(_, rect, name)| match part {
             Part::Engine(_) | Part::Tongue(_) => *rect,
             _ => RectF::new(rect.x, rect.y, rect.width, name.rect.bottom() - rect.y),
@@ -591,6 +657,10 @@ impl Geom {
             Part::Next => Some(self.next),
             _ => None,
         })
+    }
+
+    pub(super) fn slider(&self, at: At) -> Option<&glass_slider::Place> {
+        self.sliders.iter().find(|place| place.at == at)
     }
 
     /// The language an arrow goes to from language `n`: the one beside it, or the nearest in the row
@@ -869,8 +939,25 @@ fn content(pen: &mut Pen<'_>, geom: &mut Geom, page: &Page, t: &SonariStrings, y
     }
 }
 
+/// The two Settings-style sliders of the dark glass, in a card under its picture: the defaults
+/// are the measured material, and either can be changed here on the update screen.
+fn glass_sliders(pen: &mut Pen<'_>, geom: &mut Geom, (x, y, w): (f32, f32, f32)) -> f32 {
+    let inset = pen.px(12.0);
+    let row_w = (w - inset * 2.0).max(1.0).round();
+    let row_h = pen.px(glass_slider::Place::height_for(row_w, pen.s));
+    let at = (x + inset, row_w);
+    for (n, which) in At::ALL.into_iter().enumerate() {
+        let row = RectF::new(at.0, y + row_h * n as f32, at.1, row_h);
+        geom.sliders.push(glass_slider::Place::new(which, row, pen.s));
+    }
+    let card = RectF::new(x, y, w, row_h * 2.0 + pen.px(6.0));
+    geom.cards.push(card);
+    card.bottom() + pen.px(10.0)
+}
+
 /// Places the scenes in the column `(x, y, w)`, each with its words under its picture: the wide
 /// ones across all of it and the others two by two, or one under the other where there is no room.
+/// What the dark glass is tuned with comes right after the picture of it.
 /// Returns where they end.
 fn scenes(pen: &mut Pen<'_>, geom: &mut Geom, (x, mut y, w): (f32, f32, f32), gap: f32, t: &SonariStrings) -> f32 {
     let pad = pen.px(16.0);
@@ -896,6 +983,9 @@ fn scenes(pen: &mut Pen<'_>, geom: &mut Geom, (x, mut y, w): (f32, f32, f32), ga
         // Beside one another they are as tall.
         geom.scenes[from..].iter_mut().for_each(|scene| scene.rect.height = low - y);
         y = low + gap;
+        if row.contains(&Art::Glass) {
+            y = glass_sliders(pen, geom, (x, y, w)) + gap - pen.px(10.0);
+        }
     }
     y
 }
@@ -983,8 +1073,19 @@ pub(super) struct Look<'a> {
 
 /// Draws the panel itself at `rect`: its shadow, its colour over the glass and its rim.
 pub(super) fn draw_body(canvas: &mut Canvas<'_>, rect: RectF, palette: &ThemeTokens, s: f32) {
+    draw_shade(canvas, rect, palette, s);
+    draw_body_on(canvas, rect, palette, s);
+}
+
+/// Draws the panel's shadow alone. By far the most of its work, and the one part of it that is the
+/// same however its glass is tuned.
+pub(super) fn draw_shade(canvas: &mut Canvas<'_>, rect: RectF, palette: &ThemeTokens, s: f32) {
+    super::glass::panel_shadow(canvas, rect, (RADIUS * s).round(), palette.dark, s);
+}
+
+/// Draws the panel on a canvas that has its [shadow](draw_shade) already.
+pub(super) fn draw_body_on(canvas: &mut Canvas<'_>, rect: RectF, palette: &ThemeTokens, s: f32) {
     let radius = (RADIUS * s).round();
-    super::glass::panel_shadow(canvas, rect, radius, palette.dark, s);
     canvas.clear_rounded_rect(rect, radius);
     canvas.fill_rounded_rect(rect, radius, super::glass::popover_fill(palette.dark));
     super::glass::panel_edge(canvas, rect, radius, palette.dark, s);
@@ -1095,10 +1196,9 @@ pub(super) fn draw_page(
         ring(canvas, *part, inflate(tile, if chosen { (4.0 * s).round() } else { 0.0 }), radius + if chosen { 4.0 * s } else { 0.0 });
     }
     for card in &geom.cards {
-        let (card, radius) = (up(*card), (CARD_RADIUS * s).round());
-        canvas.fill_rounded_rect(card, radius, palette.card);
-        canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
+        draw_card(canvas, up(*card), look);
     }
+    draw_sliders(canvas, text, page, geom, page.scroll, t, look);
     let last = geom.rows.len().saturating_sub(1);
     for (n, row) in geom.rows.iter().enumerate() {
         let (rect, control) = (up(row.rect), up(row.control));
@@ -1188,8 +1288,8 @@ pub(super) fn draw_page(
                 draw_glyph(canvas, glyphs, symbol, 18.0, tile, accent, s);
             }
             None if page.step == Step::News => {
-                if let Some((sign, _)) = news::rest(t).get(n) {
-                    sign.draw(canvas, glyphs, (rect.x + 24.0 * s, rect.center_y()), accent, s);
+                if let Some(&(icon, _)) = news::rest(t).get(n) {
+                    news::sign(canvas, icon, (rect.x + 24.0 * s, rect.center_y()), accent, s);
                 }
             }
             _ => {}
@@ -1209,21 +1309,84 @@ pub(super) fn begun(geom: &Geom, scroll: f32) -> impl Iterator<Item = usize> + '
     geom.scenes.iter().filter(move |scene| seen(scene.stage)).filter_map(|scene| Art::ALL.iter().position(|&art| art == scene.art))
 }
 
-/// Draws the scenes that moved since `before` again on `all`, the page [unrolled](Geom::unrolled).
+/// Draws what moved since `before` again on a canvas with the page [unrolled](Geom::unrolled): the
+/// scenes on their way, and the card of the glass's sliders.
 pub(super) fn draw_moved(
     canvas: &mut Canvas<'_>,
     text: &mut TextEngine,
     page: &Page,
-    before: &Played,
+    before: &Page,
     geom: &Geom,
+    t: &SonariStrings,
     look: &Look<'_>,
 ) {
+    let of_sliders = geom.sliders.first().filter(|_| before.of_sliders() != page.of_sliders());
+    let card = of_sliders.and_then(|first| geom.cards.iter().find(|card| card.contains(first.rect.center_x(), first.rect.center_y())));
+    if let Some(&card) = card {
+        let mut inside = canvas.with_clip(ClipRect::from_rect_f(card));
+        inside.clear_rect(card);
+        draw_card(&mut inside, card, look);
+        draw_sliders(&mut inside, text, page, geom, 0.0, t, look);
+    }
     for (n, scene) in geom.scenes.iter().enumerate() {
         let at = Art::ALL.iter().position(|&art| art == scene.art).unwrap_or(0);
-        if page.played[at] != before[at] {
+        if page.played[at] != before.played[at] {
             canvas.clear_rect(scene.rect);
             draw_scene(canvas, text, (page, n), geom, 0.0, look);
         }
+    }
+}
+
+/// Draws a card, for what is written on it to lie on.
+fn draw_card(canvas: &mut Canvas<'_>, card: RectF, look: &Look<'_>) {
+    let (palette, radius) = (&look.palette, (CARD_RADIUS * look.s).round());
+    canvas.fill_rounded_rect(card, radius, palette.card);
+    canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
+}
+
+/// Draws the glass's sliders, `scroll` pixels up.
+fn draw_sliders(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    page: &Page,
+    geom: &Geom,
+    scroll: f32,
+    t: &SonariStrings,
+    look: &Look<'_>,
+) {
+    let (palette, s) = (&look.palette, look.s);
+    for place in &geom.sliders {
+        let mut row = place.clone();
+        row.shift_y(-scroll);
+        if row.rect.bottom() < geom.view.y || row.rect.y > geom.view.bottom() {
+            continue;
+        }
+        let part = match row.at {
+            At::Opacity => Part::GlassOpacity,
+            At::Border => Part::GlassBorder,
+        };
+        let (morph, stretch) = page.slider_motion.filter(|m| m.id == row.at).map_or((0.0, 0.0), |m| (m.morph, m.stretch));
+        let value = row.at.value_text(page.glass_opacity, page.glass_border);
+        let look = glass_slider::Look {
+            palette,
+            glass: look.glass,
+            s,
+            hovered: page.hover == Some(part),
+            focused: page.focus == Some(part),
+            dimmed: false,
+            morph,
+            stretch,
+            divider: row.at == At::Border,
+        };
+        glass_slider::draw(
+            canvas,
+            text,
+            &row,
+            row.at.fraction(page.glass_opacity, page.glass_border),
+            &value,
+            t,
+            &look,
+        );
     }
 }
 
@@ -1247,7 +1410,7 @@ fn draw_scene(
     {
         // The picture goes to the edges, and the corners are cut from it.
         let mut whole = canvas.with_clip(ClipRect::from_rect_f(rect));
-        let mut pens = news::Pens { text: &mut *text, palette, lang: look.lang, plates: look.plates };
+        let mut pens = news::Pens { text: &mut *text, lang: look.lang, plates: look.plates };
         news::draw(&mut whole, &mut pens, scene.art, up(scene.stage), page.played[at]);
         whole.round_corners(rect, radius, 0);
     }
@@ -1415,12 +1578,12 @@ fn draw_window(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, dark: bool, (n
     let s = look.s * rect.height / (76.0 * look.s).max(1.0);
     let ink = if dark { 0xFF_FFFFFF } else { 0xFF_000000 };
     let soft = |amount: f32| with_alpha(ink, amount);
-    canvas.fill_rounded_rect(rect, radius, if dark { 0xFF_1D1D20 } else { 0xFF_FFFFFF });
+    canvas.fill_rounded_rect(rect, radius, if dark { super::night::dusk(super::material::GROUND) } else { 0xFF_FFFFFF });
     // The toolbar, and the row of tabs under it where the layout has one.
     let bar_h = ((if matches!(n, 1 | 3) { 17.0 } else { 29.0 }) * s).round();
     {
         let mut top = canvas.with_clip(ClipRect::from_rect_f(RectF::new(rect.x, rect.y, rect.width, bar_h)));
-        top.fill_rounded_rect(rect, radius, if dark { 0xFF_303034 } else { 0xFF_ECECEF });
+        top.fill_rounded_rect(rect, radius, if dark { super::night::dusk(super::material::CARD) } else { 0xFF_ECECEF });
     }
     let line = RectF::new(rect.x, rect.y + bar_h, rect.width, (0.75 * s).round().max(1.0));
     canvas.fill_rect(line, soft(0.10));
@@ -1530,6 +1693,8 @@ mod tests {
             language: 2,
             theme: 0,
             layout: 0,
+            glass_opacity: 0.5,
+            glass_border: 1.0,
             browsers: all.into_iter().zip(own).map(|((browser, name), state)| (browser, name, state)).collect(),
             file: Bringing::Offered,
             passwords: Bringing::Offered,
@@ -1554,6 +1719,7 @@ mod tests {
             focus: None,
             scroll: 0.0,
             motion: None,
+            slider_motion: None,
             played: [news::STILL; Art::ALL.len()],
         }
     }
@@ -1825,7 +1991,11 @@ mod tests {
         let t = sonari_strings_in(Language::EnUs);
         let of = |path, step| Page { path, ..page(step, t) };
         let alone = of(Path::NEWS, Step::News);
-        assert_eq!((alone.next(), alone.back(), alone.stops()), (None, None, vec![Part::Changes, Part::Next]));
+        assert_eq!(
+            (alone.next(), alone.back(), alone.stops()),
+            (None, None, vec![Part::GlassOpacity, Part::GlassBorder, Part::Changes, Part::Next]),
+            "the glass controls come before the way on, at their defaults"
+        );
         assert_eq!(alone.way_on(t), t.welcome_continue);
         let first = of(Path::NEWS_AND_TONGUES, Step::News);
         assert_eq!((first.next(), first.back(), first.way_on(t)), (Some(Step::Tongues), None, t.welcome_continue.to_string()));
@@ -1833,6 +2003,75 @@ mod tests {
         assert_eq!((then.next(), then.back()), (None, Some(Step::News)));
         assert_eq!(then.foot_parts(), [Part::Back, Part::Later, Part::Next]);
         assert_eq!(Page { asked: true, ..then }.way_on(t), t.find_done);
+    }
+
+    #[test]
+    fn the_news_glass_sliders_are_tab_stops_and_take_their_whole_row() {
+        let mut text = texts();
+        let t = sonari_strings_in(Language::EnUs);
+        let page = Page { path: Path::NEWS, ..page(Step::News, t) };
+        assert_eq!(page.stops(), vec![Part::GlassOpacity, Part::GlassBorder, Part::Changes, Part::Next]);
+        assert_eq!(page.arrow(None, false), None, "they are sliders, not groups of discrete choices");
+        assert_eq!(page.arrow(Some(Part::GlassOpacity), false), None);
+        assert_eq!(page.arrow(Some(Part::GlassBorder), true), None);
+        assert!(!Part::GlassOpacity.is_button() && !Part::GlassBorder.is_button());
+        let geom = geometry(&mut text, &page, t, WIDTH, HEIGHT, 1.0).unrolled();
+        for (at, part) in [(At::Opacity, Part::GlassOpacity), (At::Border, Part::GlassBorder)] {
+            let place = geom.slider(at).expect("a glass slider");
+            assert_eq!(geom.target(part), Some(place.rect));
+            for (x, y) in [
+                (place.rect.x + 1.0, place.rect.y + 1.0),
+                (place.rect.center_x(), place.rect.bottom() - 1.0),
+                (place.track.center_x(), place.track.center_y()),
+            ] {
+                assert_eq!(geom.part_at(&page, x, y), Some(part), "{at:?} at ({x}, {y})");
+            }
+            assert!(place.in_reach(place.track.center_x(), 1.0));
+        }
+    }
+
+    #[test]
+    fn the_news_glass_slider_words_fit_in_every_language_and_width() {
+        let mut text = texts();
+        let mut bad = Vec::new();
+        for lang in Language::ALL {
+            let t = sonari_strings_in(lang);
+            for (s, width, height) in [
+                (1.0f32, WIDTH, HEIGHT),
+                (1.25, WIDTH, HEIGHT),
+                (1.5, WIDTH, HEIGHT),
+                (1.75, WIDTH, HEIGHT),
+                (2.0, WIDTH, HEIGHT),
+                (1.0, 396.0, 400.0),
+                (1.5, 396.0, 400.0),
+                (2.0, 396.0, 400.0),
+            ] {
+                let page = Page { path: Path::NEWS, ..page(Step::News, t) };
+                let geom = geometry(&mut text, &page, t, width * s, height * s, s);
+                for place in &geom.sliders {
+                    let what = format!("{lang:?} {s} {width} {:?}", place.at);
+                    let (body, small, value) = ((13.0 * s).round(), (11.0 * s).round(), (12.5 * s).round());
+                    let label = text.measure_width(place.at.label(t), FontFace::Regular, body);
+                    if label > place.label.width + 0.01 {
+                        bad.push(format!("{what}: label {label:.1} > {:.1} ({:?})", place.label.width, place.at.label(t)));
+                    }
+                    let (low, high) = place.at.captions(t);
+                    let (low_w, high_w) = (
+                        text.measure_width(low, FontFace::Regular, small),
+                        text.measure_width(high, FontFace::Regular, small),
+                    );
+                    if low_w + high_w > place.caption.width + 0.01 {
+                        bad.push(format!("{what}: captions {low_w:.1} + {high_w:.1} > {:.1}", place.caption.width));
+                    }
+                    let words = place.at.value_text(page.glass_opacity, page.glass_border);
+                    let value_w = text.measure_width(&words, FontFace::Regular, value);
+                    if value_w > place.value.width + 0.01 {
+                        bad.push(format!("{what}: value {words:?} {value_w:.1} > {:.1}", place.value.width));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// In every language and at every size: all that is told is told whole, each thing in its own
@@ -1858,7 +2097,7 @@ mod tests {
                         assert!(a.right() < b.x || b.right() < a.x || a.bottom() < b.y || b.bottom() < a.y, "{what}: {:?} {:?}", scene.art, other.art);
                     }
                 }
-                let words = geom.scenes.iter().flat_map(|scene| [&scene.head, &scene.text]).chain(geom.heads.iter()).chain(geom.rows.iter().map(|row| &row.label)).chain([&geom.title, &geom.detail]);
+                let words = geom.scenes.iter().flat_map(|scene| [&scene.head, &scene.text]).chain(geom.heads.iter()).chain(geom.tiles.iter().map(|(_, _, name)| name)).chain(geom.rows.iter().map(|row| &row.label)).chain([&geom.title, &geom.detail]);
                 let cut: Vec<&String> = words.flat_map(|w| &w.lines).filter(|line| line.ends_with('…')).collect();
                 assert!(cut.is_empty(), "{what}: {cut:?}");
                 let changes = geom.changes.expect("all the changes");
@@ -1882,19 +2121,51 @@ mod tests {
     #[test]
     fn a_picture_drawn_again_is_the_page_drawn_whole() {
         let (mut text, mut glyphs, t) = (texts(), SymbolAtlas::default(), sonari_strings_in(Language::EnUs));
-        let plates = news::Plates::open();
+        let plates = news::Plates::open(Language::EnUs);
         for s in [1.0f32, 1.5] {
             let at = |played| Page { path: Path::NEWS, played, ..page(Step::News, t) };
-            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.3, 0.6]), at([0.8, 1.3, news::STILL, 0.2, 0.9, 1.4]));
+            let (before, now) = (at([0.4, 0.9, news::STILL, 0.0, 0.3, 0.6, 0.5, 0.7, 0.9]), at([0.8, 1.3, news::STILL, 0.2, 0.9, 1.4, 1.1, 1.3, 1.5]));
             let geom = geometry(&mut text, &now, t, WIDTH * s, HEIGHT * s, s).unrolled();
             let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::EnUs, app: None, icons: Vec::new(), plates: Some(&plates) };
             let (w, h) = (geom.width as usize, geom.foot as usize);
             let (mut moved, mut whole) = (vec![0u32; w * h], vec![0u32; w * h]);
             draw_page(&mut Canvas::new(&mut moved, w, h), &mut text, &mut glyphs, &before, &geom, t, &look);
-            draw_moved(&mut Canvas::new(&mut moved, w, h), &mut text, &now, &before.played, &geom, &look);
+            draw_moved(&mut Canvas::new(&mut moved, w, h), &mut text, &now, &before, &geom, t, &look);
             draw_page(&mut Canvas::new(&mut whole, w, h), &mut text, &mut glyphs, &now, &geom, t, &look);
             let other = moved.iter().zip(&whole).position(|(a, b)| a != b);
             assert_eq!(other.map(|n| (n % w, n / w)), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_glass_slider_that_moves_draws_only_its_card_again() {
+        let (mut text, mut glyphs, t) = (texts(), SymbolAtlas::default(), sonari_strings_in(Language::EnUs));
+        let plates = news::Plates::open(Language::EnUs);
+        for s in [1.0f32, 1.5] {
+            let still = Page { path: Path::NEWS, played: [news::STILL; Art::ALL.len()], ..page(Step::News, t) };
+            let held = |at, morph, stretch| Some(SliderMotion { id: at, morph, stretch });
+            let ways = [
+                Page { glass_opacity: 0.0, hover: Some(Part::GlassOpacity), slider_motion: held(At::Opacity, 1.0, 0.6), ..still.clone() },
+                Page { glass_opacity: 1.0, glass_border: 3.0, slider_motion: held(At::Border, 1.0, -0.6), ..still.clone() },
+                Page { glass_border: 0.25, focus: Some(Part::GlassBorder), ..still.clone() },
+            ];
+            let geom = geometry(&mut text, &still, t, WIDTH * s, HEIGHT * s, s).unrolled();
+            let look = Look { palette: ThemeTokens::dark(), glass: GlassProfile::default(), s, lang: Language::EnUs, app: None, icons: Vec::new(), plates: Some(&plates) };
+            let (w, h) = (geom.width as usize, geom.foot as usize);
+            let mut moved = vec![0u32; w * h];
+            draw_page(&mut Canvas::new(&mut moved, w, h), &mut text, &mut glyphs, &still, &geom, t, &look);
+            let mut before = still;
+            for now in ways {
+                assert!(before.stays_as(&now) && before.laid_as(&now), "nothing is measured or drawn whole again");
+                draw_moved(&mut Canvas::new(&mut moved, w, h), &mut text, &now, &before, &geom, t, &look);
+                let mut whole = vec![0u32; w * h];
+                draw_page(&mut Canvas::new(&mut whole, w, h), &mut text, &mut glyphs, &now, &geom, t, &look);
+                let other = moved.iter().zip(&whole).position(|(a, b)| a != b);
+                assert_eq!(other.map(|n| (n % w, n / w)), None, "{s}");
+                before = now;
+            }
+            // What else is under the pointer is another page.
+            assert!(!before.stays_as(&Page { hover: Some(Part::Theme(0)), ..before.clone() }));
         }
     }
 
@@ -1905,17 +2176,17 @@ mod tests {
     fn sonari_news_snapshot() {
         let dir = std::env::var_os("MAKO_SETTINGS_SNAPSHOT_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let (mut text, mut glyphs) = (texts(), SymbolAtlas::default());
-        let plates = news::Plates::open();
         for (lang, dark, s, ats) in [
-            (Language::PtBr, true, 1.0f32, &[0.3f32, 0.7, 1.0, 1.3, news::STILL][..]),
+            (Language::PtBr, true, 1.0f32, &[0.3f32, 0.6, 0.8, 1.0, 1.2, 1.5, news::STILL][..]),
             (Language::PtBr, false, 1.0, &[news::STILL]),
             (Language::DeDe, true, 2.0, &[news::STILL]),
             (Language::FrFr, false, 1.5, &[news::STILL]),
         ] {
             let t = sonari_strings_in(lang);
-            let palette = if dark { ThemeTokens::dark() } else { ThemeTokens::light() };
+            let plates = news::Plates::open(lang);
+            let palette = if dark { super::super::material::dress(ThemeTokens::dark()) } else { ThemeTokens::light() };
             let look = Look { palette, glass: GlassProfile::default(), s, lang, app: None, icons: Vec::new(), plates: Some(&plates) };
-            let behind = if dark { 0xFF_24262D } else { 0xFF_EEF1F6 };
+            let behind = if dark { super::super::material::GROUND } else { 0xFF_EEF1F6 };
             let mut page = Page { path: Path::NEWS, ..page(Step::News, t) };
             let geom = geometry(&mut text, &page, t, WIDTH * s, HEIGHT * s, s).unrolled();
             let (w, h) = (geom.width as usize, geom.foot as usize);
@@ -1948,11 +2219,11 @@ mod tests {
         let mut glyphs = SymbolAtlas::default();
         for (lang, dark, s) in [(Language::PtBr, false, 1.0f32), (Language::PtBr, true, 1.0), (Language::DeDe, true, 2.0), (Language::FrFr, false, 2.0)] {
             let t = sonari_strings_in(lang);
-            let palette = if dark { ThemeTokens::dark() } else { ThemeTokens::light() };
+            let palette = if dark { super::super::material::dress(ThemeTokens::dark()) } else { ThemeTokens::light() };
             // The pages beside one another, over a colour like a blurred page's.
             let (w, h) = ((WIDTH + 40.0) * s, (HEIGHT + 40.0) * s);
             let whole = (w as usize * Step::ALL.len(), h as usize);
-            let mut px = vec![if dark { 0xFF_1B2230 } else { 0xFF_B9CDE6 }; whole.0 * whole.1];
+            let mut px = vec![if dark { super::super::material::GROUND } else { 0xFF_B9CDE6 }; whole.0 * whole.1];
             for step in Step::ALL {
                 let mut page = page(step, t);
                 page.focus = Some(if step == Step::Look { Part::Layout(0) } else { Part::Next });

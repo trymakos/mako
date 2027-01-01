@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mako_ui::letter_curve;
-use shell_core::{DockTheme, ScreenRect, TopBarItemId};
+use shell_core::{AccentColor, DockTheme, ScreenRect, TopBarItemId};
 use tidal_glass::math::{
     ColorRgb, Spring1D, SpringParams, Vec2, sdf_continuous_rect_with_grad,
 };
@@ -34,10 +34,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetForegroundWindow, KillTimer, LWA_ALPHA, SetLayeredWindowAttributes, SetTimer,
+    WINDOW_EX_STYLE, WS_EX_TRANSPARENT,
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
     IDC_ARROW, IsWindow, LoadCursorW, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    PostMessageW, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
@@ -63,6 +65,10 @@ use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
 use mako_ui::sdf::GlyphCache;
 use shell_ui::{MENU_SECTION_HEIGHT_DIPS, RectF};
+
+use crate::mac_menu;
+use crate::mac_popover;
+use crate::mac_pyramid;
 
 #[path = "menu_glass_gpu.rs"]
 pub(crate) mod gpu;
@@ -95,6 +101,38 @@ pub(crate) fn is_ready_by(until: Instant) -> bool {
 /// its own top-bar item is clicked again (1: it closes as it always does)
 /// (`LayeredDockWindow::dismiss_popup`).
 pub(crate) const WM_APP_DISMISS_POPUP: u32 = 0x8000 + 47;
+
+thread_local! {
+    /// The menus whose loop runs on this thread.
+    static OPEN: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A menu that is open, for as long as its loop runs.
+struct OpenMenu(HWND);
+
+impl OpenMenu {
+    fn new(hwnd: HWND) -> Self {
+        OPEN.with_borrow_mut(|open| open.push(hwnd));
+        Self(hwnd)
+    }
+}
+
+impl Drop for OpenMenu {
+    fn drop(&mut self) {
+        OPEN.with_borrow_mut(|open| open.retain(|&hwnd| hwnd != self.0));
+    }
+}
+
+/// Asks the menus this thread has open to close, for a window that is leaving: their loop runs
+/// within that of the windows, which goes on only once they are gone.
+pub(crate) fn dismiss_open_menus() {
+    OPEN.with_borrow(|open| {
+        for &hwnd in open {
+            // SAFETY: A message to a menu of this thread's own.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_DISMISS_POPUP, WPARAM(0), LPARAM(0)) };
+        }
+    });
+}
 
 /// Keeps the foreground inside Mako while one top-bar popup hands over to the next.
 ///
@@ -217,10 +255,127 @@ struct MenuColumns {
     check_cx_offset: Option<f32>,
     icon_cx_offset: Option<f32>,
     text_x_offset: f32,
+    /// Where a row that leaves no room for an icon starts.
+    bare_x_offset: f32,
     left_col_w: i32,
     right_col_w: i32,
     shortcut_right_pad_dips: f32,
     chevron_cx_from_right: f32,
+}
+
+/// A label's mask is drawn a pixel in and is four pixels wider than its letters.
+const LABEL_SPARE: i32 = 4;
+
+/// How wide the column of a menu's icons is, and how far into it their middle, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IconColumn {
+    width: f32,
+    middle: f32,
+}
+
+impl IconColumn {
+    /// Where every row has an icon.
+    const FULL: Self = Self { width: mac_menu::ICON_COLUMN, middle: 8.0 };
+
+    /// Where only some have: as wide as the widest of them, `ink` points, and the gap after it.
+    fn of(ink: f32) -> Self {
+        Self { width: ink + mac_menu::ICON_GAP, middle: ink * 0.5 }
+    }
+}
+
+/// Which rows start where those with an icon do. A Mac's menu decides it for each of its sections: a
+/// row with no icon leaves room for one only where more of its section have one than have none.
+fn room_for_icons(entries: &[GlassMenuEntry]) -> Vec<bool> {
+    let has = |entry: &GlassMenuEntry| match entry {
+        GlassMenuEntry::Item { icon, .. } | GlassMenuEntry::Submenu { icon, .. } | GlassMenuEntry::Choice { icon, .. } => Some(*icon != GlassMenuIcon::None),
+        _ => None,
+    };
+    let mut room = Vec::with_capacity(entries.len());
+    for section in entries.split_inclusive(|entry| has(entry).is_none()) {
+        let count = |with: bool| section.iter().filter(|entry| has(entry) == Some(with)).count();
+        let most = count(true) > count(false);
+        room.extend(section.iter().map(|entry| has(entry).is_some_and(|has| has || most)));
+    }
+    room
+}
+
+/// How many columns of `mask` have something of its mark.
+fn ink_width(mask: &RenderedLabel) -> usize {
+    let inked = |x: usize| mask.alpha.iter().skip(x).step_by(mask.width.max(1)).any(|&alpha| alpha > 48);
+    let mut columns = (0..mask.width).filter(|&x| inked(x));
+    columns.next().map_or(0, |first| columns.next_back().unwrap_or(first) + 1 - first)
+}
+
+/// The columns of a macOS menu: titles 16 points in, 13 more after check marks, more after icons,
+/// and 16 after the last column.
+fn mac_menu_columns(inset: f32, scale: f32, any_checked: bool, icons: Option<IconColumn>) -> MenuColumns {
+    let state = if any_checked { mac_menu::STATE_COLUMN } else { 0.0 };
+    let bare = mac_menu::TITLE_INSET + state;
+    let title = bare + icons.map_or(0.0, |icons| icons.width);
+    // The letters start a pixel into their mask.
+    let text_x_offset = (title * scale).round() - 1.0;
+    // A shortcut's letters end three pixels before its mask does.
+    let shortcut_end = mac_menu::SHORTCUT_END * scale - 3.0;
+    MenuColumns {
+        check_cx_offset: any_checked.then_some((mac_menu::TITLE_INSET + MAC_CHECK_CENTER) * scale),
+        icon_cx_offset: icons.map(|icons| (bare + icons.middle) * scale),
+        text_x_offset,
+        bare_x_offset: (bare * scale).round() - 1.0,
+        left_col_w: (title * scale).round() as i32,
+        right_col_w: (mac_menu::TITLE_INSET * scale).round() as i32,
+        shortcut_right_pad_dips: (shortcut_end - inset) / scale,
+        chevron_cx_from_right: mac_menu::CHEVRON_CENTER * scale,
+    }
+}
+
+/// The columns of a balloon whose rows lie as `rows` says.
+fn balloon_columns(rows: &mac_popover::Rows, scale: f32, any_checked: bool, any_icon: bool) -> MenuColumns {
+    let edge = rows.own_in;
+    let state = if any_checked { mac_menu::STATE_COLUMN } else { 0.0 };
+    let icons = if any_icon { mac_menu::ICON_COLUMN } else { 0.0 };
+    let title = edge + state + icons;
+    MenuColumns {
+        check_cx_offset: any_checked.then_some((edge + MAC_CHECK_CENTER) * scale),
+        icon_cx_offset: any_icon.then_some((edge + state + 7.5) * scale),
+        text_x_offset: (title * scale).round() - 1.0,
+        bare_x_offset: (title * scale).round() - 1.0,
+        left_col_w: (title * scale).round() as i32,
+        right_col_w: (edge * scale).round() as i32,
+        shortcut_right_pad_dips: rows.own_in - rows.lit_in - 3.0 / scale,
+        chevron_cx_from_right: (edge + mac_menu::CHEVRON_SIZE[0] * 0.5) * scale,
+    }
+}
+
+/// Where the button of `row` is in a balloon that starts at `x` and is `width` wide, not scrolled.
+fn button_in(row: &MenuRowLayout, x: f32, width: f32, scale: f32) -> [f32; 4] {
+    let ([high, _], side) = (mac_popover::BUTTON, (mac_popover::BUTTON_IN * scale).round());
+    [x + side, row.y as f32, width - side * 2.0, (high * scale).round()]
+}
+
+/// A check mark's middle, into its column.
+const MAC_CHECK_CENTER: f32 = 5.0;
+
+/// What a macOS menu keeps after its titles, in pixels: the gap and the longest shortcut's letters
+/// (`shortcut`, none if 0), or the gap and the arrow of a submenu, whichever is wider.
+fn mac_trailing(scale: f32, shortcut: i32, any_submenu: bool) -> i32 {
+    let gap = (mac_menu::TRAILING_GAP * scale).round() as i32;
+    let arrow = (mac_menu::ARROW_COLUMN * scale).round() as i32;
+    let column = shortcut.max(if any_submenu { arrow } else { 0 });
+    if column > 0 { gap + column } else { 0 }
+}
+
+/// macOS's menus write in black or white, whatever is behind them, and light their rows in its
+/// blue when no accent of the user's is set.
+fn mac_colors(palette: &mut MenuPalette, theme: &DockTheme) {
+    palette.text = if theme.mode.is_dark() { ColorRgb::WHITE } else { ColorRgb { r: 0.0, g: 0.0, b: 0.0 } };
+    if theme.accent == AccentColor::Multicolor {
+        palette.accent = mac_menu::accent(theme.mode.is_dark());
+    }
+}
+
+/// The tint that with a blur alone comes nearest to the glass of a macOS menu.
+fn mac_plain_tint(theme: &DockTheme) -> [f32; 4] {
+    if theme.mode.is_dark() { [0.19, 0.19, 0.19, 0.65] } else { [1.0, 1.0, 1.0, 0.5] }
 }
 
 fn compute_menu_columns(
@@ -248,6 +403,7 @@ fn compute_menu_columns(
         check_cx_offset,
         icon_cx_offset,
         text_x_offset,
+        bare_x_offset: text_x_offset,
         left_col_w,
         right_col_w,
         shortcut_right_pad_dips,
@@ -262,6 +418,8 @@ struct MenuRowLayout {
     label_mask: Option<RenderedLabel>,
     shortcut_mask: Option<RenderedLabel>,
     icon_mask: Option<RenderedLabel>,
+    /// It starts where the rows with an icon do.
+    room: bool,
 }
 
 /// The priority the Dock and its panels have while they move, for the thread that made this. Two on
@@ -380,13 +538,17 @@ impl OwnedFont {
 
 /// Rasterizes a UTF-8 label once into a crisp grayscale antialiased alpha mask (`0..=255`).
 fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<RenderedLabel> {
+    // The most a line may take grows with its letters, or a screen at 125% would cut what is whole
+    // at 100%.
+    rasterize_within(font, text, row_height, (font.0.size_px * 27.2).max(380.0) as i32)
+}
+
+/// The same, in `most` pixels across at the most: what does not fit ends in an ellipsis.
+fn rasterize_within(font: &OwnedFont, text: &str, row_height: i32, most: i32) -> Option<RenderedLabel> {
     if text.is_empty() {
         return None;
     }
-    // The most a line may take grows with its letters, or a screen at 125% would cut what is whole
-    // at 100%.
-    let most = (font.0.size_px * 27.2).max(380.0) as i32;
-    let w = (ui_text::measure(text, font.0).ceil() as i32 + 4).clamp(8, most) as usize;
+    let w = (ui_text::measure(text, font.0).ceil() as i32 + 4).clamp(8, most.max(8)) as usize;
     let h = row_height.max(16) as usize;
     let mut pixels = vec![0u32; w * h];
     ui_text::draw_line(
@@ -549,6 +711,22 @@ struct GlassMenuRuntime {
     /// The Dock's clear glass instead of the standard menu frost (`GlassBackdropContext`).
     dock_material: bool,
     is_child_submenu: bool,
+    /// A menu of macOS 27's (`mac_menu`): every one but those that pour out of the Dock.
+    mac: bool,
+    /// The tail of one that hangs from a button as a popover (`mac_popover`).
+    balloon: Option<mac_popover::Tail>,
+    /// How far from that one's sides the lines between its rows are, in pixels.
+    line_in: f32,
+    /// The height of its rows' light, in pixels.
+    row_light: f32,
+    /// What the system asks of its glass.
+    access: mac_menu::Access,
+    /// The row whose submenu has the pointer, drawn grey (`sync_parent_grey`).
+    parent_grey: bool,
+    /// Its lit row is drawn without the light, for the blink (`blink`).
+    row_off: bool,
+    /// The window in front before it took the keys.
+    front_before: Option<HWND>,
     columns: MenuColumns,
     corner_radius: f32,
     inset: f32,
@@ -564,6 +742,10 @@ struct GlassMenuRuntime {
     held_arrow: Option<End>,
     check_mask: RenderedLabel,
     submenu_mask: RenderedLabel,
+    /// The marks of a row of which one is chosen.
+    choice_mask: RenderedLabel,
+    /// What a button is filled with (`0x00RRGGBB`).
+    button_fill: u32,
     /// The arrows at the ends of a menu that scrolls: up and down.
     arrow_masks: [RenderedLabel; 2],
     hovered_row: Option<usize>,
@@ -732,6 +914,10 @@ impl GlassMenuRuntime {
         if self.closing {
             return;
         }
+        // A macOS submenu the pointer left is gone at once.
+        if self.mac {
+            self.done.store(true, Ordering::Release);
+        }
         self.closing = true;
         self.close_elapsed = 0.0;
         self.close_start_w = self.capsule_w;
@@ -744,7 +930,147 @@ impl GlassMenuRuntime {
         self.hover_alpha.set_target(0.0);
     }
 
+    /// A macOS menu is done with, and its submenus: what was chosen in them runs now, and they go
+    /// beside it (`send_off`).
+    fn leave(&mut self) {
+        self.pending_submenu_open = None;
+        self.pending_submenu_close_at = None;
+        self.closing = true;
+        self.animating = false;
+        if let Some(child) = self.active_submenu.as_mut() {
+            child.leave();
+        }
+        if !self.is_child_submenu {
+            self.done.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether the row that is lit in it is that of `id`.
+    fn is_lit_at(&self, id: u32) -> bool {
+        self.hovered_row.is_some_and(|row| matches!(self.rows[row].entry, GlassMenuEntry::Item { id: of, .. } if of == id))
+    }
+
+    /// The same, in it or in a submenu of it.
+    fn shows_lit(&self, id: u32) -> bool {
+        self.is_lit_at(id) || self.active_submenu.as_ref().is_some_and(|child| child.shows_lit(id))
+    }
+
+    /// Has the compositor take it off the screen, with its submenus and all at once: the row `chosen`
+    /// in one of them blinks, and then they fade (`-[NSMenuTrackingSession dismissAnimated:]`). From
+    /// here on nothing this thread does holds them there. Whether it does: if not, it has to go now.
+    fn send_off(&mut self, chosen: Option<u32>) -> bool {
+        if chosen.is_some_and(|id| self.is_lit_at(id)) {
+            self.blink();
+        }
+        let after = if chosen.is_some() { BLINK.as_secs_f32() } else { 0.0 };
+        let goes = match (&self.presenter, self.balloon) {
+            (MenuPresenter::Live { backdrop, .. }, _) => backdrop.fade_out(after, mac_menu::CLOSE_FADE).is_ok(),
+            (_, Some(tail)) if !self.access.reduce_motion => {
+                self.surface().is_some_and(|surface| surface.shrink_out(after, tail.tip, mac_popover::CLOSES).is_ok())
+            }
+            _ => self.surface().is_some_and(|surface| surface.fade_out(after, mac_menu::CLOSE_FADE).is_ok()),
+        };
+        if let Some(child) = self.active_submenu.as_mut() {
+            child.send_off(chosen);
+        }
+        goes
+    }
+
+    /// Gives the compositor the lit row's blink: the menu with that row's light off, to be shown
+    /// first, and then the menu as it is.
+    fn blink(&mut self) {
+        if self.surface().is_none() {
+            return;
+        }
+        // A key may have chosen it before its light came to it.
+        if self.hover_alpha.value < 1.0 || self.hover_y.value != self.hover_y.target {
+            self.hover_alpha = Spring1D::new(1.0);
+            self.hover_y = Spring1D::new(self.hover_y.target);
+            self.overlay_dirty = true;
+            self.render_and_present(false);
+        }
+        if let Some(surface) = self.surface() {
+            surface.put_next_aside();
+        }
+        self.row_off = true;
+        self.overlay_dirty = true;
+        self.render_and_present(false);
+        self.row_off = false;
+        if let Some(surface) = self.surface() {
+            let _ = surface.blink(mac_menu::BLINK_OFF);
+        }
+    }
+
+    /// The frames of its own that the compositor shows, if it is made of them.
+    fn surface(&self) -> Option<&DCompWindowSurface> {
+        match &self.presenter {
+            MenuPresenter::Shader { shader, .. } => Some(shader.surface()),
+            MenuPresenter::DComp { surface, .. } => Some(surface),
+            MenuPresenter::Live { .. } | MenuPresenter::Layered(_) => None,
+        }
+    }
+
+    /// The row of a submenu goes grey while the pointer, or the keys, are in that.
+    fn sync_parent_grey(&mut self) {
+        if !self.mac || self.closing {
+            return;
+        }
+        let grey = self.hovered_row.is_some()
+            && self.hovered_row == self.submenu_owner_row
+            && self.open_child().is_some_and(|child| child.hovered_row.is_some());
+        if grey != self.parent_grey {
+            self.parent_grey = grey;
+            self.overlay_dirty = true;
+            self.animating = true;
+        }
+    }
+
+    /// What `mac_menu.hlsl` is told of it as it is drawn now.
+    fn mac_constants(&self, body: GlassShape, hover: [f32; 4], hover_amount: f32) -> mac_menu::Constants {
+        let channel = |shift: u32| ((self.palette.accent >> shift) & 0xFF) as f32 / 255.0;
+        let constants = mac_menu::Constants::new(&mac_menu::Frame {
+            body: [body.center.x, body.center.y, body.half_size.x, body.half_size.y],
+            scale: self.scale,
+            radius: self.corner_radius,
+            dark: self.theme.mode.is_dark(),
+            shown: 1.0,
+            hover,
+            hover_radius: self.pill_radius,
+            hover_amount,
+            parent: self.parent_grey,
+            accent: [channel(16), channel(8), channel(0)],
+            access: self.access,
+        });
+        let Some(tail) = self.balloon else {
+            return constants;
+        };
+        let constants = constants.with_tail(tail);
+        if self.morph_settled { constants } else { constants.grown(tail.tip, mac_popover::OPENS.at(self.morph_elapsed)) }
+    }
+
+    /// Whether it is a balloon that is still growing out of its tail.
+    fn grows(&self) -> bool {
+        self.balloon.is_some() && !self.morph_settled
+    }
+
+    /// How long it takes to be gone once it goes.
+    fn goes_for(&self) -> f32 {
+        if self.balloon.is_some() && !self.access.reduce_motion { mac_popover::CLOSES.lasts } else { mac_menu::CLOSE_FADE }
+    }
+
     fn begin_close(&mut self) {
+        if self.mac {
+            if !self.closing {
+                self.leave();
+                if !self.is_child_submenu {
+                    // SAFETY: Releases capture at once, so clicks reach other windows as it goes.
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+            }
+            return;
+        }
         if let Some(child) = self.active_submenu.as_mut() {
             child.begin_close_child();
         }
@@ -862,19 +1188,17 @@ impl GlassMenuRuntime {
         if let Some(child) = self.active_submenu.as_mut() {
             child.sync_submenus(with);
         }
+        self.sync_parent_grey();
     }
 
     fn open_submenu(&mut self, row: usize, with: &Cascade<'_>) {
         if self.submenu_owner_row == Some(row) && self.open_child().is_some() {
             return;
         }
-        let Some(GlassMenuEntry::Submenu { items, .. }) = self.rows.get(row).map(|row| &row.entry) else {
-            return;
-        };
+        let items = self.rows.get(row).and_then(|row| row.entry.items()).unwrap_or_default().to_vec();
         if items.is_empty() {
             return;
         }
-        let items = items.clone();
         let placement = MenuPlacementMode::Submenu {
             parent_capsule: self.capsule_screen_rect(),
             row_screen_y: self.window_rect.y + (self.rows[row].y as f32 - self.scroll.offset()).round() as i32,
@@ -896,6 +1220,7 @@ impl GlassMenuRuntime {
             false,
             self.dock_material,
             true,
+            Some(self.mac),
             with.frame_period_us,
             Arc::new(AtomicBool::new(false)),
         ) else {
@@ -991,12 +1316,18 @@ impl GlassMenuRuntime {
     }
 
     fn hit_row(&self, lx: i32, ly: i32) -> Option<usize> {
-        self.row_at(lx, ly).filter(|&row| self.rows[row].entry.is_interactive())
+        let on = |row: usize| {
+            // A button is pressed on itself, not on the room round it.
+            let [x, y, wide, high] = button_in(&self.rows[row], self.capsule_x, self.capsule_w, self.scale);
+            let (lx, ly) = (lx as f32, ly as f32 + self.scroll.offset());
+            !matches!(self.rows[row].entry, GlassMenuEntry::Button { .. }) || (lx >= x && lx < x + wide && ly >= y && ly < y + high)
+        };
+        self.row_at(lx, ly).filter(|&row| self.rows[row].entry.is_interactive() && on(row))
     }
 
     fn is_over_separator(&self, lx: i32, ly: i32) -> bool {
         self.row_at(lx, ly).is_some_and(|row| {
-            matches!(self.rows[row].entry, GlassMenuEntry::Separator | GlassMenuEntry::Section { .. })
+            matches!(self.rows[row].entry, GlassMenuEntry::Separator | GlassMenuEntry::Section { .. } | GlassMenuEntry::Heading { .. })
         })
     }
 
@@ -1103,7 +1434,8 @@ impl GlassMenuRuntime {
                 self.pending_submenu_close_at = None;
                 self.pending_submenu_open = None;
             } else if self.pending_submenu_open.is_none_or(|(pending, _)| pending != row) {
-                self.pending_submenu_open = Some((row, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
+                let delay = if self.mac { mac_menu::SUBMENU_DELAY } else { SUBMENU_HOVER_OPEN_DELAY };
+                self.pending_submenu_open = Some((row, Instant::now() + delay));
                 self.submenu_kb_focus = false;
             }
         } else {
@@ -1117,7 +1449,7 @@ impl GlassMenuRuntime {
     /// Whether `row` has a submenu to open.
     fn leads_on(&self, row: usize) -> bool {
         let entry = &self.rows[row].entry;
-        matches!(entry, GlassMenuEntry::Submenu { .. }) && entry.is_interactive()
+        entry.items().is_some() && entry.is_interactive()
     }
 
     /// The button went down at `at`. Whether that is on the menus.
@@ -1160,7 +1492,7 @@ impl GlassMenuRuntime {
             return if inside { Release::Inside } else { Release::Outside };
         };
         if should_activate_on_lbutton_up(self.saw_lbutton_down, pressed, self.hovered_row, row) {
-            if let GlassMenuEntry::Item { id, .. } = self.rows[row].entry {
+            if let GlassMenuEntry::Item { id, .. } | GlassMenuEntry::Button { id, .. } = self.rows[row].entry {
                 return Release::Chose(id);
             }
             self.pending_submenu_close_at = None;
@@ -1256,7 +1588,7 @@ impl GlassMenuRuntime {
                 return;
             }
             let chosen = target.hovered_row.map(|row| &target.rows[row].entry);
-            if let Some(&GlassMenuEntry::Item { id, enabled: true, .. }) = chosen {
+            if let Some(&(GlassMenuEntry::Item { id, enabled: true, .. } | GlassMenuEntry::Button { id, .. })) = chosen {
                 self.selected_id = Some(id);
                 self.begin_close();
             }
@@ -1297,11 +1629,21 @@ impl GlassMenuRuntime {
             self.hovered_row = next;
             if let Some(row) = next.map(|index| &self.rows[index]) {
                 let middle = row.y as f32 + row.height as f32 * 0.5;
-                if self.hover_alpha.value < 0.015 {
+                // A macOS menu lights the row under the pointer at once.
+                if self.mac {
                     self.hover_y = Spring1D::new(middle);
+                    // A button has a light of its own.
+                    let own = matches!(row.entry, GlassMenuEntry::Button { .. });
+                    self.hover_alpha = Spring1D::new(if own { 0.0 } else { 1.0 });
+                } else {
+                    if self.hover_alpha.value < 0.015 {
+                        self.hover_y = Spring1D::new(middle);
+                    }
+                    self.hover_y.set_target(middle);
+                    self.hover_alpha.set_target(1.0);
                 }
-                self.hover_y.set_target(middle);
-                self.hover_alpha.set_target(1.0);
+            } else if self.mac {
+                self.hover_alpha = Spring1D::new(0.0);
             } else {
                 self.hover_alpha.set_target(0.0);
             }
@@ -1311,12 +1653,9 @@ impl GlassMenuRuntime {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let next = step_interactive_row(
-            self.rows.iter().map(|r| &r.entry),
-            self.hovered_row,
-            delta,
-        );
-        self.select_by_key(next);
+        // One that opened at its ticked row goes on from there.
+        let from = self.hovered_row.or_else(|| ticked_row(&self.rows).filter(|_| self.scroll.scrolls()));
+        self.select_by_key(step_interactive_row(self.rows.iter().map(|r| &r.entry), from, delta));
     }
 
     fn select_edge(&mut self, first: bool) {
@@ -1381,8 +1720,13 @@ impl GlassMenuRuntime {
             }
         } else if !self.morph_settled {
             self.morph_elapsed += dt;
-            if !self.liquid_droplet {
-                if self.morph_elapsed >= OPEN_FADE_DURATION {
+            if self.balloon.is_some() {
+                // Whole from its first frame, it grows out of the button.
+                self.morph_settled = self.access.reduce_motion || self.morph_elapsed >= mac_popover::OPENS.lasts;
+                moving = !self.morph_settled;
+            } else if !self.liquid_droplet {
+                // A macOS menu is there at once.
+                if self.mac || self.morph_elapsed >= OPEN_FADE_DURATION {
                     self.morph_elapsed = OPEN_FADE_DURATION;
                     self.morph_settled = true;
                 } else {
@@ -1493,7 +1837,9 @@ impl GlassMenuRuntime {
     /// Updates the optical silhouette, selection and premultiplied foreground.
     fn render_and_present(&mut self, vsync: bool) -> bool {
         self.backdrop_pending = false;
-        if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
+        if let MenuPresenter::Shader { shader, .. } = &mut self.presenter
+            && !self.mac
+        {
             let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
             let area = [
                 self.capsule_x + half[0],
@@ -1523,7 +1869,10 @@ impl GlassMenuRuntime {
 
         let morph = if !self.liquid_droplet {
             let cy = self.capsule_y + self.capsule_h * 0.5;
-            let alpha = if self.closing {
+            let alpha = if self.mac {
+                // Its fade is the compositor's (`fade_out`).
+                1.0
+            } else if self.closing {
                 close_fade_alpha(self.close_elapsed)
             } else if self.morph_settled {
                 1.0
@@ -1602,6 +1951,7 @@ impl GlassMenuRuntime {
         // `menu_glass.hlsl` fades `top *= coverage * open_alpha` in lockstep — zero CPU pixel work
         // and zero 258 KB `UpdateSubresource` uploads!
         let gpu_fade_only = has_shader
+            && !self.mac
             && (self.closing
                 || (!self.liquid_droplet && !self.overlay_is_empty && !self.overlay_dirty));
         if gpu_fade_only {
@@ -1630,6 +1980,26 @@ impl GlassMenuRuntime {
             }
         }
 
+        // As a balloon grows, what is on it stays as it was drawn: only the glass is told.
+        if has_shader && self.grows() && !self.overlay_dirty && !self.overlay_is_empty {
+            let hover = [
+                cur_cx,
+                self.hover_y.value - offset,
+                (cur_w - self.inset * 2.0).max(8.0) * 0.5,
+                self.row_light * 0.5,
+            ];
+            let amount = self.hover_alpha.value.clamp(0.0, 1.0) * selection_shows;
+            let constants = self.mac_constants(main_drop, hover, amount);
+            let lit = [self.pill_radius, amount];
+            if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
+                shader.mac_menu(constants);
+                let material =
+                    MenuMaterial::new(main_drop, meniscus, morph_fx, bead, hover, lit, self.scale, &self.theme, &self.palette);
+                return matches!(shader.present(None, material, vsync), Ok(false)) || follows;
+            }
+        }
+
+        let row_off = self.row_off;
         let dst = match &mut self.presenter {
             MenuPresenter::Shader { pixels, .. }
             | MenuPresenter::Live { pixels, .. }
@@ -1665,7 +2035,7 @@ impl GlassMenuRuntime {
             .check_cx_offset
             .map(|off| self.capsule_x + off);
         let icon_x_final = self.columns.icon_cx_offset.map(|off| self.capsule_x + off);
-        let text_x_final = self.capsule_x + self.columns.text_x_offset;
+        let row_x_final = |room: bool| self.capsule_x + if room { self.columns.text_x_offset } else { self.columns.bare_x_offset };
         let chevron_x_final =
             self.capsule_x + self.capsule_w - self.columns.chevron_cx_from_right;
 
@@ -1705,10 +2075,18 @@ impl GlassMenuRuntime {
             )
         };
         let (hover_reveal, hover_y) = row_position(self.hover_y.value - offset);
-        let hover_amount =
-            self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal * selection_shows;
-        let hover_half_h = self.pill_radius;
-        let hover_radius = hover_half_h.min(pill_w * 0.5);
+        let hover_amount = if row_off {
+            0.0
+        } else {
+            self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal * selection_shows
+        };
+        // macOS lights the whole row, with corners of their own.
+        let hover_half_h = if self.mac { self.row_light * 0.5 } else { self.pill_radius };
+        let hover_radius = (if self.mac { self.pill_radius } else { hover_half_h }).min(pill_w * 0.5);
+        // How lit the writing on the row is: not at all on a parent's grey.
+        let lit = if self.parent_grey { 0.0 } else { hover_amount };
+        let mac = self.mac;
+        let dark = self.theme.mode.is_dark();
         let hover_shape = [cur_cx, hover_y, pill_w * 0.5, hover_half_h];
 
         let any_row_visible = self.morph_settled
@@ -1734,7 +2112,11 @@ impl GlassMenuRuntime {
             }
         } else if is_live_backdrop && !self.liquid_droplet {
             if self.base_glass.is_empty() {
-                draw_live_menu_chrome(dst, (w, h), main_drop, self.scale, &self.theme);
+                if self.mac {
+                    draw_mac_window_chrome(dst, (w, h), main_drop, self.scale, self.theme.mode.is_dark());
+                } else {
+                    draw_live_menu_chrome(dst, (w, h), main_drop, self.scale, &self.theme);
+                }
                 self.base_glass.extend_from_slice(dst);
             } else {
                 dst.copy_from_slice(&self.base_glass);
@@ -1757,6 +2139,11 @@ impl GlassMenuRuntime {
         }
 
         if !has_shader && hover_amount > 0.001 {
+            let (color, amount) = if self.parent_grey {
+                (if dark { 0x00FF_FFFF } else { 0 }, hover_amount * mac_menu::PARENT_ALPHA)
+            } else {
+                (self.palette.accent, hover_amount)
+            };
             draw_selection(
                 dst,
                 (w, h),
@@ -1767,14 +2154,14 @@ impl GlassMenuRuntime {
                     hover_half_h * 2.0,
                 ],
                 hover_radius,
-                hover_amount,
-                self.palette.accent,
+                amount,
+                color,
                 clip_to_glass,
             );
         }
 
         if any_row_visible {
-            for row in &self.rows {
+            for (index, row) in self.rows.iter().enumerate() {
                 let half_h = row.height as f32 * 0.5;
                 let (row_alpha, middle) = row_position(row.y as f32 + half_h - offset);
                 let row_alpha = row_alpha
@@ -1785,7 +2172,7 @@ impl GlassMenuRuntime {
                 }
                 let live_y = live_y_f.round() as i32;
                 let live_text_x =
-                    (cur_cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
+                    (cur_cx + (row_x_final(row.room) - cx) * x_spread).round().max(0.0) as usize;
                 match &row.entry {
                     GlassMenuEntry::Section { .. } => {
                         if let Some(ref mask) = row.label_mask {
@@ -1798,23 +2185,88 @@ impl GlassMenuRuntime {
                                 live_text_x,
                                 ty,
                                 self.palette.text,
-                                0.55 * row_alpha,
+                                (if mac { mac_menu::tertiary_alpha(dark) } else { 0.55 }) * row_alpha,
                                 clip_to_glass,
                             );
+                        }
+                    }
+                    GlassMenuEntry::Heading { picture, .. } => {
+                        let across = |points: f32| (self.capsule_x + points * self.scale).round().max(0.0) as usize;
+                        let down = |points: f32| (live_y_f + points * self.scale).round().max(0.0) as usize;
+                        let [left, top] = mac_popover::PICTURE_AT;
+                        blit_picture(dst, (w, h), picture, (across(left), down(top)), row_alpha);
+                        let quiet = mac_menu::secondary_alpha(dark);
+                        let lines = [(&row.label_mask, mac_menu::LABEL_ALPHA), (&row.shortcut_mask, quiet)];
+                        for ((mask, alpha), middle) in lines.into_iter().zip(mac_popover::WORDS_MIDDLE) {
+                            if let Some(mask) = mask {
+                                let ty = down(middle - mask.height as f32 * 0.5 / self.scale);
+                                let tx = across(mac_popover::WORDS_AT).saturating_sub(1);
+                                blit_letters(dst, w, h, mask, tx, ty, self.palette.text, alpha * row_alpha, clip_to_glass);
+                            }
+                        }
+                    }
+                    GlassMenuEntry::Button { .. } => {
+                        let [x, top, wide, high] = button_in(row, self.capsule_x, self.capsule_w, self.scale);
+                        let y = live_y_f + top - row.y as f32;
+                        let fill = ColorRgb::from_xrgb(self.button_fill);
+                        let fill = if self.pressed_row == Some(index) {
+                            fill.lerp(ColorRgb { r: 0.0, g: 0.0, b: 0.0 }, 0.18)
+                        } else if self.hovered_row == Some(index) {
+                            fill.lerp(ColorRgb::WHITE, 0.16)
+                        } else {
+                            fill
+                        };
+                        draw_selection(dst, (w, h), [x, y, wide, high], mac_popover::BUTTON_ROUND * self.scale, row_alpha, fill.to_xrgb(), clip_to_glass);
+                        // Its symbol and its words are in the middle together.
+                        let ink = row.icon_mask.as_ref().map_or(0.0, |mask| ink_width(mask) as f32);
+                        let apart = if ink > 0.0 { mac_popover::BUTTON_APART * self.scale } else { 0.0 };
+                        let words = row.label_mask.as_ref().map_or(0.0, |mask| (mask.width as i32 - LABEL_SPARE) as f32);
+                        let left = x + (wide - ink - apart - words) * 0.5;
+                        let marks = [
+                            row.icon_mask.as_ref().map(|mask| (mask, left + (ink - mask.width as f32) * 0.5, y + (high - mask.height as f32) * 0.5)),
+                            row.label_mask.as_ref().map(|mask| (mask, left + ink + apart - 1.0, y)),
+                        ];
+                        for (mask, x, y) in marks.into_iter().flatten() {
+                            let at = (x.round().max(0.0) as usize, y.round().max(0.0) as usize);
+                            blit_letters(dst, w, h, mask, at.0, at.1, ColorRgb::WHITE, row_alpha, clip_to_glass);
                         }
                     }
                     GlassMenuEntry::Separator => {
                         let sy = live_y + row.height / 2;
                         if sy >= 0 && (sy as usize) < h {
-                            let half_sep =
-                                (self.capsule_w * 0.5 - 12.0 * self.scale).max(4.0) * x_spread;
-                            let sx0 = (cur_cx - half_sep).round().max(0.0) as usize;
-                            let sx1 = ((cur_cx + half_sep).round() as usize).min(w);
-                            let px = pack_premul_argb(self.palette.text, 0.16 * row_alpha);
-                            let row_start = sy as usize * w;
-                            for index in row_start + sx0..row_start + sx1 {
-                                if clip_to_glass.is_none_or(|mask| mask[index] >> 24 >= 190) {
-                                    dst[index] = blend_premul_over(dst[index], px);
+                            // macOS's goes from where the titles start to short of the right edge,
+                            // a point thick.
+                            let (sx0, sx1, alpha, thick) = if mac {
+                                let titles = row_x_final(false) + 1.0;
+                                let (from, short) = if self.balloon.is_some() {
+                                    (self.capsule_x + self.line_in, self.line_in)
+                                } else {
+                                    (titles, mac_menu::SEPARATOR_END * self.scale)
+                                };
+                                (
+                                    from.round().max(0.0) as usize,
+                                    (self.capsule_x + self.capsule_w - short).round() as usize,
+                                    mac_menu::separator_alpha(dark),
+                                    self.scale.round().max(1.0) as usize,
+                                )
+                            } else {
+                                let half_sep =
+                                    (self.capsule_w * 0.5 - 12.0 * self.scale).max(4.0) * x_spread;
+                                (
+                                    (cur_cx - half_sep).round().max(0.0) as usize,
+                                    (cur_cx + half_sep).round() as usize,
+                                    0.16,
+                                    1,
+                                )
+                            };
+                            let sx1 = sx1.min(w);
+                            let px = pack_premul_argb(self.palette.text, alpha * row_alpha);
+                            let top = (sy as usize).saturating_sub(thick / 2);
+                            for row_start in (top..(top + thick).min(h)).map(|y| y * w) {
+                                for index in row_start + sx0..row_start + sx1 {
+                                    if clip_to_glass.is_none_or(|mask| mask[index] >> 24 >= 190) {
+                                        dst[index] = blend_premul_over(dst[index], px);
+                                    }
                                 }
                             }
                         }
@@ -1831,16 +2283,18 @@ impl GlassMenuRuntime {
                                 row.height as f32,
                                 hover_y,
                                 hover_half_h,
-                                hover_amount,
+                                lit,
                             )
                         } else {
                             0.0
                         };
-                        let item_alpha = if *enabled {
-                            row_alpha
-                        } else {
-                            row_alpha * 0.40
-                        };
+                        let item_alpha = row_alpha
+                            * match (mac, *enabled) {
+                                (false, true) => 1.0,
+                                (false, false) => 0.40,
+                                (true, true) => mac_menu::LABEL_ALPHA + (1.0 - mac_menu::LABEL_ALPHA) * white_t,
+                                (true, false) => mac_menu::tertiary_alpha(dark),
+                            };
                         let base_col = if *destructive {
                             self.palette.destructive
                         } else {
@@ -1867,7 +2321,7 @@ impl GlassMenuRuntime {
                                 ch_x,
                                 ch_y,
                                 fg_col,
-                                0.95 * item_alpha,
+                                (if mac { 1.0 } else { 0.95 }) * item_alpha,
                                 clip_to_glass,
                             );
                         }
@@ -1927,27 +2381,44 @@ impl GlassMenuRuntime {
                                 live_sc_x,
                                 ty,
                                 fg_col,
-                                (0.68 + 0.22 * white_t) * item_alpha,
+                                if mac {
+                                    let quiet = mac_menu::tertiary_alpha(dark);
+                                    (if *enabled { quiet + (1.0 - quiet) * white_t } else { quiet }) * row_alpha
+                                } else {
+                                    (0.68 + 0.22 * white_t) * item_alpha
+                                },
                                 clip_to_glass,
                             );
                         }
                     }
-                    GlassMenuEntry::Submenu { items, .. } => {
-                        // One with nothing in it is as grey as a command that cannot be used.
-                        let row_alpha = if items.is_empty() { row_alpha * 0.40 } else { row_alpha };
+                    GlassMenuEntry::Submenu { items, .. } | GlassMenuEntry::Choice { items, .. } => {
                         let white_t = if items.is_empty() {
                             0.0
                         } else {
-                            row_hover_blend(
-                            live_y_f,
-                            row.height as f32,
-                            hover_y,
-                            hover_half_h,
-                            hover_amount,
-                        )
+                            row_hover_blend(live_y_f, row.height as f32, hover_y, hover_half_h, lit)
                         };
+                        // One with nothing in it is as grey as a command that cannot be used.
+                        let row_alpha = row_alpha
+                            * match (mac, items.is_empty()) {
+                                (false, false) => 1.0,
+                                (false, true) => 0.40,
+                                (true, false) => mac_menu::LABEL_ALPHA + (1.0 - mac_menu::LABEL_ALPHA) * white_t,
+                                (true, true) => mac_menu::tertiary_alpha(dark),
+                            };
                         let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
-                        let live_chevron_cx = cur_cx + (chevron_x_final - cx) * x_spread;
+                        let chooses = matches!(row.entry, GlassMenuEntry::Choice { .. });
+                        let (mark, mark_x) = if chooses {
+                            (&self.choice_mask, self.capsule_x + self.capsule_w - mac_popover::MARKS_MIDDLE * self.scale)
+                        } else {
+                            (&self.submenu_mask, chevron_x_final)
+                        };
+                        let live_chevron_cx = cur_cx + (mark_x - cx) * x_spread;
+                        if let Some(value) = row.shortcut_mask.as_ref().filter(|_| chooses) {
+                            // A label's letters end three pixels before its mask does.
+                            let right = self.capsule_x + self.capsule_w - mac_popover::VALUE_END * self.scale + 3.0;
+                            let at = (cur_cx + (right - value.width as f32 - cx) * x_spread).round().max(0.0) as usize;
+                            blit_letters(dst, w, h, value, at, live_y.max(0) as usize, fg_col, row_alpha, clip_to_glass);
+                        }
 
                         if let Some(ref imask) = row.icon_mask
                             && let Some(icon_final) = icon_x_final
@@ -1986,22 +2457,22 @@ impl GlassMenuRuntime {
                             );
                         }
 
-                        let chev_x = (live_chevron_cx - self.submenu_mask.width as f32 * 0.5)
+                        let chev_x = (live_chevron_cx - mark.width as f32 * 0.5)
                             .round()
                             .max(0.0) as usize;
                         let chev_y = (live_y_f
-                            + (row.height as f32 - self.submenu_mask.height as f32) * 0.5)
+                            + (row.height as f32 - mark.height as f32) * 0.5)
                             .round()
                             .max(0.0) as usize;
                         blit_text_mask(
                             dst,
                             w,
                             h,
-                            &self.submenu_mask,
+                            mark,
                             chev_x,
                             chev_y,
                             fg_col,
-                            (0.75 + 0.25 * white_t) * row_alpha,
+                            (if mac { 1.0 } else { 0.75 + 0.25 * white_t }) * row_alpha,
                             clip_to_glass,
                         );
                     }
@@ -2027,8 +2498,12 @@ impl GlassMenuRuntime {
             }
         }
 
+        let constants = self.mac.then(|| self.mac_constants(main_drop, hover_shape, hover_amount));
         match &mut self.presenter {
             MenuPresenter::Shader { shader, pixels } => {
+                if let Some(constants) = constants {
+                    shader.mac_menu(constants);
+                }
                 let material = MenuMaterial::new(
                     main_drop,
                     meniscus,
@@ -2213,7 +2688,8 @@ fn menu_room(mode: &MenuPlacementMode, monitor_rect: ScreenRect, margin: i32, ga
                 AnchorPlacement::Above
                 | AnchorPlacement::Below
                 | AnchorPlacement::BelowLeft
-                | AnchorPlacement::BelowRight,
+                | AnchorPlacement::BelowRight
+                | AnchorPlacement::Balloon,
         } => {
             let below = monitor_rect.bottom() - margin - y - gap;
             let above = y - gap - margin - monitor_rect.y;
@@ -2266,28 +2742,68 @@ fn build_menu_runtime(
     liquid_droplet: bool,
     dock_material: bool,
     is_child_submenu: bool,
+    // A submenu's: whether the menu it is of is macOS's (`mac_menu`).
+    of_mac: Option<bool>,
     frame_period_us: u32,
     done_flag: Arc<AtomicBool>,
 ) -> Option<(Box<GlassMenuRuntime>, Option<HANDLE>)> {
     if entries.is_empty() {
         return None;
     }
+    // The droplet rises out of an anchor below the menu (the Dock). A menu hanging below its
+    // anchor (the top bar) fades in instead.
+    let liquid_droplet = liquid_droplet
+        && !matches!(
+            placement_mode,
+            MenuPlacementMode::Anchor {
+                placement: AnchorPlacement::Below
+                    | AnchorPlacement::BelowLeft
+                    | AnchorPlacement::BelowRight
+                    | AnchorPlacement::Balloon,
+                ..
+            }
+        );
+    // All but the Dock's own, which pour out of it, are macOS 27's menus.
+    let mac = of_mac.unwrap_or(!liquid_droplet);
+    let balloon = mac && matches!(placement_mode, MenuPlacementMode::Anchor { placement: AnchorPlacement::Balloon, .. });
     let scale = dpi_scale.clamp(1.0, 2.5);
-    let font_px = (14.0 * scale).round() as i32;
-    let shortcut_font_px = (12.0 * scale).round() as i32;
+    let font_px = ((if mac { mac_menu::FONT_SIZE } else { 14.0 }) * scale).round() as i32;
+    let shortcut_font_px = ((if mac { mac_menu::FONT_SIZE } else { 12.0 }) * scale).round() as i32;
     let section_font_px = (11.0 * scale).round() as i32;
     let font = OwnedFont::create_ui_font(font_px)?;
     let shortcut_font = OwnedFont::create_ui_font(shortcut_font_px);
     let section_font = OwnedFont::create_section_font(section_font_px);
+    let button_font = OwnedFont::create_section_font(font_px);
 
-    let (corner_radius, inset_f, pill_radius) = concentric_menu_radii(scale);
+    let points = |points: f32| points * scale;
+    // How the rows of a balloon lie: one that tells what it is about is Share's.
+    let headed = matches!(entries.first(), Some(GlassMenuEntry::Heading { .. }));
+    let lie = if headed { mac_popover::SHARE } else { mac_popover::PAGE };
+    let (corner_radius, inset_f, pill_radius) = if balloon {
+        (points(mac_popover::RADIUS), points(lie.pad).round(), points(lie.lit_round))
+    } else if mac {
+        (points(mac_menu::CORNER_RADIUS), points(mac_menu::PADDING).round(), points(mac_menu::HIGHLIGHT_RADIUS))
+    } else {
+        concentric_menu_radii(scale)
+    };
     let inset = inset_f as i32;
-    let item_h = (MENU_ITEM_HEIGHT_DIPS * scale).round() as i32;
+    // How far from the sides its rows are lit: as far as the first is from the top, but in a balloon.
+    let side = if balloon { points(lie.lit_in).round() } else { inset_f };
+    let row_height = match (balloon, mac) {
+        (true, _) => lie.height,
+        (false, true) => mac_menu::ROW_HEIGHT,
+        (false, false) => MENU_ITEM_HEIGHT_DIPS,
+    };
+    let item_h = (row_height * scale).round() as i32;
     let section_h = (MENU_SECTION_HEIGHT_DIPS * scale).round() as i32;
-    let sep_h = (10.0 * scale).round() as i32;
-    let shadow_pad = (32.0 * scale).round() as i32;
+    let sep_h = match (balloon, mac) {
+        (true, _) => lie.line,
+        (false, true) => mac_menu::SEPARATOR_HEIGHT,
+        (false, false) => 10.0,
+    };
+    let sep_h = (sep_h * scale).round() as i32;
+    let shadow_pad = ((if mac { mac_menu::SHADOW_REACH } else { 32.0 }) * scale).round() as i32;
 
-    let mut max_label_w = 0i32;
     let mut max_shortcut_w = 0i32;
     let mut any_checked = false;
     let mut any_icon = false;
@@ -2306,9 +2822,6 @@ fn build_menu_runtime(
             } => {
                 any_checked |= *checked;
                 let mask = rasterize_label(&font, label, item_h);
-                if let Some(ref m) = mask {
-                    max_label_w = max_label_w.max(m.width as i32);
-                }
                 let shortcut_mask = shortcut_text.as_deref().and_then(|sc| {
                     let f = shortcut_font.as_ref().unwrap_or(&font);
                     rasterize_label(f, sc, item_h)
@@ -2329,15 +2842,32 @@ fn build_menu_runtime(
                     label_mask: mask,
                     shortcut_mask,
                     icon_mask,
+                    room: true,
                 });
                 cur_y += item_h;
             }
-            GlassMenuEntry::Submenu { label, icon, .. } => {
-                any_submenu = true;
-                let mask = rasterize_label(&font, label, item_h);
-                if let Some(ref m) = mask {
-                    max_label_w = max_label_w.max(m.width as i32);
+            GlassMenuEntry::Button { label, icon, .. } => {
+                let [high, under] = mac_popover::BUTTON;
+                let height = points(high + under).round() as i32;
+                layouts.push(MenuRowLayout {
+                    entry: entry.clone(),
+                    y: cur_y,
+                    height,
+                    label_mask: rasterize_label(button_font.as_ref().unwrap_or(&font), label, points(high).round() as i32),
+                    shortcut_mask: None,
+                    icon_mask: (*icon != GlassMenuIcon::None).then(|| cached_icon_mask(*icon, icon_r)),
+                    room: true,
+                });
+                cur_y += height;
+            }
+            GlassMenuEntry::Submenu { label, icon, .. } | GlassMenuEntry::Choice { label, icon, .. } => {
+                let value = if let GlassMenuEntry::Choice { value, .. } = entry { rasterize_label(&font, value, item_h) } else { None };
+                match &value {
+                    // With the marks after it.
+                    Some(value) => max_shortcut_w = max_shortcut_w.max(value.width as i32 + points(mac_popover::VALUE_END - lie.own_in).round() as i32),
+                    None => any_submenu = true,
                 }
+                let mask = rasterize_label(&font, label, item_h);
                 let icon_mask = if *icon != GlassMenuIcon::None {
                     any_icon = true;
                     Some(cached_icon_mask(*icon, icon_r))
@@ -2349,17 +2879,15 @@ fn build_menu_runtime(
                     y: cur_y,
                     height: item_h,
                     label_mask: mask,
-                    shortcut_mask: None,
+                    shortcut_mask: value,
                     icon_mask,
+                    room: true,
                 });
                 cur_y += item_h;
             }
             GlassMenuEntry::Section { label } => {
                 let f = section_font.as_ref().unwrap_or(&font);
                 let mask = rasterize_label(f, label, section_h);
-                if let Some(ref m) = mask {
-                    max_label_w = max_label_w.max(m.width as i32);
-                }
                 layouts.push(MenuRowLayout {
                     entry: entry.clone(),
                     y: cur_y,
@@ -2367,8 +2895,23 @@ fn build_menu_runtime(
                     label_mask: mask,
                     shortcut_mask: None,
                     icon_mask: None,
+                    room: true,
                 });
                 cur_y += section_h;
+            }
+            GlassMenuEntry::Heading { .. } => {
+                // Its words go in the width that the rows need: they are drawn once that is known.
+                let height = points(mac_popover::HEADING).round() as i32;
+                layouts.push(MenuRowLayout {
+                    entry: entry.clone(),
+                    y: cur_y,
+                    height,
+                    label_mask: None,
+                    shortcut_mask: None,
+                    icon_mask: None,
+                    room: true,
+                });
+                cur_y += height;
             }
             GlassMenuEntry::Separator => {
                 layouts.push(MenuRowLayout {
@@ -2378,53 +2921,108 @@ fn build_menu_runtime(
                     label_mask: None,
                     shortcut_mask: None,
                     icon_mask: None,
+                    room: true,
                 });
                 cur_y += sep_h;
             }
         }
     }
     let check_mask = rasterize_checkmark_mask(4.5 * scale);
-    let submenu_mask = rasterize_submenu_chevron_mask(4.5 * scale);
+    let submenu_mask = if mac {
+        let [width, height] = mac_menu::CHEVRON_SIZE;
+        let radius = mac_menu::CHEVRON_STROKE * 0.5;
+        let (half_w, half_h) = (width * 0.5 - radius, height * 0.5 - radius);
+        rasterize_chevron_mask([-half_w * scale, half_w * scale, half_h * scale], radius * scale)
+    } else {
+        rasterize_submenu_chevron_mask(4.5 * scale)
+    };
 
-    let columns = compute_menu_columns(inset_f, scale, any_checked, any_icon, any_submenu);
-    let shortcut_gap = if max_shortcut_w > 0 {
-        (18.0 * scale).round() as i32 + max_shortcut_w
+    let choice_mask = rasterize_choice_mask(scale);
+
+    let columns = if balloon {
+        balloon_columns(&lie, scale, any_checked, any_icon)
+    } else if mac {
+        for (row, room) in layouts.iter_mut().zip(room_for_icons(entries)) {
+            row.room = room;
+        }
+        let every = layouts.iter().all(|row| row.icon_mask.is_some() || !matches!(row.entry, GlassMenuEntry::Item { .. } | GlassMenuEntry::Submenu { .. } | GlassMenuEntry::Choice { .. }));
+        let widest = layouts.iter().filter_map(|row| row.icon_mask.as_ref()).map(ink_width).max();
+        let icons = widest.map(|ink| if every { IconColumn::FULL } else { IconColumn::of(ink as f32 / scale) });
+        mac_menu_columns(inset_f, scale, any_checked, icons)
+    } else {
+        compute_menu_columns(inset_f, scale, any_checked, any_icon, any_submenu)
+    };
+    // A row that leaves no room for an icon has as much more for its words.
+    let spared = (columns.text_x_offset - columns.bare_x_offset) as i32;
+    let label_w = |row: &MenuRowLayout| row.label_mask.as_ref().map(|mask| mask.width as i32 - if row.room { 0 } else { spared });
+    let max_label_w = layouts.iter().filter_map(label_w).max().unwrap_or(0).max(0);
+    // A label's mask is that much wider than the letters in it.
+    let spare = if mac { LABEL_SPARE } else { 0 };
+    let shortcut_gap = if mac {
+        mac_trailing(scale, (max_shortcut_w - spare).max(0), any_submenu)
+    } else if max_shortcut_w > 0 {
+        (18.0 * scale).round() as i32 + max_shortcut_w - spare
     } else {
         0
     };
-    let min_capsule_w = if is_child_submenu {
-        (144.0 * scale).round() as i32
+    // A balloon is as wide as the widest of its rows; a menu has a column for all that they end with.
+    let rows_w = if balloon {
+        let ends = |row: &MenuRowLayout| {
+            let own = row.shortcut_mask.as_ref().map_or(0, |mask| mask.width as i32 - spare);
+            let marks = if matches!(row.entry, GlassMenuEntry::Choice { .. }) { points(mac_popover::VALUE_END - lie.own_in).round() as i32 } else { 0 };
+            mac_trailing(scale, own.max(0) + marks, matches!(row.entry, GlassMenuEntry::Submenu { .. }))
+        };
+        layouts.iter().filter_map(|row| Some(label_w(row)? - spare + ends(row))).max().unwrap_or(0).max(0)
     } else {
-        (188.0 * scale).round() as i32
+        max_label_w - spare + shortcut_gap
     };
-    let capsule_w = (columns.left_col_w + max_label_w + shortcut_gap + columns.right_col_w)
-        .max(min_capsule_w);
+    let min_capsule_w = ((if balloon {
+        lie.width
+    } else if mac {
+        96.0
+    } else if is_child_submenu {
+        144.0
+    } else {
+        188.0
+    }) * scale)
+        .round() as i32;
+    let capsule_w = (columns.left_col_w + rows_w + columns.right_col_w).max(min_capsule_w);
+    for row in &mut layouts {
+        if let GlassMenuEntry::Heading { title, detail, .. } = &row.entry {
+            let room = capsule_w - points(mac_popover::WORDS_AT + mac_popover::PICTURE_AT[0]).round() as i32;
+            let small = OwnedFont::create_ui_font(points(mac_popover::DETAIL_SIZE).round() as i32);
+            let (strong, small) = (OwnedFont::create_section_font(font_px), small.as_ref().unwrap_or(&font));
+            let high = points(18.0).round() as i32;
+            row.label_mask = rasterize_within(strong.as_ref().unwrap_or(&font), title, high, room);
+            row.shortcut_mask = rasterize_within(small, detail, high, room);
+        }
+    }
     let margin = (8.0 * scale).round() as i32;
-    // The droplet rises out of an anchor below the menu (the Dock). A menu hanging below its
-    // anchor (the top bar) fades in instead.
-    let liquid_droplet = liquid_droplet
-        && !matches!(
-            placement_mode,
-            MenuPlacementMode::Anchor {
-                placement: AnchorPlacement::Below
-                    | AnchorPlacement::BelowLeft
-                    | AnchorPlacement::BelowRight,
-                ..
-            }
-        );
     let gap = match &placement_mode {
+        // A submenu lies over the menu it is of.
+        MenuPlacementMode::Submenu { .. } if mac => -mac_menu::SUBMENU_OVERLAP,
         MenuPlacementMode::Anchor { placement: AnchorPlacement::Above, .. } if liquid_droplet => 14.0,
         MenuPlacementMode::Anchor { placement: AnchorPlacement::Cursor, .. } => 2.0,
         MenuPlacementMode::Anchor { placement: AnchorPlacement::Over, .. } => 0.0,
+        MenuPlacementMode::Anchor { placement: AnchorPlacement::Balloon, .. } => mac_popover::TAIL,
         _ => 4.0,
     };
     let gap = (gap * scale).round() as i32;
     let content_h = cur_y - shadow_pad - inset;
     let view_h = content_h.min(menu_room(&placement_mode, monitor_rect, margin, gap) - inset * 2);
-    let scroll = MenuScroll::new(view_h as f32, content_h as f32, item_h as f32);
+    let mut scroll = MenuScroll::new(view_h as f32, content_h as f32, item_h as f32);
+    // One too long to show whole opens where its ticked row is.
+    if scroll.scrolls()
+        && let Some(row) = ticked_row(&layouts)
+    {
+        let top = shadow_pad + inset;
+        let spans = layouts.iter().map(|row| ((row.y - top) as f32, (row.y - top + row.height) as f32));
+        scroll.open_at((layouts[row].y - top) as f32, layouts[row].height as f32, spans);
+    }
     let capsule_h = view_h + inset * 2;
     let win_w = capsule_w + shadow_pad * 2;
     let win_h = capsule_h + shadow_pad * 2;
+    let points_at = if let MenuPlacementMode::Anchor { anchor, .. } = placement_mode { anchor } else { (0, 0) };
     let (cap_x, cap_y, anchor_x, dock_gap) = match placement_mode {
         MenuPlacementMode::Anchor { anchor, placement } => {
             let (cx, cy, _) = compute_menu_origin(
@@ -2456,13 +3054,27 @@ fn build_menu_runtime(
     let window_rect = ScreenRect::new(cap_x - shadow_pad, cap_y - shadow_pad, win_w, win_h);
     let capsule_x = shadow_pad as f32;
     let capsule_y = shadow_pad as f32;
+    let tail = balloon.then(|| {
+        let (edge, y) = if points_at.1 <= cap_y {
+            (mac_popover::Edge::Top, capsule_y - mac_popover::TAIL * scale)
+        } else {
+            (mac_popover::Edge::Bottom, capsule_y + capsule_h as f32 + mac_popover::TAIL * scale)
+        };
+        let tip = [(points_at.0 - window_rect.x) as f32, y];
+        mac_popover::Tail::to(tip, [capsule_x, capsule_x + capsule_w as f32], edge, scale)
+    });
     let dock_origin_x = ((anchor_x - window_rect.x) as f32).clamp(
         capsule_x + 28.0 * scale,
         capsule_x + capsule_w as f32 - 28.0 * scale,
     );
     let dock_lip_y = capsule_y + capsule_h as f32 + dock_gap as f32;
 
-    let palette = MenuPalette::for_dock_theme(theme);
+    let mut palette = MenuPalette::for_dock_theme(theme);
+    if mac {
+        mac_colors(&mut palette, theme);
+    }
+    let button_fill = if theme.accent == AccentColor::Multicolor { mac_popover::BUTTON_FILL } else { palette.accent };
+    let access = if mac { mac_menu::Access::of_system() } else { mac_menu::Access::default() };
     let frame_pixels = win_w as usize * win_h as usize;
     let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
@@ -2515,6 +3127,15 @@ fn build_menu_runtime(
         if prefer_host_backdrop {
             let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
             let (menu_tint, tone_curve) = palette.plain(theme, plain_menu_tint(theme));
+            // The nearest a blur and a tint come to the glass of macOS's.
+            let (menu_tint, blur) = if mac {
+                // Its middle's blur, on a menu thick enough to have all of it.
+                (mac_plain_tint(theme), mac_pyramid::deviation_of(
+                    mac_menu::BLUR_RADIUS * mac_menu::RADIUS_IN_TEXELS * 0.8,
+                ))
+            } else {
+                (menu_tint, menu_backdrop_blur(theme, false, scale))
+            };
             if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
                 HostBackdrop::new_menu(
                     hwnd,
@@ -2522,7 +3143,7 @@ fn build_menu_runtime(
                     &dxgi,
                     theme.mode,
                     menu_tint,
-                    menu_backdrop_blur(theme, false, scale),
+                    blur,
                     theme.glass.saturation_boost,
                     tone_curve,
                 )
@@ -2562,7 +3183,14 @@ fn build_menu_runtime(
             && gpu::warm_within(GLASS_READY_WITHIN)
             && let Ok(mut shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
         {
-            if capture_source.is_some_and(CaptureSource::rests_unused) {
+            // macOS reads this far round a menu's glass (`derived.backdropMarginWidth`), past what
+            // the window holds for its shadow: its lens and its blurs reach out there.
+            if mac {
+                let beyond = (mac_menu::BACKDROP_MARGIN - mac_menu::SHADOW_REACH) * scale;
+                shader.look_around(beyond.ceil() as i32);
+            }
+            // A macOS menu is all there at once, so what is behind it has to be too.
+            if mac || capture_source.is_some_and(CaptureSource::rests_unused) {
                 shader.wait_for_backdrop(FIRST_BACKDROP);
             }
             let waitable = shader.waitable_handle();
@@ -2634,9 +3262,17 @@ fn build_menu_runtime(
         liquid_droplet,
         dock_material,
         is_child_submenu,
+        mac,
+        balloon: tail,
+        line_in: points(lie.line_in).round(),
+        row_light: item_h as f32,
+        access,
+        parent_grey: false,
+        row_off: false,
+        front_before: None,
         columns,
         corner_radius,
-        inset: inset_f,
+        inset: side,
         pill_radius,
         scale,
         rows: layouts,
@@ -2647,6 +3283,8 @@ fn build_menu_runtime(
         check_mask,
         arrow_masks: turned_up_and_down(&submenu_mask),
         submenu_mask,
+        choice_mask,
+        button_fill,
         hovered_row: None,
         pressed_row: None,
         saw_lbutton_down: false,
@@ -2665,7 +3303,8 @@ fn build_menu_runtime(
         dock_lip_y,
         morph,
         morph_elapsed: 0.0,
-        morph_settled: false,
+        // Still, a balloon does not grow.
+        morph_settled: balloon && access.reduce_motion,
         closing: false,
         lost_front: false,
         close_elapsed: 0.0,
@@ -2832,6 +3471,8 @@ fn show_glass_menu_impl(
     let _host_backdrop = backdrop.host_backdrop;
     let hands_back_foreground = backdrop.hands_back_foreground;
 
+    // One still fading makes room at once.
+    let_go(true);
     let t_open_start = Instant::now();
     let rest = if glided {
         PointerRest::default()
@@ -2854,6 +3495,7 @@ fn show_glass_menu_impl(
         backdrop.liquid_droplet,
         backdrop.dock_material,
         false,
+        None,
         frame_period_us,
         Arc::clone(&done_flag),
     ) else {
@@ -2883,6 +3525,7 @@ fn show_glass_menu_impl(
 
     // SAFETY: Shows topmost popup, grabs foreground + focus + mouse capture for instant outside-click dismiss.
     unsafe {
+        (*rt_ptr).front_before = Some(GetForegroundWindow());
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
@@ -2901,6 +3544,7 @@ fn show_glass_menu_impl(
     // High-resolution waitable timer used for non-waitable fallbacks AND hover-open / grace-close
     // submenu timers (0.00% CPU while idle, sub-millisecond accuracy when armed).
     let hr_timer = HighResTimer::new();
+    let _open = OpenMenu::new(hwnd);
     let mut last_present_at = Instant::now();
     let mut next_frame_at = if dcomp_waitable.is_some() {
         let now = Instant::now();
@@ -3222,13 +3866,136 @@ fn show_glass_menu_impl(
         if hands_back_foreground {
             park_foreground_for_next_popup();
         }
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        reclaimed.destroy_child_submenu_now();
         reclaimed.log_telemetry();
-        drop(reclaimed);
-        let _ = DestroyWindow(hwnd);
+        // A macOS menu is left to go beside what was chosen, unless another of the bar takes its place.
+        let chosen = reclaimed.selected_id.filter(|id| reclaimed.shows_lit(*id));
+        let goes = reclaimed.mac
+            && !matches!(outcome, GlassMenuOutcome::ScrubTo(_) | GlassMenuOutcome::NavigateHorizontal(_))
+            && reclaimed.send_off(chosen);
+        if goes {
+            linger(reclaimed, chosen.is_some());
+        } else {
+            tear_down(reclaimed);
+        }
         outcome
     }
+}
+
+/// Takes a menu and its submenus off the screen.
+fn tear_down(mut menu: Box<GlassMenuRuntime>) {
+    let hwnd = menu.hwnd;
+    // SAFETY: The menu's own window, on its own thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    menu.destroy_child_submenu_now();
+    drop(menu);
+    // SAFETY: Its DirectComposition and DIB resources are gone before it.
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+/// How long the chosen row blinks before the menus fade.
+pub(crate) const BLINK: Duration =
+    Duration::from_millis(((mac_menu::BLINK_OFF + mac_menu::BLINK_ON) * 1000.0 + 0.5) as u64);
+
+thread_local! {
+    /// Menus that are done with but still on the screen as they go, and until when.
+    static LINGERING: RefCell<Vec<(Instant, Box<GlassMenuRuntime>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Leaves a menu on the screen while the compositor has it go: the keys are back where they were,
+/// clicks go through it, and a timer of this thread takes it off. After a row was chosen (`blinks`)
+/// it still takes them for as long as the Mac's does: the second click of a double one would land on
+/// what is under it.
+fn linger(mut menu: Box<GlassMenuRuntime>, blinks: bool) {
+    let front = unsafe { GetForegroundWindow() };
+    let mut windows = Vec::new();
+    let mut at = Some(&mut *menu);
+    while let Some(one) = at {
+        windows.push(one.hwnd);
+        if let MenuPresenter::Shader { shader, .. } = &mut one.presenter {
+            shader.rest();
+        }
+        at = one.active_submenu.as_deref_mut();
+    }
+    let style = if blinks { WS_EX_NOACTIVATE } else { LETS_CLICKS_THROUGH };
+    for &hwnd in &windows {
+        add_style(hwnd, style);
+    }
+    if windows.contains(&front)
+        && let Some(before) = menu.front_before
+    {
+        // SAFETY: A window that was in front a moment ago; one that is gone is only refused.
+        let _ = unsafe { SetForegroundWindow(before) };
+    }
+    let blink = if blinks { BLINK } else { Duration::ZERO };
+    let goes = blink + Duration::from_secs_f32(menu.goes_for());
+    LINGERING.with_borrow_mut(|menus| menus.push((Instant::now() + goes, menu)));
+    // SAFETY: Timers of this thread's own, that their procedures end.
+    unsafe {
+        if blinks {
+            SetTimer(None, 0, (BLINK + mac_menu::ACTION_DELAY).as_millis() as u32, Some(takes_no_more_clicks));
+        }
+        SetTimer(None, 0, goes.as_millis() as u32 + 16, Some(lingering_over));
+    }
+}
+
+/// What has a window let the clicks through to what is under it.
+const LETS_CLICKS_THROUGH: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0);
+
+/// Gives a menu's window more of a style.
+fn add_style(hwnd: HWND, more: WINDOW_EX_STYLE) {
+    // SAFETY: A menu's own window, on its own thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | more.0 as isize);
+        if more.0 & WS_EX_LAYERED.0 != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+}
+
+/// Takes off the menus that are still going, for a picture of the screen that is about to be taken
+/// and shown over it: they would stand still in it, or come back from under it.
+pub(crate) fn cut_short() {
+    if LINGERING.with_borrow(Vec::is_empty) {
+        return;
+    }
+    let_go(true);
+    // SAFETY: Waits for the frame without them.
+    let _ = unsafe { DwmFlush() };
+}
+
+/// Takes off the menus whose fade is over, or `all` of them.
+fn let_go(all: bool) {
+    let now = Instant::now();
+    // Taken out before any goes: a window's end may bring this thread here again.
+    let over = LINGERING.with_borrow_mut(|menus| {
+        let (over, still): (Vec<_>, Vec<_>) = menus.drain(..).partition(|(until, _)| all || *until <= now);
+        *menus = still;
+        over
+    });
+    for (_, menu) in over {
+        tear_down(menu);
+    }
+}
+
+unsafe extern "system" fn lingering_over(_: HWND, _: u32, timer: usize, _: u32) {
+    // SAFETY: This thread's timer, which has done its work.
+    let _ = unsafe { KillTimer(None, timer) };
+    let_go(false);
+}
+
+unsafe extern "system" fn takes_no_more_clicks(_: HWND, _: u32, timer: usize, _: u32) {
+    // SAFETY: This thread's timer, which has done its work.
+    let _ = unsafe { KillTimer(None, timer) };
+    LINGERING.with_borrow(|menus| {
+        for (_, menu) in menus {
+            let mut at = Some(&**menu);
+            while let Some(one) = at {
+                add_style(one.hwnd, LETS_CLICKS_THROUGH);
+                at = one.active_submenu.as_deref();
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn glass_menu_wnd_proc(
@@ -3642,6 +4409,38 @@ pub(super) fn compute_close_morph_frame(inp: CloseMorphInput) -> LiquidMorphFram
     }
 }
 
+/// What a Mac menu's window has round it, into the overlay of one drawn without its own shader:
+/// the window server's shadow and rim (`mac_menu.rs`). The middle stays clear.
+fn draw_mac_window_chrome(dst: &mut [u32], (w, h): (usize, usize), body: GlassShape, scale: f32, dark: bool) {
+    dst.fill(0);
+    let [.., white, wide] = mac_menu::edge_of(dark, scale);
+    let edge = |px: f32, py: f32| {
+        sdf_continuous_rect_with_grad(Vec2::new(px, py), body.half_size, body.corner_radius)
+    };
+    for y in 0..h {
+        let py = y as f32 + 0.5 - body.center.y;
+        for (x, out) in dst[y * w..(y + 1) * w].iter_mut().enumerate() {
+            let px = x as f32 + 0.5 - body.center.x;
+            let (d, normal) = edge(px, py);
+            let way = [normal.x, normal.y];
+            let cover = mac_menu::share_of(-d, way);
+            let mut pixel = 0;
+            if cover < 1.0 {
+                let low = edge(px, py - mac_menu::SHADOW_OFFSET * scale).0 / scale;
+                let black = mac_menu::window_shade(d, way, low, dark, scale);
+                pixel = pack_premul_argb(ColorRgb::new(0.0, 0.0, 0.0), black);
+            }
+            if cover > 0.0 {
+                let rim = white * (cover - mac_menu::share_of(-wide - d, way));
+                if rim > 0.0 {
+                    pixel = blend_premul_over(pixel, pack_premul_argb(ColorRgb::WHITE, rim));
+                }
+            }
+            *out = pixel;
+        }
+    }
+}
+
 /// Draws macOS-grade outer elevation shadow and crisp glass rim into the `HostBackdrop`
 /// overlay ONCE per popup open (pure interior stays alpha=0 so live DWM glass shines through).
 fn draw_live_menu_chrome(
@@ -3828,6 +4627,11 @@ fn edge_interactive_row<'a>(
         .enumerate()
         .filter_map(|(i, e)| e.is_interactive().then_some(i));
     if first { iter.next() } else { iter.last() }
+}
+
+/// The first row that is ticked.
+fn ticked_row(rows: &[MenuRowLayout]) -> Option<usize> {
+    rows.iter().position(|row| matches!(row.entry, GlassMenuEntry::Item { checked: true, .. }))
 }
 
 /// Type-ahead navigation: finds the next interactive entry after `current` (wrapping) whose
@@ -4050,7 +4854,13 @@ fn turned_up_and_down(mark: &RenderedLabel) -> [RenderedLabel; 2] {
 
 fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
     let stroke = (size * 0.18).clamp(0.75, 1.45);
-    let side = ((size + stroke + 2.0) * 2.0).ceil().max(12.0) as usize;
+    rasterize_chevron_mask([-size * 0.28, size * 0.34, size * 0.62], stroke)
+}
+
+/// A chevron pointing right, in the middle of a square mask: from `back` to `tip` across, `half`
+/// above and below, its line `stroke` to each side.
+fn rasterize_chevron_mask([back, tip, half]: [f32; 3], stroke: f32) -> RenderedLabel {
+    let side = ((tip.max(half / 0.62) + stroke + 2.0) * 2.0).ceil().max(12.0) as usize;
     let cx = side as f32 * 0.5;
     let cy = side as f32 * 0.5;
     let mut alpha = vec![0u8; side * side];
@@ -4059,9 +4869,8 @@ fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
         let ly = py as f32 + 0.5 - cy;
         for px in 0..side {
             let lx = px as f32 + 0.5 - cx;
-            let top =
-                dist_to_segment(lx, ly, -size * 0.28, -size * 0.62, size * 0.34, 0.0) - stroke;
-            let bot = dist_to_segment(lx, ly, size * 0.34, 0.0, -size * 0.28, size * 0.62) - stroke;
+            let top = dist_to_segment(lx, ly, back, -half, tip, 0.0) - stroke;
+            let bot = dist_to_segment(lx, ly, tip, 0.0, back, half) - stroke;
             let d = top.min(bot);
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 1e-3 {
@@ -4073,6 +4882,38 @@ fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
         width: side,
         height: side,
         alpha,
+    }
+}
+
+/// The two marks of a row of which one is chosen, one pointing up over one pointing down, in the
+/// middle of a square mask.
+fn rasterize_choice_mask(scale: f32) -> RenderedLabel {
+    let [wide, high, apart] = mac_popover::MARKS.map(|points| points * scale);
+    let stroke = mac_popover::MARKS_STROKE * scale * 0.5;
+    let side = ((wide.max(high * 2.0 + apart) + 2.0).ceil() as usize).next_multiple_of(2);
+    let middle = side as f32 * 0.5;
+    let (out, near, far) = (wide * 0.5 - stroke, apart * 0.5 + stroke, apart * 0.5 + high - stroke);
+    let mut alpha = vec![0u8; side * side];
+    for (n, alpha) in alpha.iter_mut().enumerate() {
+        // One is the other turned over, and each the same on both sides.
+        let x = ((n % side) as f32 + 0.5 - middle).abs();
+        let y = ((n / side) as f32 + 0.5 - middle).abs();
+        let away = dist_to_segment(x, y, 0.0, far, out, near) - stroke;
+        *alpha = ((0.5 - away).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    RenderedLabel { width: side, height: side, alpha }
+}
+
+/// `picture` with its corner at `at`, in its own colours.
+fn blit_picture(dst: &mut [u32], (w, h): (usize, usize), picture: &shell_ui::MenuPicture, at: (usize, usize), opacity: f32) {
+    let op = (opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+    let wide = picture.side.min(w.saturating_sub(at.0));
+    for (row, line) in picture.argb.chunks_exact(picture.side.max(1)).enumerate().take_while(|(row, _)| at.1 + row < h) {
+        let from = (at.1 + row) * w + at.0;
+        for (under, &argb) in dst[from..from + wide].iter_mut().zip(line) {
+            let part = |shift: u32| ((((argb >> shift) & 255) * op) >> 8) << shift;
+            *under = blend_premul_over(*under, part(24) | part(16) | part(8) | part(0));
+        }
     }
 }
 
@@ -4182,6 +5023,35 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_window_that_leaves_sends_the_open_menus_away() {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW};
+        // SAFETY: A window for messages alone, never on the screen, in the place of a menu.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0,
+                Some(HWND_MESSAGE), None, None, None,
+            )
+        }
+        .expect("a window for messages");
+        let told = || {
+            let mut msg = MSG::default();
+            let kind = WM_APP_DISMISS_POPUP;
+            // SAFETY: Takes this thread's own messages.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE) }.as_bool()
+        };
+        dismiss_open_menus();
+        assert!(!told(), "no menu is open");
+        let open = OpenMenu::new(hwnd);
+        dismiss_open_menus();
+        assert!(told());
+        drop(open);
+        dismiss_open_menus();
+        assert!(!told(), "it is gone");
+        // SAFETY: Made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]
@@ -4330,6 +5200,91 @@ mod tests {
         GlassMenuEntry::Submenu { label: label.into(), icon: GlassMenuIcon::None, items }
     }
 
+    /// A menu, or a submenu, with no glass and never shown, lit at its first row.
+    fn unseen(entries: &[GlassMenuEntry], is_submenu: bool) -> Box<GlassMenuRuntime> {
+        let place = MenuPlacementMode::Anchor { anchor: (20, 28), placement: AnchorPlacement::BelowLeft };
+        let (screen, theme) = (ScreenRect::new(0, 0, 900, 600), DockTheme::from_mode(shell_core::DockThemeMode::Dark));
+        let of_mac = is_submenu.then_some(true);
+        let mut menu = build_menu_runtime(place, screen, &theme, 1.0, entries, None, None, false, false, is_submenu, of_mac, 8_333, Arc::default())
+            .expect("a menu")
+            .0;
+        menu.hovered_row = Some(0);
+        menu
+    }
+
+    /// A menu with a submenu open, the row chosen in it lit.
+    fn with_submenu_open() -> Box<GlassMenuRuntime> {
+        let line = row(7, "Settings".into());
+        let mut menu = unseen(&[submenu("More", vec![line.clone()])], false);
+        menu.active_submenu = Some(unseen(&[line], true));
+        menu.submenu_owner_row = Some(0);
+        menu
+    }
+
+    /// The command of a row waited for its blink, and in a submenu that stood there whole until a timer
+    /// took it off, over the window just opened.
+    #[test]
+    fn what_was_chosen_in_a_submenu_runs_before_any_other_frame_of_the_menus() {
+        for chosen in [Some(7), None] {
+            let mut menu = with_submenu_open();
+            menu.selected_id = chosen;
+            menu.begin_close();
+            assert!(menu.done.load(Ordering::Acquire), "its loop goes on, and holds the command");
+            let child = menu.active_submenu.as_ref().expect("still there, to go with it");
+            assert!(child.closing && !child.animating && !menu.animating, "a frame of theirs is waited for");
+            assert!(!menu.send_off(chosen), "with no compositor it cannot be left to go");
+            tear_down(menu);
+        }
+    }
+
+    #[test]
+    fn a_blink_is_the_menu_with_no_light_on_the_row() {
+        let drawn = |light: f32, row_off: bool| {
+            let mut menu = unseen(&[row(7, "Settings".into())], false);
+            menu.hover_alpha = Spring1D::new(light);
+            menu.hover_y = Spring1D::new(menu.row_spans()[0].0 + menu.rows_top + 6.0);
+            (menu.morph_settled, menu.overlay_dirty, menu.row_off) = (true, true, row_off);
+            menu.render_and_present(false);
+            let MenuPresenter::Layered(dib) = &mut menu.presenter else { panic!("drawn with no glass") };
+            let pixels = dib.pixels_mut().to_vec();
+            tear_down(menu);
+            pixels
+        };
+        let lit = drawn(1.0, false);
+        assert!(drawn(1.0, true) == drawn(0.0, false), "some of the light stays");
+        assert!(lit != drawn(1.0, true), "the light is not seen at all");
+    }
+
+    #[test]
+    fn a_menu_whose_row_blinks_still_takes_the_clicks_and_then_lets_them_through() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let menu = with_submenu_open();
+        let windows = [menu.hwnd, menu.active_submenu.as_ref().expect("open").hwnd];
+        let through = || {
+            // SAFETY: Windows of this test's.
+            windows.map(|hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TRANSPARENT.0 as isize != 0)
+        };
+        linger(menu, true);
+        assert_eq!(through(), [false; 2], "a double click lands on what is under it");
+        let until = Instant::now() + BLINK + mac_menu::ACTION_DELAY + Duration::from_millis(60);
+        while Instant::now() < until {
+            let mut msg = MSG::default();
+            // SAFETY: This thread's own timers.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(through(), [true; 2]);
+        // A picture of the screen is about to be shown over it.
+        cut_short();
+        assert!(LINGERING.with_borrow(Vec::is_empty));
+        assert!(windows.iter().all(|&hwnd| !unsafe { IsWindow(Some(hwnd)) }.as_bool()), "and they are off");
+    }
+
     /// A menu taller than its display and submenus three deep, by the pointer, the wheel and the
     /// keys, on windows of its own. Its submenus are shown: run it on a desktop no one sees.
     /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows tall_menu_snapshot -- --ignored`
@@ -4352,7 +5307,7 @@ mod tests {
             let open = || {
                 let place = MenuPlacementMode::Anchor { anchor: (20, 28), placement: AnchorPlacement::BelowLeft };
                 let done = Arc::new(AtomicBool::new(false));
-                build_menu_runtime(place, screen, &theme, 1.0, &entries, None, None, false, false, false, 8_333, done)
+                build_menu_runtime(place, screen, &theme, 1.0, &entries, None, None, false, false, false, None, 8_333, done)
                     .expect("a menu")
                     .0
             };
@@ -4548,6 +5503,81 @@ mod tests {
         timing.record(9, first_latched + period * 7, 2);
         assert!((timing.first8_fps() - 100.0).abs() < 1e-9);
         assert!((timing.fps(9, 2) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_mac_menus_columns_are_where_a_macs_are() {
+        let plain = mac_menu_columns(5.0, 1.0, false, None);
+        // Letters start a pixel into their mask, and a shortcut's end three pixels before it does.
+        assert_eq!(plain.text_x_offset + 1.0, 16.0);
+        assert_eq!(plain.shortcut_right_pad_dips + 5.0 + 3.0, mac_menu::SHORTCUT_END);
+        assert_eq!(plain.chevron_cx_from_right, 23.0);
+        assert_eq!((plain.check_cx_offset, plain.icon_cx_offset), (None, None));
+        let full = mac_menu_columns(10.0, 2.0, true, Some(IconColumn::FULL));
+        assert_eq!(full.text_x_offset + 1.0, (16.0 + 13.0 + 22.0) * 2.0);
+        assert_eq!(full.check_cx_offset, Some(42.0));
+        assert!(full.check_cx_offset < full.icon_cx_offset && full.icon_cx_offset < Some(full.text_x_offset));
+        assert_eq!(full.chevron_cx_from_right, 46.0);
+        assert_eq!(full.bare_x_offset + 1.0, (16.0 + 13.0) * 2.0);
+        // Measured in Safari 27.2's: a link's symbol is 12 points wide and its row's words start 20
+        // after the others'; beside the one of Translate, which is 17, they do 25 after.
+        for (ink, after) in [(10.0, 18.0), (12.0, 20.0), (17.0, 25.0)] {
+            let some = mac_menu_columns(5.0, 1.0, false, Some(IconColumn::of(ink)));
+            assert_eq!((some.text_x_offset - some.bare_x_offset, some.icon_cx_offset), (after, Some(16.0 + ink * 0.5)));
+        }
+    }
+
+    #[test]
+    fn each_section_of_a_menu_leaves_room_for_icons_or_does_not() {
+        use GlassMenuEntry::Separator;
+        let row = |icon: GlassMenuIcon| GlassMenuEntry::Item {
+            id: 1,
+            label: "Row".into(),
+            icon,
+            shortcut_text: None,
+            checked: false,
+            destructive: false,
+            enabled: true,
+        };
+        let (with, none) = (|| row(GlassMenuIcon::Copy), || row(GlassMenuIcon::None));
+        // The page's menu in Safari: only Print Page has one, alone between its lines.
+        assert_eq!(room_for_icons(&[none(), none(), Separator, with()]), [false, false, false, true]);
+        // More with than without, and the one without lines up with them; as many, and it does not.
+        assert_eq!(room_for_icons(&[with(), with(), none(), Separator, with(), none()]), [true, true, true, false, true, false]);
+        assert_eq!(room_for_icons(&[GlassMenuEntry::section("Head"), with(), with()]), [false, true, true]);
+        assert!(room_for_icons(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_icon_is_as_wide_as_what_is_drawn_of_it() {
+        let mask = |alpha: Vec<u8>| RenderedLabel { width: 5, height: 2, alpha };
+        assert_eq!(ink_width(&mask(vec![0, 200, 0, 0, 0, 0, 0, 0, 90, 10])), 3);
+        assert_eq!(ink_width(&mask(vec![0, 0, 200, 0, 0, 0, 0, 0, 0, 0])), 1);
+        assert_eq!(ink_width(&mask(vec![0; 10])), 0);
+    }
+
+    #[test]
+    fn a_mac_menu_is_as_wide_as_a_macs() {
+        // 22 after the longest title, then the longest shortcut or a submenu's arrow.
+        assert_eq!(mac_trailing(1.0, 0, false), 0);
+        assert_eq!(mac_trailing(1.0, 0, true), 31);
+        assert_eq!(mac_trailing(1.0, 5, true), 31);
+        assert_eq!(mac_trailing(2.0, 40, true), 44 + 40);
+        assert_eq!(mac_trailing(2.0, 40, false), 44 + 40);
+    }
+
+    #[test]
+    fn a_mac_menus_arrow_is_the_size_of_a_macs() {
+        let scale = 4.0;
+        let [width, height] = mac_menu::CHEVRON_SIZE;
+        let radius = mac_menu::CHEVRON_STROKE * 0.5;
+        let (half_w, half_h) = (width * 0.5 - radius, height * 0.5 - radius);
+        let mark = rasterize_chevron_mask([-half_w * scale, half_w * scale, half_h * scale], radius * scale);
+        let lit = |x: usize, y: usize| mark.alpha[y * mark.width + x] > 127;
+        let across: Vec<usize> = (0..mark.width).filter(|&x| (0..mark.height).any(|y| lit(x, y))).collect();
+        let down: Vec<usize> = (0..mark.height).filter(|&y| (0..mark.width).any(|x| lit(x, y))).collect();
+        assert!((across.len() as f32 - width * scale).abs() <= 1.0, "{}", across.len());
+        assert!((down.len() as f32 - height * scale).abs() <= 1.0, "{}", down.len());
     }
 
     #[test]

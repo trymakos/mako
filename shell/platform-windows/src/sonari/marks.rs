@@ -282,7 +282,20 @@ pub(super) fn laid(corners: &[(f32, f32)], rect: RectF, round: f32) -> Vec<(f32,
 /// half full, as Safari's Privacy Report button.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn shield(canvas: &mut Canvas<'_>, cx: f32, cy: f32, w: f32, h: f32, thick: f32, argb: u32) {
-    let rect = RectF::new(cx - w * 0.5, cy - h * 0.5, w, h);
+    shield_in(canvas, RectF::new(cx - w * 0.5, cy - h * 0.5, w, h), thick, |_, _| argb);
+}
+
+/// The Start Page's shield: green at its foot on the left, and paler and bluer up to the right.
+pub(super) fn bright_shield(canvas: &mut Canvas<'_>, rect: RectF, thick: f32) {
+    shield_in(canvas, rect, thick, |u, v| {
+        let level = |at: f32, along: f32, down: f32| (at + along * u + down * v).clamp(0.0, 255.0).round() as u32;
+        0xFF00_0000 | (level(134.5, 44.6, -122.5) << 16) | (level(203.7, -10.7, 28.9) << 8) | level(174.9, 77.4, -211.3)
+    });
+}
+
+/// The shield in `rect`, of the colour `paint` has for each part of it, `0..=1` along and down.
+fn shield_in(canvas: &mut Canvas<'_>, rect: RectF, thick: f32, paint: impl Fn(f32, f32) -> u32) {
+    let (cx, w) = (rect.center_x(), rect.width);
     let round = w * 0.051;
     let corners = laid(&SHIELD, rect, round);
     for y in (rect.y - 1.0).floor() as i32..(rect.bottom() + 1.0).ceil() as i32 {
@@ -294,6 +307,7 @@ pub(super) fn shield(canvas: &mut Canvas<'_>, cx: f32, cy: f32, w: f32, h: f32, 
             let left = (cx - px + thick * 0.5 + 0.5).clamp(0.0, 1.0);
             let cover = line.max(inside * left);
             if cover > 0.002 {
+                let argb = paint((px - rect.x) / rect.width, (py - rect.y) / rect.height);
                 canvas.blend_pixel(x, y, straight_to_premul(with_alpha(argb, cover)));
             }
         }

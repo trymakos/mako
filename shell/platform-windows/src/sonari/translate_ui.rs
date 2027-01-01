@@ -19,6 +19,8 @@ use super::tells::News;
 use super::translate_card::{Card, Geom};
 use super::translate_packs::PackState;
 use super::web::Told;
+use super::words_card;
+use super::words_card_ui::Sought;
 use super::{Command, Damage, SonariApp, shortcuts};
 use crate::app_window::MakoAppWindow;
 use crate::windows_display_language;
@@ -70,6 +72,10 @@ pub(super) enum TranslateAct {
     NeverSite(bool),
     /// The languages on this computer.
     Languages,
+    /// The words of the card are in this language.
+    WordsFrom(&'static str),
+    /// They are to be read in this one.
+    WordsInto(&'static str),
 }
 
 /// What the Smart Search field shows of it.
@@ -124,6 +130,18 @@ pub(super) struct Translation {
     /// The card, while it is open, and where it was drawn.
     pub card: Option<Card>,
     pub card_geom: Option<Geom>,
+    /// That of words chosen in a page, and where it was drawn.
+    pub words: Option<words_card::Card>,
+    pub words_geom: Option<words_card::Geom>,
+    /// The words it is about to open for, and where in the window they were clicked.
+    pub sought: Option<Sought>,
+    /// The words a menu offers to translate, and where what they may be in comes.
+    pub hinted: Option<(String, std::sync::mpsc::Receiver<shell_core::sonari::translate::Hints>)>,
+    pub clicked: (f32, f32),
+    /// How many times words were asked for.
+    pub asks: u64,
+    /// What words in a language were read in last, where the person said so.
+    pub chosen: HashMap<&'static str, &'static str>,
 }
 
 /// What a tab takes along to another window.
@@ -251,6 +269,10 @@ impl SonariApp {
     pub(super) fn translation_page_began(&mut self, id: u64) {
         if self.translation.met.remove(&id).is_some() {
             self.translation_changed();
+        }
+        // The words of the card went with it.
+        if self.translation.words.as_ref().is_some_and(|card| card.tab == id) {
+            self.close_words();
         }
     }
 
@@ -410,6 +432,7 @@ impl SonariApp {
         match act {
             TranslateAct::Languages => return self.open_settings_at(window, Some(Place::Translation)),
             TranslateAct::Card => return self.toggle_translate_card(window),
+            TranslateAct::WordsFrom(_) | TranslateAct::WordsInto(_) => return self.words_act(act),
             _ => {}
         }
         let Some(id) = self.page_in_front() else {
@@ -442,7 +465,7 @@ impl SonariApp {
                     self.left_alone(window, id, on);
                 }
             }
-            TranslateAct::Languages | TranslateAct::Card => {}
+            TranslateAct::Languages | TranslateAct::Card | TranslateAct::WordsFrom(_) | TranslateAct::WordsInto(_) => {}
         }
     }
 
@@ -474,6 +497,7 @@ impl SonariApp {
         if self.welcome.open() {
             self.list_dirty = true;
         }
+        self.words_follow_packs();
         let waiting: Vec<u64> = self.translation.met.iter().filter(|(_, met)| met.stage == Stage::Fetching).map(|(id, _)| *id).collect();
         for id in waiting {
             let route = self.page_route(id).unwrap_or_default();

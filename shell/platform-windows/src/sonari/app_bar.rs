@@ -10,6 +10,7 @@ use mako_ui::tokens::{ThemeTokens as Palette, Typography};
 use shell_core::sonari::extension_bar::fitting;
 use shell_core::sonari::settings::TabLayout;
 
+use super::bar_place::Cell;
 use super::glass::{self, EDGE, ITEM, Weight, ink};
 use super::layout::{Hit, Layout, LayoutInput, snap};
 use super::scene::{Scene, View};
@@ -49,9 +50,10 @@ impl Layout {
             active: 0,
             favorites: None,
             sidebar: false,
-            home: false,
-            favorites_button: false,
-            privacy_button: false,
+            sidebar_width: 240.0,
+            bar: super::layout::plain_bar(),
+            trackers: 0.0,
+            glide: None,
             slide: None,
             drops: &[],
             ..input
@@ -66,6 +68,7 @@ impl Layout {
             *rect = RectF::default();
         }
         (l.downloads, l.extensions, l.extensions_more, l.lead) = (None, Vec::new(), None, RectF::default());
+        (l.capsules, l.placed) = Default::default();
         l.start = Default::default();
         let mut bar = AppBar { hidden, more: RectF::default(), title: RectF::default() };
         if l.has_chrome() {
@@ -86,7 +89,7 @@ impl Layout {
         l
     }
 
-    fn place_buttons(&mut self, bar: &mut AppBar, downloads: bool, extensions: usize) {
+    fn place_buttons(&mut self, bar: &mut AppBar, downloads: bool, extensions: &[&'static str]) {
         let s = self.scale;
         let theirs = win_buttons::are_windows(&self.lights);
         let (start, end) = if theirs { (EDGE * s, self.lights.group_rect.x - EDGE * s) } else { (self.lights.group_rect.right() + 14.0 * s, self.width - EDGE * s) };
@@ -109,11 +112,12 @@ impl Layout {
         // The title keeps the least it is worth.
         let taken = 2 + usize::from(downloads);
         let room = end - side * taken as f32 - self.nav_group.right() - (EDGE * 2.0 + TITLE_LEAST) * s;
-        let shown = fitting(extensions, side, room, side);
-        self.extensions_more = (shown < extensions).then(&mut before);
-        self.extensions = (0..shown).map(|_| before()).collect();
+        let shown = fitting(extensions.len(), side, room, side);
+        self.extensions_more = (shown < extensions.len()).then(&mut before);
+        self.extensions = extensions[..shown].iter().rev().map(|id| Cell { hit: Hit::Extension(id), rect: before() }).collect();
         self.extensions.reverse();
         self.actions_group = snap(RectF::new(next, top, end - next, side));
+        self.capsules = vec![self.actions_group];
         // In the middle of the window, as far as both ends leave it there.
         let gap = EDGE * s;
         let room = (self.width * 0.5 - self.nav_group.right() - gap).min(self.actions_group.x - gap - self.width * 0.5);
@@ -131,8 +135,8 @@ impl Layout {
     pub(super) fn app_hit(&self, bar: &AppBar, x: f32, y: f32) -> Option<Hit> {
         let on = |rect: RectF| rect.width > 0.0 && rect.contains(x, y);
         let some = |rect: Option<RectF>| rect.is_some_and(on);
-        if let Some(n) = self.extensions.iter().position(|&r| on(r)) {
-            return Some(Hit::Extension(n));
+        if let Some(cell) = self.extensions.iter().find(|cell| on(cell.rect)) {
+            return Some(cell.hit);
         }
         [
             (on(self.back), Hit::Back),
@@ -174,8 +178,8 @@ impl Scene {
         }
         let (back, forward) = view.history;
         let buttons = [
-            (Some(layout.back), Icon::Back, Hit::Back, ink(Weight::Soft, back), back),
-            (Some(layout.forward), Icon::Forward, Hit::Forward, ink(Weight::Soft, forward), forward),
+            (Some(layout.back), Icon::Back, Hit::Back, ink(Weight::Strong, back), back),
+            (Some(layout.forward), Icon::Forward, Hit::Forward, ink(Weight::Strong, forward), forward),
             (layout.downloads, Icon::Downloads, Hit::Downloads, ink(Weight::Full, true), true),
             (Some(layout.share), Icon::Share, Hit::Share, ink(Weight::Full, true), true),
         ];
@@ -189,7 +193,7 @@ impl Scene {
             }
             self.marks.draw(canvas, icon, rect.x, rect.y, color, small);
         }
-        self.draw_extensions(canvas, layout, view, palette, layout.actions_group, CELL / ITEM);
+        self.draw_extensions(canvas, layout, view, palette, CELL / ITEM);
         if let Some((rect, (true, done, got))) = layout.downloads.zip(view.downloads) {
             // Round the symbol's own circle, as in the toolbar.
             let (from, to) = done.map_or_else(
@@ -200,7 +204,8 @@ impl Scene {
                 |done| (0.0, done.clamp(0.02, 1.0)),
             );
             let (cx, cy, radius) = DOWNLOADS_RING;
-            super::marks::ring(canvas, rect.x + cx * small, rect.y + cy * small, radius * small, 1.9 * small, from, to, palette.blue);
+            let middle = super::toolbar_marks::centring(small);
+            super::marks::ring(canvas, rect.x + (cx + middle) * small, rect.y + (cy + middle) * small, radius * small, 1.9 * small, from, to, palette.blue);
         }
         let motion = view.buttons.motion(Hit::AppMenu);
         glass::well(canvas, bar.more, motion.hover, motion.press, palette.dark, small);
@@ -236,13 +241,14 @@ mod tests {
             active: 1,
             favorites: None,
             sidebar: true,
+            sidebar_width: 240.0,
             full_screen: false,
             close_right: false,
             downloads: true,
-            extensions: 2,
-            home: true,
-            favorites_button: true,
-            privacy_button: true,
+            extensions: super::super::layout::some_extensions(2),
+            bar: super::super::layout::plain_bar(),
+            trackers: 0.0,
+            glide: None,
             buttons,
             slide: None,
             drops: &[],
@@ -266,7 +272,7 @@ mod tests {
                         (l.share, Hit::Share),
                         (bar.more, Hit::AppMenu),
                     ];
-                    all.extend(l.extensions.iter().enumerate().map(|(n, &r)| (r, Hit::Extension(n))));
+                    all.extend(l.extensions.iter().map(|cell| (cell.rect, cell.hit)));
                     all.extend(l.extensions_more.map(|r| (r, Hit::MoreExtensions)));
                     for (n, (rect, hit)) in all.iter().enumerate() {
                         assert_eq!(l.hit_test(rect.center_x(), rect.center_y(), &[]), Some(*hit));

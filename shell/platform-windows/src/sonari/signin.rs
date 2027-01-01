@@ -140,7 +140,7 @@ pub(super) fn chooser_geometry(
     links: (Option<&str>, Option<&str>),
     measure: &mut dyn FnMut(&str, f32) -> f32,
 ) -> ChooserGeom {
-    let (_, inset, _) = menu_look::radii(s);
+    let (_, inset, _) = menu_look::popover_radii(s);
     let width = (WIDTH * s).min(page.width - 24.0 * s).round();
     let x = (page.right() - width - 12.0 * s).round();
     let top = (page.y + 12.0 * s).round();
@@ -262,15 +262,6 @@ impl Identity {
         }
     }
 
-    pub(super) fn moving(&self) -> bool {
-        self.pill.moving()
-    }
-
-    pub(super) fn step(&mut self, dt: f32) {
-        self.pill.step(dt);
-        self.dirty = true;
-    }
-
     fn spawn(&self, work: impl FnOnce() -> Event + Send + 'static) {
         let (tx, wake) = (self.tx.clone(), self.wake);
         let _ = std::thread::Builder::new().name("sonari-signin".into()).spawn(move || {
@@ -291,6 +282,8 @@ impl Identity {
 
 /// An answer over HTTP(S), as far as the protocol needs it.
 struct Reply {
+    /// Where it came from, after the redirects that were followed.
+    url: String,
     status: u32,
     body: Vec<u8>,
     allow_origin: Option<String>,
@@ -378,8 +371,27 @@ fn fetch_following(url: &str, agent: &str, method: &str, headers: &[(&str, Strin
                 return None;
             }
         }
-        Some(Reply { status, body, allow_origin })
+        // The answer's own address: another one after a redirect.
+        let mut at = vec![0u16; 4096];
+        let mut bytes = (at.len() * 2) as u32;
+        let from = WinHttpQueryOption(request.0, WINHTTP_OPTION_URL, Some(at.as_mut_ptr().cast()), &mut bytes)
+            .ok()
+            .map(|()| String::from_utf16_lossy(&at[..bytes as usize / 2]).trim_end_matches('\0').to_string());
+        Some(Reply { url: from.unwrap_or_else(|| url.to_string()), status, body, allow_origin })
     }
+}
+
+/// What is at `url`, asked for as a browser does that knows nobody: no cookies are sent or kept.
+pub(super) fn get(url: &str, agent: &str, most: usize) -> Option<Vec<u8>> {
+    get_page(url, agent, most)?.1
+}
+
+/// The same with the address it came from in the end, after the redirects. What is there is `None`
+/// when the site answered with something else than it, and all is when it did not answer.
+pub(super) fn get_page(url: &str, agent: &str, most: usize) -> Option<(String, Option<Vec<u8>>)> {
+    let headers = [("accept", "text/html,image/png,image/*;q=0.9,*/*;q=0.8".to_string())];
+    let reply = fetch_following(url, agent, "GET", &headers, None, most, true)?;
+    Some((reply.url, (reply.status == 200).then_some(reply.body)))
 }
 
 fn identity_headers(extra: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
@@ -627,7 +639,7 @@ impl super::SonariApp {
                         busy: None,
                     });
                     self.identity.hover = None;
-                    self.identity.pill.reset();
+                    self.identity.pill.aim(None);
                     self.identity.dirty = true;
                 }
                 Event::Token { tab, ask, answer } => {
@@ -750,7 +762,7 @@ impl super::SonariApp {
                 layer.hide();
             }
             self.identity.geom = None;
-            self.identity.pill.reset();
+            self.identity.pill.aim(None);
             return;
         }
         let Some(chooser) = self.identity.chooser.as_ref() else {
@@ -770,12 +782,11 @@ impl super::SonariApp {
             Some(SignHit::Account(n)) if chooser.busy.is_none() => geom.rows.get(n).map(|r| local(*r)),
             _ => None,
         };
-        let animated = !self.reduced_motion();
-        self.identity.pill.aim(aim, animated);
+        self.identity.pill.aim(aim);
         let (w, h) = (geom.canvas.width.max(1.0) as usize, geom.canvas.height.max(1.0) as usize);
         self.identity.pixels.resize(w * h, 0);
         self.scene.draw_chooser(&mut self.identity.pixels, &geom, chooser, self.identity.hover, self.identity.pressed, &self.identity.pill, strings, &palette, s);
-        let glass = super::glass::panel_glass(geom.panel, geom.canvas, menu_look::radii(s).0);
+        let glass = super::glass::panel_glass(geom.panel, geom.canvas, menu_look::popover_radii(s).0);
         if let Some(layer) = self.identity.layer.as_mut() {
             let _ = layer.show_panel(geom.canvas.x as i32, geom.canvas.y as i32, w as u32, h as u32, &self.identity.pixels, Some(glass));
         }
@@ -817,7 +828,7 @@ impl Scene {
         let mut canvas = Canvas::new(pixels, w, h);
         let shift = |r: RectF| RectF::new(r.x - geom.canvas.x, r.y - geom.canvas.y, r.width, r.height);
         let panel = shift(geom.panel);
-        let (_, inset, pill_radius) = menu_look::radii(s);
+        let (_, inset, pill_radius) = menu_look::popover_radii(s);
         let body = (Typography::BODY * s).round();
         let small = (Typography::FOOTNOTE * s).round();
         // The provider and what signing in does.
@@ -965,7 +976,7 @@ mod tests {
         };
         for (dark, scale, many) in [(false, 1.0, true), (true, 1.0, true), (false, 2.0, false), (true, 2.0, false)] {
             let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
-            let palette = super::super::glass_layer::inks(Palette::from_appearance(&shell_core::Appearance::default(), dark));
+            let palette = super::super::glass_layer::inks(super::super::material::dress(Palette::from_appearance(&shell_core::Appearance::default(), dark)));
             let accounts = if many {
                 vec![account("1", "Ana Teste", "ana.teste@example.com", true), account("2", "Bruno Exemplo", "bruno@example.com", false)]
             } else {
@@ -990,12 +1001,12 @@ mod tests {
                 text.measure_width(t, FontFace::Regular, size)
             });
             let mut pill = Pill::default();
-            pill.aim(Some(RectF::new(g.rows[0].x - g.canvas.x, g.rows[0].y - g.canvas.y, g.rows[0].width, g.rows[0].height)), false);
+            pill.aim(Some(RectF::new(g.rows[0].x - g.canvas.x, g.rows[0].y - g.canvas.y, g.rows[0].width, g.rows[0].height)));
             let (w, h) = (g.canvas.width as usize, g.canvas.height as usize);
             let mut px = vec![0u32; w * h];
             let hover = if many { Some(SignHit::Account(0)) } else { Some(SignHit::Continue) };
             scene.draw_chooser(&mut px, &g, &chooser, hover, None, &pill, strings, &palette, scale);
-            let glass = super::super::glass::panel_glass(g.panel, g.canvas, menu_look::radii(scale).0);
+            let glass = super::super::glass::panel_glass(g.panel, g.canvas, menu_look::popover_radii(scale).0);
             let rgb = super::super::glass_layer::picture(&px, (w, h), glass, dark, scale);
             let name = format!("sonari-signin-{}-{}x.png", if dark { "dark" } else { "light" }, scale);
             std::fs::write(dir.join(name), crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();

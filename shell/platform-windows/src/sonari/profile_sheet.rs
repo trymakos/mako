@@ -283,6 +283,9 @@ impl SonariApp {
             sheet.focus = Some(part);
             return self.use_app_part(n, part);
         }
+        if matches!(sheet.ask.kind, AskKind::Torrent(_)) {
+            return self.use_torrent_part(n, part, keys);
+        }
         let AskKind::Profile(new) = &mut sheet.ask.kind else {
             return;
         };

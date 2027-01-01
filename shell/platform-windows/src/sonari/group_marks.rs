@@ -7,20 +7,20 @@ use mako_ui::sdf::rounded_rect_sdf;
 use super::marks::stroke;
 
 /// "Add Tab Group": two squares, a plus in the one in front. Measured in Safari 26 at 100%: 17.8 by
-/// 17.2, the squares 13.8 wide, a gap between them.
+/// 17.2, the squares 13.8 wide; in Safari 27 the one behind reaches the one in front.
 pub(super) fn add_group(canvas: &mut Canvas<'_>, cx: f32, cy: f32, argb: u32, s: f32) {
     let (x, y) = (cx - 8.9 * s, cy - 8.6 * s);
     let half = 0.7 * s;
     // By the middle of their lines.
     let front = RectF::new(x + 4.0 * s + half, y + 4.0 * s + half, 13.8 * s - half * 2.0, 13.2 * s - half * 2.0);
     let back = RectF::new(x + half, y + half, 13.4 * s - half * 2.0, 13.0 * s - half * 2.0);
-    let (round, gap) = (2.6 * s, 1.5 * s);
+    let round = 2.6 * s;
     let bounds = RectF::new(x - 1.0, y - 1.0, 17.8 * s + 2.0, 17.2 * s + 2.0);
     canvas.fill_sdf(bounds, argb, |px, py| {
         let f = rounded_rect_sdf(px, py, front, round).0;
         let b = rounded_rect_sdf(px, py, back, round).0;
-        // The one behind stops before the one in front.
-        (f.abs() - half).min((b.abs() - half).max(half + gap - f))
+        // The one behind stops where the one in front starts.
+        (f.abs() - half).min((b.abs() - half).max(half - f))
     });
     let arm = 3.1 * s;
     let (px, py) = (front.center_x(), front.center_y());
@@ -36,6 +36,46 @@ pub(super) fn more(canvas: &mut Canvas<'_>, cx: f32, cy: f32, argb: u32, s: f32)
         let dot = |at: f32| 1.05 * s - ((dx - at).powi(2) + dy * dy).sqrt();
         ((dx * dx + dy * dy).sqrt() - r).max(dot(0.0)).max(dot(-3.3 * s)).max(dot(3.3 * s))
     });
+}
+
+/// The three dots of the button of a list that is open, with no circle of their own.
+pub(super) fn dots(canvas: &mut Canvas<'_>, cx: f32, cy: f32, argb: u32, s: f32) {
+    for at in [-4.6, 0.0, 4.6] {
+        canvas.fill_circle(cx + at * s, cy, 1.18 * s, argb);
+    }
+}
+
+/// The way back from an open list: a chevron.
+pub(super) fn back(canvas: &mut Canvas<'_>, cx: f32, cy: f32, argb: u32, s: f32) {
+    angle(canvas, (cx - 2.0 * s, cy), (4.6 * s, 4.6 * s), 0.62 * s, argb);
+}
+
+/// The chevron at the end of a folder's line, about `(cx, cy)`: down while the folder is open.
+pub(super) fn folder(canvas: &mut Canvas<'_>, (cx, cy): (f32, f32), open: bool, argb: u32, s: f32) {
+    let (deep, r) = (3.7 * s, 0.735 * s);
+    if open {
+        let half = deep + r + 1.0;
+        canvas.fill_sdf(RectF::new(cx - half, cy - half, half * 2.0, half * 2.0), argb, |px, py| {
+            to_angle(cy + deep * 0.5 - py, px - cx, (deep, deep)) - r
+        });
+    } else {
+        angle(canvas, (cx + deep * 0.5, cy), (-deep, deep), r, argb);
+    }
+}
+
+/// Two strokes from `tip`, that end `far` and as much up as down: one shape, for they would be darker
+/// where they meet.
+fn angle(canvas: &mut Canvas<'_>, tip: (f32, f32), far: (f32, f32), r: f32, argb: u32) {
+    let more = r + 1.0;
+    let left = tip.0.min(tip.0 + far.0);
+    canvas.fill_sdf(RectF::new(left - more, tip.1 - far.1 - more, far.0.abs() + more * 2.0, (far.1 + more) * 2.0), argb, |px, py| to_angle(px - tip.0, py - tip.1, far) - r);
+}
+
+/// How far a place is from those strokes, both from their tip.
+fn to_angle(x: f32, y: f32, (ax, ay): (f32, f32)) -> f32 {
+    let y = y.abs();
+    let along = ((x * ax + y * ay) / (ax * ax + ay * ay)).clamp(0.0, 1.0);
+    (x - ax * along).hypot(y - ay * along)
 }
 
 /// The "×" that closes a tab of the sidebar: a full circle, 13 across, the "×" left out of it.

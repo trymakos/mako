@@ -80,11 +80,6 @@ pub fn fitting(count: usize, item: f32, room: f32, more: f32) -> usize {
     if fit(room) >= count { count } else { fit(room - more).min(count) }
 }
 
-/// The place in a row of `count` buttons, each `item` wide from `start`, that `x` is over.
-pub fn slot_at(x: f32, start: f32, item: f32, count: usize) -> usize {
-    (((x - start) / item.max(1.0)).max(0.0) as usize).min(count.saturating_sub(1))
-}
-
 /// Whether an extension with these match patterns may read the page at `url`.
 pub fn reaches(hosts: &[String], url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -319,9 +314,6 @@ mod tests {
         assert_eq!(fitting(3, 36.0, 107.0, 45.0), 1, "two and the button do not");
         assert_eq!(fitting(3, 36.0, 40.0, 45.0), 0);
         assert_eq!(fitting(0, 36.0, -5.0, 45.0), 0);
-        assert_eq!(slot_at(100.0, 100.0, 36.0, 3), 0);
-        assert_eq!(slot_at(137.0, 100.0, 36.0, 3), 1);
-        assert_eq!((slot_at(0.0, 100.0, 36.0, 3), slot_at(999.0, 100.0, 36.0, 3)), (0, 2));
     }
 
     #[test]

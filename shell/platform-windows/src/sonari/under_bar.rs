@@ -22,6 +22,9 @@ const SEEN_FOR: Duration = Duration::from_millis(400);
 /// How far the blur reaches, in rows, each of the [`PASSES`] times it is done: 10 points in all.
 const REACH: usize = 2;
 const PASSES: usize = 3;
+/// Extra separable box passes on top of `blur10` to reach Apple's `blurFill.blurRadius = 16.0` DIP.
+const WIDE_REACH: usize = 3;
+const WIDE_PASSES: usize = 2;
 /// How much of the page is seen at the window's top edge, and where the page begins.
 const FAR: f32 = 0.14;
 const NEAR: f32 = 0.36;
@@ -31,6 +34,7 @@ const RICHER: f32 = 1.4;
 const UNDER_LIGHT: f32 = 112.0;
 const UNDER_DARK: f32 = 158.0;
 /// What adds nothing to a colour, in a channel of what [`Past::through`] draws.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const NOTHING: u32 = 0x80;
 
 /// What a page says of itself while it scrolls (`under_bar.js`), in the screen's pixels.
@@ -75,6 +79,15 @@ pub(super) fn said(message: &str) -> Option<Scrolled> {
         bar: number("bar", 100.0) as f32,
         wide: number("wide", 1e7) as f32,
     })
+}
+
+/// How much larger two fingers on the trackpad would make the page, if `message` is about that.
+pub(super) fn fingers(message: &str) -> Option<f32> {
+    if !message.starts_with(r#"{"sonari":"pinch""#) {
+        return None;
+    }
+    let by = serde_json::from_str::<serde_json::Value>(message).ok()?["by"].as_f64()?;
+    Some(by.clamp(-1.0, 1.0) as f32)
 }
 
 /// A small picture of all of the page that is seen, its lengths in points.
@@ -179,12 +192,14 @@ pub(super) struct Past {
     old: bool,
 }
 
-/// What [`Past::through`] works with, kept from one frame to the next.
+/// What [`Past::through`] and [`Past::backdrop`] work with, kept from one frame to the next.
 #[derive(Debug, Default)]
 pub(super) struct Work {
     field: Vec<[f32; 3]>,
     next: Vec<[f32; 3]>,
     sum: Vec<[f32; 3]>,
+    wide: Vec<[f32; 3]>,
+    line: Vec<[f32; 3]>,
 }
 
 fn parts(colour: u32) -> [f32; 3] {
@@ -202,12 +217,12 @@ fn between(a: u32, b: u32, t: u32) -> u32 {
     two(a, b) | two(a >> 8, b >> 8) << 8
 }
 
-/// Blurs `line` into `out`, each the mean of those [`REACH`] around it; its ends go on as they are.
-fn smooth(line: &[[f32; 3]], out: &mut Vec<[f32; 3]>) {
+/// Blurs `line` into `out`, each the mean of those `reach` around it; its ends go on as they are.
+fn smooth_reach(line: &[[f32; 3]], out: &mut Vec<[f32; 3]>, reach: usize) {
     let last = line.len() as isize - 1;
     let at = |n: isize| line[n.clamp(0, last) as usize];
-    let reach = REACH as isize;
-    let part = 1.0 / (2 * REACH + 1) as f32;
+    let reach = reach as isize;
+    let part = 1.0 / (2 * reach + 1) as f32;
     let mut sum = [0.0f32; 3];
     for n in -reach..=reach {
         (0..3).for_each(|c| sum[c] += at(n)[c]);
@@ -220,13 +235,18 @@ fn smooth(line: &[[f32; 3]], out: &mut Vec<[f32; 3]>) {
     }
 }
 
-/// Blurs `field`, rows of `wide` cells, up and down as [`smooth`] does along one: a whole row at a time,
+/// Blurs `line` into `out`, each the mean of those [`REACH`] around it; its ends go on as they are.
+fn smooth(line: &[[f32; 3]], out: &mut Vec<[f32; 3]>) {
+    smooth_reach(line, out, REACH);
+}
+
+/// Blurs `field`, rows of `wide` cells, up and down with radius `reach`: a whole row at a time,
 /// which is as it lies in memory.
-fn smooth_down(field: &mut Vec<[f32; 3]>, wide: usize, sum: &mut Vec<[f32; 3]>, next: &mut Vec<[f32; 3]>) {
+fn smooth_down_reach(field: &mut Vec<[f32; 3]>, wide: usize, sum: &mut Vec<[f32; 3]>, next: &mut Vec<[f32; 3]>, reach: usize) {
     let last = (field.len() / wide) as isize - 1;
     let row = |n: isize| &field[n.clamp(0, last) as usize * wide..][..wide];
-    let reach = REACH as isize;
-    let part = 1.0 / (2 * REACH + 1) as f32;
+    let reach = reach as isize;
+    let part = 1.0 / (2 * reach + 1) as f32;
     sum.clear();
     sum.resize(wide, [0.0; 3]);
     for n in -reach..=reach {
@@ -242,6 +262,19 @@ fn smooth_down(field: &mut Vec<[f32; 3]>, wide: usize, sum: &mut Vec<[f32; 3]>, 
         }
     }
     std::mem::swap(field, next);
+}
+
+/// Blurs `field`, rows of `wide` cells, up and down as [`smooth`] does along one: a whole row at a time,
+/// which is as it lies in memory.
+fn smooth_down(field: &mut Vec<[f32; 3]>, wide: usize, sum: &mut Vec<[f32; 3]>, next: &mut Vec<[f32; 3]>) {
+    smooth_down_reach(field, wide, sum, next, REACH);
+}
+
+fn pack_rgb([r, g, b]: [f32; 3]) -> u32 {
+    0xFF00_0000
+        | ((r.round().clamp(0.0, 255.0) as u32) << 16)
+        | ((g.round().clamp(0.0, 255.0) as u32) << 8)
+        | (b.round().clamp(0.0, 255.0) as u32)
 }
 
 impl Past {
@@ -330,10 +363,36 @@ impl Past {
         Some(self.rows.get(&(2 * edge - n)).unwrap_or(row))
     }
 
+    /// The colour of the page `down` it, from `from` to `to` across it, all in points; `None` before
+    /// anything of it was seen.
+    pub(super) fn mean(&self, down: f32, from: f32, to: f32) -> Option<[f32; 3]> {
+        if self.pitch <= 0.0 {
+            return None;
+        }
+        let row = self.row((down / GRAIN).floor().max(0.0) as i32)?;
+        let last = row.seen.len().checked_sub(1)?;
+        let [from, to] = [from, to].map(|x| x / self.pitch - row.first as f32);
+        let start = (from.max(0.0) as usize).min(last);
+        let end = (to.max(0.0).ceil() as usize).clamp(start + 1, last + 1);
+        let (mut sum, mut whole) = ([0.0f32; 3], 0.0);
+        for (n, &colour) in row.seen.iter().enumerate().take(end).skip(start) {
+            // As much of a column as is between them.
+            let much = to.min(n as f32 + 1.0) - from.max(n as f32);
+            if much > 0.0 {
+                let is = parts(colour);
+                (0..3).for_each(|c| sum[c] += is[c] * much);
+                whole += much;
+            }
+        }
+        // Past what is seen of it, the last there is goes on.
+        Some(if whole > 0.0 { sum.map(|c| c / whole) } else { parts(row.seen[start]) })
+    }
+
     /// What the page adds to the toolbar's colours, for each of its points: opaque, with
     /// [`NOTHING`] in a channel where it adds none. One column more than the page has on each side, and
     /// one row more above and below, for the edges to be drawn without what is past them; the last row
     /// but one is where the page begins. Its width and height; `None` when there is nothing to be seen.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn through(&self, band: Band, work: &mut Work, out: &mut Vec<u32>) -> Option<(usize, usize)> {
         let wide = self.wide;
         let tall = (band.tall / GRAIN).ceil() as usize;
@@ -394,6 +453,129 @@ impl Past {
             }
         }
         seen.then_some((wide + 2, tall + 2))
+    }
+
+    /// Two real blurred optical planes of what sits behind the toolbar, for Apple's `glassBackground`
+    /// pipeline:
+    /// - `blur10` (`r ≈ 10 DIP`, 3 separable box passes at `GRAIN = 4` DIP): primary refraction and
+    ///   chromatic aberration source.
+    /// - `blur16` (`r ≈ 16 DIP`, +2 wide passes): Apple's `blurFill` (`r = 16`) and `edgeBleed`
+    ///   source.
+    ///
+    /// It is made of the rows of the page that went under the toolbar, and of `band.colour` above the
+    /// page's own top. At the top nothing is there yet, and the bar is of its own colour whatever the
+    /// page begins with: a photo, a gradient, a coloured heading that goes away with it. Safari 27.2's
+    /// is, and nothing jumps when the page is scrolled or comes back. `None` when there is nothing to
+    /// be seen: such a bar costs nothing.
+    pub(super) fn backdrop(
+        &self,
+        band: Band,
+        work: &mut Work,
+        blur10: &mut Vec<u32>,
+        blur16: &mut Vec<u32>,
+    ) -> Option<(usize, usize)> {
+        let wide = self.wide;
+        let tall = (band.tall / GRAIN).ceil() as usize;
+        if wide == 0 || tall == 0 || self.pitch <= 0.0 {
+            return None;
+        }
+        let own = parts(band.colour);
+        let start = band.across.max(0.0) / self.pitch;
+        let (column, aside) = (start.floor() as i32, start.fract());
+
+        if band.down <= 0.0 || self.rows.is_empty() {
+            return None;
+        }
+        let over = REACH * PASSES;
+        let lines = over + tall;
+        let field = &mut work.field;
+        field.clear();
+        field.resize(lines * wide, [0.0; 3]);
+        for n in 0..lines {
+            let y = band.down + (n as f32 - lines as f32 + 0.5) * GRAIN;
+            let at = y / GRAIN - 0.5;
+            let (row_idx, t) = (at.floor(), at - at.floor());
+            let into = &mut field[n * wide..][..wide];
+            for (part, row) in [(1.0 - t, self.row(row_idx as i32)), (t, self.row(row_idx as i32 + 1))] {
+                if part <= 0.0 {
+                    continue;
+                }
+                let Some(row) = row else {
+                    for cell in into.iter_mut() {
+                        (0..3).for_each(|c| cell[c] += own[c] * part);
+                    }
+                    continue;
+                };
+                let (soft, from) = (row.soft(), column - row.first);
+                let last = soft.len() as i32 - 1;
+                for (x, cell) in (from..).zip(into.iter_mut()) {
+                    let (is, next) = (soft[x.clamp(0, last) as usize], soft[(x + 1).clamp(0, last) as usize]);
+                    (0..3).for_each(|c| cell[c] += (is[c] + (next[c] - is[c]) * aside) * part);
+                }
+            }
+        }
+        for _ in 0..PASSES {
+            smooth_down(field, wide, &mut work.sum, &mut work.next);
+        }
+        let visible = &field[over * wide..(over + tall) * wide];
+        let mut varied = false;
+        for &px in visible {
+            if (0..3).any(|c| (px[c] - own[c]).abs() > 3.5) {
+                varied = true;
+                break;
+            }
+        }
+        if !varied {
+            return None;
+        }
+        // Apply Apple's `NSScrollPocket` progressive smoked/frosted veil so the open toolbar
+        // background and the refracting `NSGlassEffectView` capsules sample the exact same
+        // optically coherent pocket (smoked dark glass in Dark, airy frosted glass in Light,
+        // never turning neon yellow/pink over bright scrolled thumbnails).
+        let pocket = |src: &[[f32; 3]], out: &mut Vec<u32>| {
+            out.clear();
+            out.reserve(wide * tall);
+            for n in 0..tall {
+                let t = (n as f32 + 0.5) / tall as f32;
+                let s = t * t * (3.0 - 2.0 * t);
+                let w = if band.dark { 0.26 + 0.22 * s } else { 0.32 + 0.28 * s };
+                let row = &src[n * wide..(n + 1) * wide];
+                for &px in row {
+                    let mut c = [
+                        own[0] + (px[0] - own[0]) * w,
+                        own[1] + (px[1] - own[1]) * w,
+                        own[2] + (px[2] - own[2]) * w,
+                    ];
+                    let luma = light(c);
+                    if band.dark && luma > 125.0 {
+                        let scale = (125.0 + (luma - 125.0) * 0.25) / luma;
+                        c = [c[0] * scale, c[1] * scale, c[2] * scale];
+                    } else if !band.dark && luma < 155.0 {
+                        let lift = (155.0 - luma) * 0.45;
+                        c = [(c[0] + lift).min(255.0), (c[1] + lift).min(255.0), (c[2] + lift).min(255.0)];
+                    }
+                    out.push(pack_rgb(c));
+                }
+            }
+        };
+        pocket(visible, blur10);
+
+        // Build `blur16` (`r ≈ 16` DIP) from the visible `blur10` grid via 2 extra wide passes.
+        let wide_buf = &mut work.wide;
+        wide_buf.clear();
+        wide_buf.extend_from_slice(visible);
+        for y in 0..tall {
+            let row = &mut wide_buf[y * wide..][..wide];
+            for _ in 0..WIDE_PASSES {
+                smooth_reach(row, &mut work.line, WIDE_REACH);
+                row.copy_from_slice(&work.line);
+            }
+        }
+        for _ in 0..WIDE_PASSES {
+            smooth_down_reach(wide_buf, wide, &mut work.sum, &mut work.next, WIDE_REACH);
+        }
+        pocket(wide_buf, blur16);
+        Some((wide, tall))
     }
 }
 
@@ -621,6 +803,15 @@ mod tests {
     }
 
     #[test]
+    fn two_fingers_say_how_much() {
+        assert_eq!(fingers(r#"{"sonari":"pinch","by":-0.25}"#), Some(-0.25));
+        assert_eq!(fingers(r#"{"sonari":"pinch","by":40}"#), Some(1.0));
+        for not in [r#"{"sonari":"pinch"}"#, r#"{"sonari":"pinch","by":"2"}"#, r#"{"sonari":"scroll","by":1}"#, "pinch"] {
+            assert_eq!(fingers(not), None, "{not}");
+        }
+    }
+
+    #[test]
     fn a_page_says_where_it_is() {
         let all = said(r#"{"sonari":"scroll","y":812.5,"x":3,"still":true,"pinched":false,"head":60,"solid":true,"back":"rgb(255, 0, 0)","bar":15,"wide":3035}"#).unwrap();
         assert_eq!(all, Scrolled { down: 812.5, across: 3.0, begun: false, still: true, pinched: false, head: 60.0, solid: true, back: Some(0xFF_FF0000), bar: 15.0, wide: 3035.0 });
@@ -630,5 +821,74 @@ mod tests {
         assert_eq!((odd.down, odd.across, odd.head, odd.back), (0.0, 0.0, 1e5, None));
         assert_eq!(said(r#"{"sonari":"cursor"}"#), None);
         assert_eq!(said(r#"{"sonari":"scroll","#), None);
+    }
+
+    #[test]
+    fn backdrop_produces_blur10_and_blur16_for_scrolled_content() {
+        let mut past = Past::default();
+        // Upper half colourful blue/orange checkerboard, lower half white.
+        see_from(&mut past, 32, (0.0, 0.0), 400.0, 0.0, |c, n| {
+            if n < 30 {
+                if (c / 4) % 2 == 0 { 0xFF_1E6AE5 } else { 0xFF_F08020 }
+            } else {
+                WHITE
+            }
+        });
+        let (mut b10, mut b16) = (Vec::new(), Vec::new());
+        let size = past.backdrop(band(110.0), &mut Work::default(), &mut b10, &mut b16);
+        let (w, h) = size.expect("scrolled colourful content produces a live backdrop");
+        assert_eq!((w, h), (32, 13));
+        assert_eq!(b10.len(), w * h);
+        assert_eq!(b16.len(), w * h);
+        // `blur16` must be smoother (lower horizontal variance across the stripe edge) than `blur10`.
+        let span = |buf: &[u32]| {
+            let row = &buf[(h / 2) * w..(h / 2 + 1) * w];
+            let rs: Vec<i32> = row.iter().map(|&p| ((p >> 16) & 0xFF) as i32).collect();
+            rs.iter().max().unwrap() - rs.iter().min().unwrap()
+        };
+        assert!(span(&b10) > 20, "blur10 preserves visible colour islands: {}", span(&b10));
+        assert!(span(&b16) < span(&b10), "blur16 is wider/smoother than blur10: {} vs {}", span(&b16), span(&b10));
+    }
+
+    #[test]
+    fn backdrop_returns_none_on_flat_matching_pages() {
+        let mut past = Past::default();
+        see(&mut past, 16, 0.0, 400.0, 0.0, |_| WHITE);
+        let (mut b10, mut b16) = (Vec::new(), Vec::new());
+        assert_eq!(past.backdrop(band(0.0), &mut Work::default(), &mut b10, &mut b16), None);
+        assert_eq!(past.backdrop(band(200.0), &mut Work::default(), &mut b10, &mut b16), None);
+    }
+
+    #[test]
+    fn the_bar_does_not_jump_when_a_page_leaves_its_top_or_comes_back() {
+        let bar = Band { down: 0.0, across: 0.0, tall: 92.0, colour: 0xFF_1D1D1D, dark: true, back: 0xFF_1D1D1D };
+        // A navy page that has no one colour, a photo at the top, a navy heading and a white page: at its
+        // top Safari's toolbar is its own grey for each of them.
+        let pages: [fn(i32, i32) -> u32; 4] = [
+            |c, _| if c % 8 < 5 { 0xFF_0A1E3C } else { 0xFF_080E1E },
+            |c, _| if c < 12 { 0xFF_104090 } else { 0xFF_D88030 },
+            |_, _| 0xFF_131921,
+            |_, _| WHITE,
+        ];
+        for (n, page) in pages.into_iter().enumerate() {
+            let mut past = Past::default();
+            see_from(&mut past, 24, (0.0, 0.0), 600.0, 0.0, page);
+            // The bar's last row, where the page begins: what is nearest to it, and moves the most.
+            let at = |down: f32| {
+                let (mut near, mut far) = (Vec::new(), Vec::new());
+                match past.backdrop(Band { down, ..bar }, &mut Work::default(), &mut near, &mut far) {
+                    Some((wide, tall)) => near[(tall - 1) * wide..].iter().map(|&c| parts(c)).collect(),
+                    None => vec![parts(bar.colour); 24],
+                }
+            };
+            assert_eq!(at(0.0), vec![parts(bar.colour); 24], "page {n}: at the top the bar is its own colour");
+            let mut before = at(0.0);
+            for step in 1..=40 {
+                let now = at(step as f32);
+                let jump = before.iter().zip(&now).flat_map(|(a, b)| (0..3).map(move |k| (a[k] - b[k]).abs())).fold(0.0, f32::max);
+                assert!(jump <= 12.0, "page {n}: {jump} levels from {} to {step} points down", step - 1);
+                before = now;
+            }
+        }
     }
 }

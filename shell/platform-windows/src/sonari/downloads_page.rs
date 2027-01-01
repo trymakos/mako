@@ -314,7 +314,8 @@ impl Scene {
             // The file's own icon, as Windows shows it, or a sheet for it.
             let side = (if card { 52.0 } else { 38.0 } * s).round();
             let icon = RectF::new(rect.x + 16.0 * s, (rect.center_y() - side * 0.5).round(), side, side);
-            match view.icons.get(&d.path) {
+            let folder = || view.icons.get(super::opener::FOLDER).filter(|_| super::downloads_view::is_folder(d));
+            match view.icons.get(&d.path).or_else(folder) {
                 Some(bitmap) => canvas.blit_bitmap(bitmap, icon, 1.0),
                 None => {
                     let sheet = RectF::new(icon.x + side * 0.14, icon.y, side * 0.72, side);
@@ -337,7 +338,8 @@ impl Scene {
                 (if card { 15.0 } else { 13.5 } * s).round(),
                 if done || card { palette.primary } else { palette.secondary },
             );
-            let site = display_address(&d.url);
+            // A magnet link is a number, which says nothing to anybody.
+            let site = if d.torrent.is_some() { t.torrent_unnamed.to_string() } else { display_address(&d.url) };
             if card {
                 self.text.draw_text_in_rect(&mut canvas, &site, RectF::new(x, name_y + 22.0 * s, room, 18.0 * s), FontFace::Regular, small, palette.secondary);
                 let bar = RectF::new(x, name_y + 46.0 * s, room, (6.0 * s).round());

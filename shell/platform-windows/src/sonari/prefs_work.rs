@@ -1559,6 +1559,17 @@ impl SonariApp {
                             self.focus_pref(PrefHit::Half(to));
                         }
                     }
+                    Some(PrefHit::Control(key)) => {
+                        let slider = page.row(key, self.strings()).and_then(|row| match row.control {
+                            Control::Slider { at, .. } => Some(at),
+                            _ => None,
+                        });
+                        let Some(at) = slider else {
+                            return false;
+                        };
+                        let fraction = at.fraction_in(&self.prefs.settings) + by as f32 * 0.025;
+                        self.apply_glass_slider(at, fraction);
+                    }
                     _ => return false,
                 }
             }
